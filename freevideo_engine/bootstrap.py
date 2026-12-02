@@ -816,6 +816,13 @@ def plan(args, *, local_progress=None, stage=None):
             directories = ([str(local_folder)] if local_folder else []) + libraries['roots']
             from .local_models import library_roots
             directories = library_roots(library_roots(directories) + saved_libraries, keep_first=True)
+            # Folders the person chose to skip for this check (one held too much to check), saved ones included.
+            skipped = libraries.get('skip', [])
+            if not isinstance(skipped, list) or any(not isinstance(path, str) for path in skipped):
+                raise ValueError('Invalid model library manifest')
+            if skipped:
+                left_out = set(library_roots(skipped, skip_missing=True))
+                directories = [path for path in directories if path not in left_out]
             scan_library = lambda: scan_many(directories, needed, prior=previous_reuse, callback=local_progress)
         elif saved_libraries:
             from .local_models import library_roots
@@ -2165,7 +2172,14 @@ class Installer:
         request, pattern = self.python_request(), self.versions.get('python_request') or 'cpython-' + self.versions['python'] + '-*'
         def broken():
             return managed_python.problem(uv, current, request, self.versions['python'], self.env)
-        before = broken() if managed_python.installed(current, pattern) else None
+        present = managed_python.installed(current, pattern)
+        # uv unpacks Python where it installs it; on Linux a disk that cannot keep its links and letter-case names
+        # fails midway with an unpack error, so it is found before the download. A Python already here passed.
+        if not present and self.system == 'Linux' and sys.platform.startswith('linux'):
+            from . import disk_space
+            if not disk_space.names_and_links_work(current.parent):
+                raise RuntimeError(disk_space.NAMES_AND_LINKS_UNSUPPORTED)
+        before = broken() if present else None
         if before:
             self.reinstall_notice(before)
         for reinstall in ((True,) if before else (False, True)):
@@ -2977,8 +2991,11 @@ def run_main(argv, shown):
               'then run the same command again.\n%s' % (str(error).strip() or type(error).__name__, report_hint()),
               file=sys.stderr)
         return 1
+    # Registered after Python's own handler, so it sees the event first: a sign-out or shutdown is then told apart from a stop.
+    # It exists before the signal handler below, which reads it.
+    console_event, stop_recording = processes.console_event_recorder()
     def interrupted(signum, frame):
-        raise KeyboardInterrupt('Setup interrupted by signal %s' % signum)
+        raise KeyboardInterrupt(processes.interruption_message(signum, console_event()))
     previous = processes.termination_handler(interrupted)
     try:
         ui.start(installer.run_dir)
@@ -2989,6 +3006,8 @@ def run_main(argv, shown):
         installer.state['status'] = 'complete'
     except BaseException as error:
         installer.state.update(status='failed', error='%s: %s' % (type(error).__name__, error))
+        if console_event() is not None:
+            installer.state['console_event'] = console_event()
         prepare_end(ui, False)
         ui.phase('Setup interrupted' if isinstance(error, KeyboardInterrupt) else 'Setup failed', ui.done, ui.total)
     finally:
@@ -3001,6 +3020,7 @@ def run_main(argv, shown):
         except OSError as error:
             installer.state.update(status='failed', error='Could not save final setup status: ' + repr(error))
         finally:
+            stop_recording()
             processes.restore_handlers(previous)
             installer.locks.close()
             ui.close()

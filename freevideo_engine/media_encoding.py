@@ -11,6 +11,7 @@ import json
 import math
 from contextlib import nullcontext
 from pathlib import Path
+from .checkpoint_files import checkpoint_files
 
 from .model_components_generation import vae_directory
 
@@ -333,7 +334,7 @@ def vae_identity(base):
     """File identity of the VAE encoder, matching existing model identity fields."""
     from .input_cache import digest
     directory = vae_directory(base)
-    files = sorted(directory.glob('*.safetensors'))
+    files = checkpoint_files(directory)
     if not files:
         return None
     return {
@@ -441,7 +442,7 @@ def _latent_cache(root, base, device, *, folder='vae', recipe='reference-latent-
     from .paths import data_root
     if weight_file is None:
         directory = vae_directory(base, audio=folder == 'audio_vae')
-        files = sorted(directory.glob('*.safetensors'))
+        files = checkpoint_files(directory)
     else:
         weight_file = Path(weight_file)
         directory = weight_file.parent

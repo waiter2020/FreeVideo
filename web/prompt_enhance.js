@@ -1,4 +1,25 @@
 import {isNetworkTypeError, connectionLostText, detectBrowserExtension, browserExtensionAdvice} from './browser_extension.js';
+import {parse as parseTimed} from './timed_prompt.js';
+
+// Words that ask a person to say something particular. Talk and chat are left out: people chatting in a cafe is
+// background voices, where unclear speech is what was asked for.
+const SPEECH_WORDS = /\b(?:says|said|saying|speaks|speaking|tells|asks|replies|narrates)\b|说话|说道|讲话|解说|旁白/i;
+// A clause that says no one speaks ("never speaks", "says nothing", "不说话", "无旁白") asks for the opposite; any
+// negation in the clause is enough to leave it out (a missed hint costs less than a wrong one).
+const NEGATION = /\b(?:no|not|never|nothing|nobody|none|without|neither|nor)\b|n['’]t\b|不|没|無|无|别|別|未|勿/i;
+const CLAUSES = /[.!?;,:\n。！？；，：、]+/;
+// The words themselves: anything in a pair of quotation marks (the marks freevideo_engine/prompt_vlm/rules.py reads as
+// spoken lines, and single ones), H3's own <d>…</d>, or a timed line "0:02 Name: words".
+const QUOTED_WORDS = /"[^"\n]+"|“[^”\n]+”|「[^」\n]+」|『[^』\n]+』|＂[^＂\n]+＂|«[^»\n]+»|„[^“”\n]+[“”]|»[^«\n]+«|‘[^’\n]+’|(?<![\p{L}\p{N}])'[^'\n]+'(?![\p{L}\p{N}])|<d>[\s\S]*?<\/d>/u;
+
+/** True when the prompt asks someone to speak but gives none of the words: H3 then makes a voice that says no real words. */
+export function speechWithoutWords(text) {
+    if (typeof text !== 'string' || QUOTED_WORDS.test(text)) return false;
+    if (!text.split(CLAUSES).some(clause => SPEECH_WORDS.test(clause) && !NEGATION.test(clause))) return false;
+    try { return !parseTimed(text)[1].some(row => row.kind === 'speech'); } catch { return false; }
+}
+// The line waits this long after the last key, so it never flickers while a sentence is being typed.
+export const WORDS_CHECK_MS = 1000;
 
 // Original and enhanced prompts are separate workflow drafts, never diagnostics.
 export class PromptVersions {
@@ -139,7 +160,7 @@ export function imageBusyWhy(t, size, line = false) {
 // into what the box shows; the restored rewrite is kept for the request (see prompt_sections.js).
 export function createPromptEnhancer({node, input, editor, api, context, setText, t, starter = '', prepare = text => text,
     resolve = async scene => scene, restore = text => text, display = text => text, onReport = () => {}, onChange = () => {},
-    issueButton = null, busyReason = () => '', discardStale = false, releaseMedia, canPrestart = () => true}) {
+    issueButton = null, busyReason = () => '', discardStale = false, releaseMedia, canPrestart = () => true, speech = null}) {
     const saved = node.properties?.freevideo_prompt_versions;
     // Drafts saved before the starter became a placeholder hold it as the original.
     const versions = new PromptVersions(starter && saved?.original === starter ? {...saved, original: ''} : saved, input.value);
@@ -190,7 +211,10 @@ export function createPromptEnhancer({node, input, editor, api, context, setText
     meter.append(fill); status.append(statusText, meter, report, undoKey);
     // One place sets what the status line says and how it looks.
     function show(text, state = '', fraction = null, quote = text, offerReport = true) {
+        staleShown = false;  // anything said next replaces the notice about an outdated rewrite
         if (downloadOnly) { publishModel({text: text || ''}); return; }
+        busyNoteShown = false;
+        wordsShown = false; delete status.dataset.words;
         statusText.textContent = text || '';
         undoKey.hidden = true; undoState = null;
         quoted = quote || '';
@@ -201,6 +225,26 @@ export function createPromptEnhancer({node, input, editor, api, context, setText
         if (fraction === null) { meter.removeAttribute('aria-valuenow'); fill.style.width = ''; }
         else { const percent = Math.round(100 * Math.max(0, Math.min(1, fraction))); meter.setAttribute('aria-valuenow', String(percent)); fill.style.width = percent + '%'; }
     }
+    // A video that is made with its own sound: when the prompt asks someone to speak without the words, the line says
+    // to write them (speech() tells whether this video's sound comes from the prompt). Only when the line is free, the
+    // enhancement is off and typing has paused; it goes as soon as the words are there.
+    let wordsShown = false, wordsTimer = 0;
+    const wordsText = () => t('The prompt does not include the words to be spoken, so the voice may not say real words. Put the exact words in quotation marks.', '提示词里没有写出要说的话，生成的人声可能听不出在说什么。请用引号写出原话。');
+    function checkWords() {
+        clearTimeout(wordsTimer);
+        if (disposed) return;
+        const wanted = Boolean(speech?.()) && !versions.value.enabled && !running && versions.value.selected === 'original'
+            && speechWithoutWords(input.value);
+        if (wanted && !wordsShown && !statusText.textContent) { show(wordsText(), 'note', null, '', false); wordsShown = true; status.dataset.words = 'true'; }
+        else if (!wanted && wordsShown) show('');
+        if (!wordsShown) delete status.dataset.words;
+    }
+    function typedWords() {
+        // Gone at once when the words are written or the speaking word deleted; shown only once typing pauses.
+        if (wordsShown && !speechWithoutWords(input.value)) checkWords();
+        clearTimeout(wordsTimer);
+        wordsTimer = setTimeout(checkWords, WORDS_CHECK_MS);
+    }
     const install = el('div', null, 'fv-enhance-install'); install.hidden = true; install.tabIndex = -1;
     const detail = el('p');
     const agree = el('button', t('Download and enable', '下载并启用'), 'fv-primary'); agree.type = 'button';
@@ -209,12 +253,15 @@ export function createPromptEnhancer({node, input, editor, api, context, setText
     const actions = el('div', null, 'fv-enhance-install-actions'); actions.append(agree, decline, license);
     install.append(detail, actions);
     bar.append(label, tabs, redo, cancel); element.append(bar, editor || input, status, install);
-    let disposed = false, token = '', job = '', running = null, consent = null, cancelling = false, waiting = false, replacing = false;
+    let disposed = false, token = '', job = '', running = null, consent = null, cancelling = false, waiting = false, replacing = false, staleShown = false;
     let draftRevision = 0;
     let retryWait = null;
     // A task the page cannot see (another workflow, another window) made the server answer busy: the key waits a while.
     const SERVER_BUSY_MS = 15000, BLOCKED_NOTE_MS = 3000;
     let serverBusyUntil = 0, busyTimer = 0, noteTimer = 0;
+    // The line says a running task held a rewrite or a prompt from media back: it goes by itself once nothing holds.
+    let busyNoteShown = false;
+    const heldBack = () => { serverBusyUntil = Date.now() + SERVER_BUSY_MS; clearTimeout(busyTimer); busyTimer = setTimeout(render, SERVER_BUSY_MS); };
     // busyReason(true) is the status line's sentence, busyReason() the key card's.
     const blockedWhy = (line = false) => String(busyReason(line) || '') || (Date.now() < serverBusyUntil ? errorText({message: 'busy'}) : '');
     let downloadOnly = false, pausing = false, modelReading = null;
@@ -279,6 +326,13 @@ export function createPromptEnhancer({node, input, editor, api, context, setText
     };
     // The feedback carries only the check's name, its category and whether the retry had run; the local counts stay on this computer.
     const checkFacts = check => ({check: check.name, check_category: check.category, check_retried: check.retried});
+    // Media labels the rewrite left out that the engine added at the end of the scene: labels only, as the box writes them.
+    const addedOf = row => (Array.isArray(row?.diagnostics?.references_added) ? row.diagnostics.references_added : [])
+        .filter(each => typeof each === 'string' && /^<(?:Picture|Video|Audio) \d{1,2}>$/.test(each)).slice(0, 16);
+    const addedText = labels => labels.length === 1
+        ? t('The rewrite left out {label}; it was added at the end.', '改写漏掉了 {label}，已补在改写末尾。', { label: labels[0] })
+        : t('The rewrite left out {labels}; they were added at the end.', '改写漏掉了 {labels}，已补在改写末尾。',
+            { labels: labels.slice(0, -1).join(t(', ', '、')) + t(' and ', '、') + labels.at(-1) });
     // A request past the input limit: its token count, the limit and the number of pictures, whole numbers only.
     const contextOf = row => {
         const found = row?.context, whole = value => Number.isInteger(value) && value >= 0;
@@ -288,7 +342,7 @@ export function createPromptEnhancer({node, input, editor, api, context, setText
     // The message says only how far over the limit the request is; the token counts go to the feedback form.
     const contextNumbers = error => ({ percent: String(Math.max(1, Math.ceil((error.context.input_tokens - error.context.input_limit) / error.context.input_limit * 100))) });
     // Errors whose cause is known and that the user can fix in the prompt offer no "Report a problem".
-    const ownFix = error => ['invalid_prompt', 'too_many_images', 'busy'].includes(error?.message) || (error?.message === 'context_length' && Boolean(error?.context));
+    const ownFix = error => ['invalid_prompt', 'too_many_images', 'busy', 'stale'].includes(error?.message) || (error?.message === 'context_length' && Boolean(error?.context));
     const gib = value => String(Math.round(value / 2 ** 30));
     // Mentions are counted as the character descriptions they expand to, so the count can exceed what the box shows.
     const tooLong = error => ({ number: error.characters.toLocaleString('en-US') });
@@ -320,9 +374,9 @@ export function createPromptEnhancer({node, input, editor, api, context, setText
             : t('The prompt has {number} characters; enhancement supports up to 12,000. Shorten it or use the original.', '提示词共 {number} 字符，增强最多支持 12,000 字符，请精简或使用原文。', tooLong(error)))
             : t('Enter a prompt of up to 12,000 characters.', '请输入不超过 12,000 字符的提示词。'),
         invalid_output: error?.check
-            ? t('The rewrite was incomplete: {reason}. Retry or use the original.', '改写结果不完整：{reason}。请重试或使用原文。',
+            ? t('The rewrite was incomplete: {reason}. Use the original or edit the prompt.', '改写结果不完整：{reason}。请使用原文，或修改提示词。',
                 { reason: t(...CHECK_LABELS[error.check.category]) })
-            : t('The rewrite was incomplete. Retry or use the original.', '改写结果不完整，请重试或使用原文。'),
+            : t('The rewrite was incomplete. Use the original or edit the prompt.', '改写结果不完整。请使用原文，或修改提示词。'),
         invalid_request: t('Rewriting does not support this model or aspect ratio. Change it or use the original.', '当前模型或画幅不支持改写，请更换或使用原文。'),
         context_length: error?.context?.image_count === 0
             ? t('The prompt is about {percent}% over the rewriting limit. Shorten it or use the original.', '提示词超出改写上限约 {percent}%，请精简提示词或使用原文。', contextNumbers(error))
@@ -378,6 +432,7 @@ export function createPromptEnhancer({node, input, editor, api, context, setText
         if (changed) onChange();
     }
     function render() {
+        if (busyNoteShown && !running && !blockedWhy()) show('');
         toggle.checked = Boolean(versions.value.enabled);
         label.title = input.disabled ? '' : enhancementHint;
         tabs.hidden = !versions.value.rewritten;
@@ -414,11 +469,13 @@ export function createPromptEnhancer({node, input, editor, api, context, setText
         }
         if (!undoKey.hidden) show('');
         if (waiting) { waiting = false; show(''); }
+        if (staleShown) { staleShown = false; show(''); }
         versions.edit(input.value, replacing || !input.value.trim()); replacing = false; save(); render();
     }
     const replace = () => { replacing = input.value.length > 0 && input.selectionStart === 0 && input.selectionEnd === input.value.length; };
     input.addEventListener('beforeinput', replace);
     input.addEventListener('input', changed);
+    if (speech) { input.addEventListener('input', typedWords); input.addEventListener('blur', checkWords); }
     async function post(action, body) {
         const reply = await api.fetchApi('/freevideo/prompt-vlm/' + action, {method: 'POST',
             headers: {'Content-Type': 'application/json', 'X-FreeVideo-Prompt': token}, body: JSON.stringify(body)});
@@ -625,14 +682,19 @@ export function createPromptEnhancer({node, input, editor, api, context, setText
             checkCurrent();
             const restored = restore(result.text);
             if (edits !== versions.value.edits || !versions.accept(key, context(), display(restored), restored)) throw new Error('stale');
-            apply(); show('');
+            const added = addedOf(result);
+            apply(); show(added.length ? addedText(added) : '', added.length ? 'note' : '', null, undefined, false);
         };
         running = Promise.resolve().then(execute).catch(error => {
-            // Only a failure the user can act on is said; a cancel or a rewrite outdated by an edit says nothing.
-            // A running task is no failure: the line says when the rewrite is available, and the key waits until then.
-            if (error?.message === 'busy') { serverBusyUntil = Date.now() + SERVER_BUSY_MS; clearTimeout(busyTimer); busyTimer = setTimeout(render, SERVER_BUSY_MS); }
-            if (!disposed) show(['cancelled', 'stale'].includes(error?.message) ? '' : errorText(error), error?.message === 'busy' ? 'note' : 'error', null,
+            // A cancel says nothing. A rewrite the user's own edit outdated is not used, and the line says so (until the
+            // next edit or rewrite), so nobody waits for it. A running task is no failure: the line says when the rewrite
+            // is available and goes by itself once nothing holds, and the key waits until then. Other failures are said as errors.
+            if (error?.message === 'busy') heldBack();
+            const outdated = error?.message === 'stale';
+            if (!disposed) show(error?.message === 'cancelled' ? '' : errorText(error), outdated || error?.message === 'busy' ? 'note' : 'error', null,
                 errorText({name: error?.name, message: error?.message, ramBytes: error?.ramBytes, characters: error?.characters, expanded: error?.expanded}), !ownFix(error));
+            if (error?.message === 'busy') busyNoteShown = true;
+            if (!disposed && outdated) staleShown = true;
             throw error;
         }).finally(() => { running = null; cancelling = false; install.hidden = true; render(); });
         render();
@@ -652,8 +714,8 @@ export function createPromptEnhancer({node, input, editor, api, context, setText
             : t('Not enough graphics memory. Close other GPU apps and try again.', '显存不足，请关闭其他显卡程序后再试。'),
         ram_space: t('Loading needs about {size} GiB of free RAM. Close other programs and try again.', '加载需约 {size} GiB 可用内存，请关闭其他程序后再试。', { size: gib(error?.ramBytes || ramBytes) }),
         timeout: t('Took too long. Try again.', '生成提示词超时，请重试。'),
-        invalid_output: t('The result was incomplete. Try again.', '结果不完整，请重试。'),
-        context_length: t('The result was incomplete. Try again.', '结果不完整，请重试。'),
+        invalid_output: t('The result was incomplete. Choose another file.', '结果不完整，请换一个文件。'),
+        context_length: t('The result was incomplete. Choose another file or a shorter video.', '结果不完整，请换一个文件或更短的视频。'),
         download_failed: t('Download paused. Retry to resume.', '下载已暂停，重试可继续。'),
         disk_space: t('Not enough disk space for the optional model.', '可选模型的磁盘空间不足，请清理后重试。'),
         worker_cleanup_failed: t('The process could not close. Restart FreeVideo before generating.', '生成提示词的进程未能退出，请重启 FreeVideo 后再生成。'),
@@ -763,9 +825,13 @@ export function createPromptEnhancer({node, input, editor, api, context, setText
         }
         running = Promise.resolve().then(execute).then(() => { publishReverse({state: 'done'}); return true; }).catch(error => {
             const message = error?.message;
-            const quiet = message === 'cancelled' || message === 'not_enabled';
+            // A running task is no failure: the line says when it is available and goes by itself once nothing holds,
+            // with no "Report a problem" (as the rewrite says it).
+            const busy = message === 'busy', quiet = busy || message === 'cancelled' || message === 'not_enabled';
+            if (busy) heldBack();
             show(reverseErrorText(error), quiet ? 'note' : 'error', null,
-                reverseErrorText({message, ramBytes: error?.ramBytes}));
+                reverseErrorText({message, ramBytes: error?.ramBytes}), !busy);
+            if (busy) busyNoteShown = true;
             publishReverse({state: quiet ? 'idle' : 'error', fraction: 0, noted: quiet});
             throw error;
         }).finally(() => { running = null; cancelling = false; install.hidden = true; input.readOnly = false; delete input.dataset.reversing; delete element.dataset.reversing; delete bar.dataset.reversing; render(); });
@@ -775,6 +841,7 @@ export function createPromptEnhancer({node, input, editor, api, context, setText
     toggle.onchange = () => {
         draftRevision++;
         versions.value.enabled = toggle.checked;
+        if (wordsShown) show('');
         if (!toggle.checked) { cancelJob().catch(() => {}); versions.select('original'); apply(); }
         else if (blockedWhy()) {
             // A setting: it turns on now, and the rewrite waits for the user once the queue is free.
@@ -791,6 +858,7 @@ export function createPromptEnhancer({node, input, editor, api, context, setText
         noteTimer = setTimeout(() => { if (statusText.textContent === why) show(''); }, BLOCKED_NOTE_MS);
     };
     show(''); save(false); render();
+    if (speech) checkWords();
     function useOriginal(error) {
         // A successful rewrite discarded after an edit is a draft notice, not a failure.
         const stale = error?.message === 'stale';
@@ -901,8 +969,10 @@ export function createPromptEnhancer({node, input, editor, api, context, setText
         if (input.value === versions.text() && !model) return;
         if (waiting) { waiting = false; show(''); }
         versions.adopt(input.value, model); replacing = false; save(); render();
-    }, dispose() {
-        disposed = true; clearTimeout(busyTimer); clearTimeout(noteTimer); modelListeners.clear(); prestart.dispose(); cancelJob().catch(() => {}); input.removeEventListener('input', changed);
+        if (speech) checkWords();
+    }, checkWords: () => { if (speech) checkWords(); }, dispose() {
+        disposed = true; clearTimeout(busyTimer); clearTimeout(noteTimer); clearTimeout(wordsTimer); modelListeners.clear(); prestart.dispose(); cancelJob().catch(() => {}); input.removeEventListener('input', changed);
+        input.removeEventListener('input', typedWords); input.removeEventListener('blur', checkWords);
         input.removeEventListener('beforeinput', replace);
         input.removeEventListener('focus', onFocus);
     }};

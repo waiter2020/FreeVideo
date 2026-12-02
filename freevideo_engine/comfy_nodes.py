@@ -135,6 +135,29 @@ def step_cache_option(value):
     return {'step_cache': value} if value in STEP_CACHE_OPTIONS and value != 'none' else {}
 
 
+# The time the page showed beside Generate (web/studio.js), for the request's report only: not a generation setting,
+# and not kept in the workflow saved with the video.
+SHOWN_ESTIMATE_KEY = 'freevideo_estimate'
+
+
+def shown_estimate(prompt, node_id):
+    """The checked time a request's page showed ({estimate_seconds | estimate_range, estimate_parts?}), or None."""
+    node = prompt.get(str(node_id)) if isinstance(prompt, dict) else None
+    value = (node.get('inputs') or {}).get(SHOWN_ESTIMATE_KEY) if isinstance(node, dict) else None
+    from .diagnostic_resources import choice
+    found = choice(value) if isinstance(value, dict) else None
+    return {k: v for k, v in (found or {}).items() if k != 'level'} or None
+
+
+def without_shown_estimate(prompt, node_id):
+    """The prompt to save with the video: this node's inputs without the shown time."""
+    node = prompt.get(str(node_id)) if isinstance(prompt, dict) else None
+    if not isinstance(node, dict) or SHOWN_ESTIMATE_KEY not in (node.get('inputs') or {}):
+        return prompt
+    inputs = {k: v for k, v in node['inputs'].items() if k != SHOWN_ESTIMATE_KEY}
+    return dict(prompt, **{str(node_id): dict(node, inputs=inputs)})
+
+
 FAST_MODE_OPTIONS = ('none', *FAST_MODES)
 def fast_mode_option(value):
     """Bridge keyword for the Fastest mode widget; a workflow without it or with 'none' adds nothing."""
@@ -148,6 +171,15 @@ def video_package_option(value):
 
 
 UPSCALE_OPTIONS = ('2', '1.5', '1.2')  # two_pass.SCALES as the widget shows them
+
+
+def interrupted():
+    """Whether ComfyUI was asked to cancel the running prompt."""
+    try:
+        import comfy.model_management
+        return bool(comfy.model_management.processing_interrupted())
+    except Exception:
+        return False
 
 
 def upscale_option(value):
@@ -319,10 +351,14 @@ class FreeVideoGenerate(io.ComfyNode):
                 continue_from='', frames=0, first_frame_reference=False, voice_reference=False, hide_tail=False,
                 step_cache='none', upscale_factor='2', allow_empty_prompt=False, upscale_from='', upscale_to='',
                 native_h3_preset='', native_h3_error='', native_h3_video=None, fast_mode='none', video_package=''):
-        from .comfy_environment import control_process
-        from .gpu_pool import pool_enabled
-        if control_process() and pool_enabled():
-            raise RuntimeError('Generation requires a dispatched executor')
+        from .comfy_environment import NOT_DISPATCHED, control_process
+        # Still the control process only while its multi-GPU queue runs (comfy_pool.register_pool); that queue sends
+        # every generation to a card's own process, so one reaching here was not sent.
+        if control_process():
+            raise RuntimeError(NOT_DISPATCHED)
+        # A generation starts: the creation panel stops offering its first-run example prompts (first_generation.py).
+        from . import first_generation
+        first_generation.mark()
         if native_h3_error:
             raise ValueError(native_h3_error)
         package = video_package_option(video_package)
@@ -380,15 +416,35 @@ class FreeVideoGenerate(io.ComfyNode):
         from .background_compile import COMPILE
         from . import video_warm
         # Returns once the idle compile released the GPU and the engine lease; a lease the warm-up holds is not waited
-        # for, as the warm-up is stopped just below.
+        # for, as the warm-up is stopped (or joined) just below.
         COMPILE.stop(final=True, lease_held=video_warm.lease_held)
-        # A warm-up for this video gives the lease back; the worker and the encoder it placed stay for the video.
-        video_warm.stop()
+        # A warm-up for this video gives the lease back; the worker and the encoder it placed stay for the video. A
+        # plain text-to-video request waits instead for a preload of its own video model under way. The fastest mode
+        # builds its engine with an adapter and no video decoder, never the model a plain preload holds: it does not wait.
+        # Total frames alone (the creation panel and the Agent API send it with every video) still makes a plain request;
+        # continuing another video does not.
+        plain = not any((first, last, references, loras, conditioning, media, refine_from, upscale_from,
+                         any(value for name, value in options.items() if name != 'frames'),
+                         chain is not None and chain.get('count', 1) > 1, preview, hide_tail, frames_upscale,
+                         first_frame_reference, voice_reference, fast_mode_option(fast_mode)))
+        from .comfy_progress import publish
+        loading = []
+
+        def waiting():
+            # The page shows the existing model-loading stage while the video waits for the preload; it starts this
+            # request, so the later steps continue it without resetting (and stay so if the video loads the model itself).
+            loading.append(True)
+            publish(PromptServer.instance, node_id, {'label': 'Loading the model', 'phase': 'load', 'timing_phase': 'load',
+                                                     'new_request': True})
+        video_warm.stop(join=video_warm.request_geometry(
+            width, height, seconds, two_pass=two_pass, base_steps=base_steps, refine_steps=refine_steps,
+            scale=upscale_option(upscale_factor).get('upscale_factor', 2),
+            frames=options.get('frames')) if plain else None,
+            cancelled=interrupted, on_wait=waiting)
         from .comfy_media import continued, export
         import folder_paths
         import comfy.model_management as memory
         from comfy.utils import ProgressBar
-        from .comfy_progress import publish
         from .encoder_prewarm import IDLE
         from .resident_process import OWNER
         from .prompt_vlm.service import stop_prestart_for_generation
@@ -497,7 +553,9 @@ class FreeVideoGenerate(io.ComfyNode):
             embed = not comfy_args.disable_metadata
         except (ImportError, AttributeError):
             embed = True
-        graph = dict(prompt=getattr(cls.hidden, 'prompt', None), workflow=metadata.get('workflow')) if embed else None
+        shown = shown_estimate(getattr(cls.hidden, 'prompt', None), node_id)
+        graph = dict(prompt=without_shown_estimate(getattr(cls.hidden, 'prompt', None), node_id),
+                     workflow=metadata.get('workflow')) if embed else None
         if graph and refine_from:
             # The upscaled video is the full request's result: embed that
             # workflow, not one that points at this machine's preview file.
@@ -518,7 +576,7 @@ class FreeVideoGenerate(io.ComfyNode):
             logging.info('[FreeVideo] %s', line)
         if notes and PromptServer.instance is not None:
             PromptServer.instance.send_progress_text(said().rstrip('\n'), node_id)
-        publish(PromptServer.instance, node_id, {'label': 'Preparing video', 'new_request': True})
+        publish(PromptServer.instance, node_id, dict(label='Preparing video', **({} if loading else {'new_request': True})))
         try:
             output = comfy_bridge.generate(text, width, height, seconds, seed, output_root,
                 metadata=metadata.get('workflow', metadata), progress=progress, two_pass=two_pass,
@@ -542,6 +600,7 @@ class FreeVideoGenerate(io.ComfyNode):
                 **fast_mode_option(fast_mode),
                 **package,
                 fast_package_snapshot=chain.get('fast_package_snapshot') if chain is not None else None,
+                **({'shown_estimate': shown} if shown else {}),
                 **({'report_extra': {'chain': report_fields(chain)}} if chain is not None else {}))
             relative = output.relative_to(output_root)
             report = output.with_suffix('.request.json').read_text(encoding='utf-8')

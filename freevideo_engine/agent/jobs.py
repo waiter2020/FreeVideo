@@ -295,6 +295,29 @@ def length_problem(seconds, continued, prefix='', *, minimum=None, frames=None):
     return problem
 
 
+def short_parts(blocks, continued, full):
+    """Whether any continuing part of these blocks is shorter than `full` frames: such a video has fewer parts."""
+    return any(block['frames'] < full for index, block in enumerate(blocks) if index or continued)
+
+
+def chain_after(spec, runner, earlier=(0, False)):
+    """(parts, short) of the video a normalized generate spec makes: a new video, or with continue_from the video
+    of `earlier` (parts, short) it continues. The count parts_problems and the backend hold to the limit."""
+    from ..chain_plan import FULL_PART_FRAMES, plan
+    continued = bool(spec.get('continue_from'))
+    blocks = plan(spec['seconds'], max_frames=single_frame_limit(spec), continued=continued)['blocks']
+    parts, short = earlier if continued else (0, False)
+    full = runner.full_part_frames if runner is not None else FULL_PART_FRAMES
+    return parts + len(blocks), bool(short) or short_parts(blocks, continued, full)
+
+
+def chain_limit(spec, runner, short):
+    """The most parts the video of a normalized spec may have, as the backend counts them."""
+    from ..chain_plan import MAX_PARTS, parts_limit
+    return parts_limit(short, spec.get('first_frame_reference') is True,
+                       runner.max_parts if runner is not None else MAX_PARTS)
+
+
 def parts_problems(spec, runner, prefix='', *, editor=None, work=None, planned=None):
     """One video continues through a limited number of parts; say so before anything is generated.
 
@@ -323,7 +346,7 @@ def parts_problems(spec, runner, prefix='', *, editor=None, work=None, planned=N
     short_limit = parts_limit(True, spec.get('first_frame_reference') is True, limit)
 
     def short_blocks(blocks):
-        return any(block['frames'] < full for index, block in enumerate(blocks) if index or continued)
+        return short_parts(blocks, continued, full)
     try:
         with runner.lock:
             if editor is not None:
@@ -1388,12 +1411,18 @@ class Jobs:
             replace(row, candidate)
             return row
 
-    def queue_view(self):
-        """Describe ownership/order without exposing studio workflows or prompts."""
+    def queue_view(self, *, wait=True):
+        """Describe ownership/order without exposing studio workflows or prompts.
+
+        With wait=False the answer is None at once while another thread holds the chain runner (starting a chain
+        writes its receipts to disk under that lock), instead of waiting for it.
+        """
         runner = self.port.chain_runner()
         entries, chains, prompts = [], [], {}
         if runner is not None:
-            with runner.lock:
+            if not runner.lock.acquire(blocking=wait):
+                return None
+            try:
                 order = runner.active_ids() + runner.queue
                 order += [r['id'] for r in runner.records.values() if r['id'] not in order]
                 records = [runner.records[identity] for identity in dict.fromkeys(order)]
@@ -1407,6 +1436,8 @@ class Jobs:
                     for block in record['blocks']:
                         if block['prompt_id'] and block['state'] in ('queued', 'running'):
                             prompts[block['prompt_id']] = (record['id'], entry)
+            finally:
+                runner.lock.release()
         for row in self.active():
             if row.get('comfy'):
                 prompts[row['comfy']['prompt_id']] = (row['id'], dict(owner='agent', job_id=row['id'], state=row['status']))
@@ -1434,8 +1465,12 @@ class Jobs:
 
     def queue_note(self, row):
         """Where a waiting generation stands behind the work holding the GPU, and what a client does meanwhile."""
+        # The note only tells a client where it stands, so a status read never waits for it: while another job holds the
+        # chain runner to write its receipts, this read goes without the note and the next read carries it.
         try:
-            queue = self.queue_view()
+            queue = self.queue_view(wait=False)
+            if queue is None:
+                return {}
             ahead = queue['ahead'].get(row['id'])
             if not ahead or not ahead['count']:
                 return {}

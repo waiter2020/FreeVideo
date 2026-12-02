@@ -2,12 +2,14 @@
 import json
 import errno
 from pathlib import Path
+import os
 import re
 import sys
 
 from .long_paths import io_path, plain_text
 from .locking import ENGINE_BUSY
 from .diagnostics import Redactor
+from .i18n import fill
 from .tiers import STEP_CACHES, TIERS, on_mac, table_level
 from .two_pass import SCALES
 
@@ -560,6 +562,12 @@ PLACE_RULES = (
       "Choose a folder on the Mac's built-in disk.",
       '它不能安装 FreeVideo。'
       '请选择 Mac 内置硬盘上的文件夹。')),
+    (r'The installation folder is on a disk that does not support the file names and links', 'disk-format',
+     ('The FreeVideo environment cannot be installed in this location', '无法在这个位置安装 FreeVideo 的运行环境'),
+     ('It does not support the file operations that the FreeVideo environment needs. '
+      'Choose a folder in the home folder.',
+      '它不支持 FreeVideo 运行环境需要的文件操作。'
+      '请选择主文件夹里的文件夹。')),
     (r'The installation folder is on a disk formatted as FAT32', 'disk-format',
      ('This disk cannot hold the models', '这块硬盘放不下模型'),
      ('It is formatted as FAT32, which stores files up to 4 GB; the prompt model alone is 15.7 GB. '
@@ -686,19 +694,70 @@ ENVIRONMENT_FILES = 'Files are missing or changed in these ComfyUI environment p
 
 # Windows refused to load a file (Smart App Control or another application control policy).
 APPLICATION_CONTROL = r'WinError 4551|Application Control policy has blocked'
+# What happened, what can be done, and what turning it off costs: one line each, as the launcher looks each line up.
+# Facts only; the card does not advise turning it off.
+APPLICATION_CONTROL_LINES = (
+    ('Smart App Control in Windows blocked files that FreeVideo needs, so FreeVideo cannot run on this computer.',
+     'Windows 的“智能应用控制”拦截了 FreeVideo 需要的文件，FreeVideo 无法在这台电脑上运行。'),
+    ('Smart App Control cannot make an exception for one program. FreeVideo can run only if it is turned off: '
+     'search Windows for "Smart App Control" and open its settings.',
+     '智能应用控制不能为单个程序设置例外。只有关闭它，FreeVideo 才能运行：在 Windows 搜索中输入“智能应用控制”，打开它的设置。'),
+    ("Turning it off lowers Windows' protection against unknown programs. On some versions of Windows, "
+     'it can be turned on again only by resetting Windows.',
+     '关闭后，Windows 对未知程序的防护会降低；在部分 Windows 版本上，关闭后只有重置 Windows 才能重新打开。'),
+)
+APPLICATION_CONTROL_ACTION = tuple('\n'.join(line[zh] for line in APPLICATION_CONTROL_LINES) for zh in (0, 1))
 
-# vc_runtime.require() before the first import of torch, or torch's own error when c10.dll (which needs only the
-# Visual C++ runtime beside Windows' own libraries) could not be loaded or did not initialize (Windows error 126 or 1114).
-# The codes are matched, not the text, which Windows writes in the system language.
-VC_RUNTIME = (r'\[VC_RUNTIME_UNAVAILABLE (?:x64|ARM64)\]'
-              r'|\[WinError (?:126|1114)\][^"]{0,400}?Error loading "[^"\r\n]*[\\/]c10\.dll"')
+# vc_runtime.require() before the first import of torch, or torch's own error when c10.dll could not be loaded or did not
+# initialize (Windows error 126 or 1114), or torch_python.dll could not be loaded (126). c10.dll needs only the Visual C++
+# runtime beside Windows' own libraries. torch loads every DLL in torch/lib as the folder lists them, which on NTFS is
+# name order (exFAT and FAT32 are not sorted), so by torch_python.dll the torch libraries it imports have loaded, and so
+# have VCRUNTIME140.dll and MSVCP140.dll: what is left is the runtime's MSVCP140_ATOMIC_WAIT.dll, which is missing, not
+# failing to initialize. The codes are matched, not the text, which Windows writes in the system language.
+TORCH_RUNTIME_ERRORS = (r'\[WinError (126|1114)\][^"]{0,400}?Error loading "[^"\r\n]*[\\/](c10\.dll)"',
+                        r'\[WinError (126)\][^"]{0,400}?Error loading "[^"\r\n]*[\\/](torch_python\.dll)"')
+VC_RUNTIME = r'\[VC_RUNTIME_UNAVAILABLE (?:x64|ARM64)\]|' + '|'.join(TORCH_RUNTIME_ERRORS)
 VC_RUNTIME_TITLE = ('The Microsoft Visual C++ runtime is missing or not working', 'Microsoft Visual C++ 运行库缺失或无法使用')
 # The card's "Download runtime" key opens Microsoft's page (Main.qml, vcRuntimeLink); the person installs it there.
 VC_RUNTIME_NEXT = ('Choose "Download runtime", download and install the {arch} version from the Microsoft page, then choose "Retry installation".',
                    '请点击“下载运行库”，在微软页面下载并安装 {arch} 版本，然后点击“重试安装”。')
+# local_models.CrowdedFolder: a model folder held too many files, or too many possible models, to check one by one. The
+# folder is filled in after the sentence is translated ({folder}); a folder the person added under "Reuse models" on the
+# launcher's Models page can also be removed there.
+MODEL_FOLDER_CROWDED = r'^\[MODEL_FOLDER_CROWDED\] (.+)$'
+MODEL_FOLDER_CROWDED_TITLE = ('Too many files to check in a model folder', '模型文件夹中的文件太多，无法检查')
+MODEL_FOLDER_CROWDED_REUSED = (
+    '"{folder}" holds too many files that could be models for FreeVideo to check one by one. Skip this folder and '
+    'download the models instead, or remove it from "Reuse models" on the Models page.',
+    '“{folder}”里可能是模型的文件太多，FreeVideo 无法逐个核对。可以跳过这个文件夹、改为下载需要的模型，或在“模型”页的“复用已有模型”里把它移除。')
+MODEL_FOLDER_CROWDED_FOUND = (
+    '"{folder}" holds too many files that could be models for FreeVideo to check one by one. Skip this folder and '
+    'download the models instead.',
+    '“{folder}”里可能是模型的文件太多，FreeVideo 无法逐个核对。可以跳过这个文件夹，改为下载需要的模型。')
+# With offline packages nothing is downloaded: the folder is removed from "Reuse models", or a package's own folder tidied.
+MODEL_FOLDER_CROWDED_OFFLINE_REUSED = (
+    '"{folder}" holds too many files that could be models for FreeVideo to check one by one. Offline packages cannot '
+    'download the models instead, so remove this folder from "Reuse models" on the Models page.',
+    '“{folder}”里可能是模型的文件太多，FreeVideo 无法逐个核对。使用离线包时不能改为下载，请在“模型”页的“复用已有模型”里把它移除。')
+MODEL_FOLDER_CROWDED_OFFLINE_PACKAGE = (
+    '"{folder}" holds too many files that could be models for FreeVideo to check one by one. Move the files that are '
+    'not models out of this folder, then try again.',
+    '“{folder}”里可能是模型的文件太多，FreeVideo 无法逐个核对。请把不是模型的文件移出这个文件夹，然后重试。')
 VC_RUNTIME_FILES = ('Not loaded: %s', '未能加载：%s')
 VC_RUNTIME_FILE = ('%s (Windows error %s)', '%s（Windows 错误 %s）')
 VC_RUNTIME_JOIN = ('; ', '；')
+# Every file that did not load was found but is built for another processor type (Windows error 193): installing the
+# runtime does not change that, so this card has no "Download runtime" key and asks for a report instead.
+VC_RUNTIME_ARCH_TITLE = ('A Visual C++ runtime file is for another type of processor',
+                         'Visual C++ 运行库文件与这台电脑的处理器类型不符')
+VC_RUNTIME_ARCH_NEXT_ONE = ('Windows found this file, but it is built for another type of processor and cannot be used. '
+                            'Installing the runtime again does not change this. Choose "Report a problem" and send the report.',
+                            '系统找到了这个文件，但它是为其他类型的处理器构建的，无法使用。重新安装运行库也无法解决。'
+                            '请点击“提交问题”并发送报告。')
+VC_RUNTIME_ARCH_NEXT = ('Windows found these files, but they are built for another type of processor and cannot be used. '
+                        'Installing the runtime again does not change this. Choose "Report a problem" and send the report.',
+                        '系统找到了这些文件，但它们是为其他类型的处理器构建的，无法使用。重新安装运行库也无法解决。'
+                        '请点击“提交问题”并发送报告。')
 # The one package that fits every FreeVideo computer. Microsoft's page: "The X64
 # Redistributable package contains both ARM64 and X64 binaries. This package makes it easy to install required Visual C++
 # ARM64 binaries when the X64 Redistributable is installed on an ARM64 device." So on Windows on Arm it serves a native ARM64
@@ -712,11 +771,15 @@ def vc_runtime_failure(text, zh=False):
     if marked:
         rows = re.findall(r'([\w.-]+\.dll) \(Windows error (\w+)\)', marked.group(2))
     else:
-        found = re.search(r'\[WinError (126|1114)\][^"]{0,400}?Error loading "[^"\r\n]*[\\/](c10\.dll)"', text)
+        found = next(filter(None, (re.search(pattern, text) for pattern in TORCH_RUNTIME_ERRORS)), None)
         if not found:
             return None
         rows = [(found.group(2), found.group(1))]
     files = VC_RUNTIME_JOIN[zh].join(VC_RUNTIME_FILE[zh] % row for row in rows)
+    if rows and all(code == '193' for _name, code in rows):
+        next_step = (VC_RUNTIME_ARCH_NEXT_ONE if len(rows) == 1 else VC_RUNTIME_ARCH_NEXT)[zh]
+        return dict(title=VC_RUNTIME_ARCH_TITLE[zh], detail=VC_RUNTIME_FILES[zh] % files + '\n' + next_step,
+                    action='', kind='vc-runtime-arch')
     return dict(title=VC_RUNTIME_TITLE[zh], detail=VC_RUNTIME_FILES[zh] % files + '\n' + VC_RUNTIME_NEXT[zh].format(arch=VC_RUNTIME_PACKAGE),
                 action='', kind='vc-runtime')
 
@@ -728,6 +791,44 @@ STARTUP_ERRORS = (
     (r'ModuleNotFoundError|No module named|DLL load failed', ('A required component is missing', '缺少必需的组件')),
     (r'PermissionError|Access is denied|WinError 5\b', ('Access was denied', '访问被拒绝')),
 )
+
+
+# CUDA shows no device: the launcher's own check before ComfyUI starts, or Torch's sentence when ComfyUI quit on it.
+NO_CUDA_DEVICES = r'\[CUDA_NO_DEVICES\]|^RuntimeError: No CUDA GPUs are available'
+NO_CUDA_DEVICES_CARD = (
+    ('CUDA found no usable graphics card', 'CUDA 没有找到可用的显卡'),
+    ('CUDA found no NVIDIA graphics card that FreeVideo can use, so ComfyUI did not start.',
+     'CUDA 没有找到 FreeVideo 可以使用的 NVIDIA 显卡，所以 ComfyUI 没有启动。'),
+    ('Restart the computer and open FreeVideo again. Update the NVIDIA driver to version 580 or newer. '
+     'On a laptop, make sure the NVIDIA graphics card is enabled and not switched off by the graphics mode of the laptop. '
+     'If you are connected through Remote Desktop, open FreeVideo on the computer itself instead. If it still fails, export the report.',
+     '请重启电脑后重新打开 FreeVideo。请将 NVIDIA 显卡驱动更新到 580 或更新版本。'
+     '笔记本电脑请确认 NVIDIA 显卡已启用，没有被笔记本的显卡模式关闭。'
+     '通过远程桌面连接时，请在这台电脑本机上打开 FreeVideo。仍然失败时，可以导出报告。'))
+
+
+# The variable names a list of devices, and one that matches none hides every card: the steps above cannot help then.
+NO_CUDA_DEVICES_HIDDEN = (
+    ('The environment variable CUDA_VISIBLE_DEVICES is set to "{value}" and hides every graphics card from CUDA. '
+     'Remove it from the environment variables of the system, then open FreeVideo again. If it still fails, export the report.',
+     '已设置环境变量 CUDA_VISIBLE_DEVICES，值为“{value}”，它把所有显卡都对 CUDA 隐藏了。'
+     '请在系统的环境变量中删除它，然后重新打开 FreeVideo。仍然失败时，可以导出报告。'),
+    ('The environment variable CUDA_VISIBLE_DEVICES is set to an empty value and hides every graphics card from CUDA. '
+     'Remove it from the environment variables of the system, then open FreeVideo again. If it still fails, export the report.',
+     '已设置环境变量 CUDA_VISIBLE_DEVICES，值为空，它把所有显卡都对 CUDA 隐藏了。'
+     '请在系统的环境变量中删除它，然后重新打开 FreeVideo。仍然失败时，可以导出报告。'))
+
+
+def _no_cuda_devices_card(summary, zh):
+    title, cause, steps = (part[zh] for part in NO_CUDA_DEVICES_CARD)
+    found = re.search(r'NVIDIA driver ([\w.]+) \(([^)]*)\)', summary)
+    seen = fill(DETECTED_DRIVER[zh], dict(model=found[2], version=found[1])) + '\n' if found else ''
+    # The launcher's own check names the variable it saw and whether the driver shows a card without it; the Torch
+    # sentence in a log does neither. The value may hold spaces ("0, 1"): it runs to the closing bracket of the line.
+    hidden = re.search(r'^CUDA devices: .*CUDA_VISIBLE_DEVICES (.+)\)[ \t\r]*$', summary, re.M)
+    if hidden and hidden[1] != 'unset' and re.search(r'^CUDA devices without CUDA_VISIBLE_DEVICES: [1-9]', summary, re.M):
+        steps = NO_CUDA_DEVICES_HIDDEN[1][zh] if hidden[1] == 'empty' else fill(NO_CUDA_DEVICES_HIDDEN[0][zh], dict(value=hidden[1][:60]))
+    return dict(title=title, detail=seen + cause + '\n' + steps, action='', kind='gpu-no-cuda-devices')
 
 
 def _startup_cause(summary, zh):
@@ -822,29 +923,38 @@ def model_mismatch_package(value, zh=False):
     return pack_title(paths[-1], zh) if paths else pack_title('models/encoder/', zh)
 
 
-# Shown instead of the missing-driver card when the system lists no NVIDIA graphics card.
+# The missing-driver card's text when the system's list of graphics adapters says more. Each is a title pair, then an
+# action pair, then the action when FreeVideo is starting, whose button is "Retry launch" (card_text picks).
+# Shown instead of the missing-driver card when the system lists no NVIDIA graphics card. It names no button.
 UNSUPPORTED_VENDOR = (
-    ('No NVIDIA graphics card was found',
-     'FreeVideo requires an NVIDIA RTX 30 series or newer graphics card, including professional cards of the same '
+    ('No NVIDIA graphics card was found', '未找到 NVIDIA 显卡'),
+    ('FreeVideo requires an NVIDIA RTX 30 series or newer graphics card, including professional cards of the same '
      'generation, with 8 GB of graphics memory or more recommended. It also runs on Macs with Apple silicon (preview). '
-     'The graphics card in this computer cannot run FreeVideo.'),
-    ('未找到 NVIDIA 显卡',
+     'The graphics card in this computer cannot run FreeVideo.',
      'FreeVideo 需要 NVIDIA RTX 30 系列或更新的显卡（含同代专业卡，建议显存 8 GB 以上），或 Apple 芯片的 Mac（预览版）。'
      '这台电脑的显卡无法运行 FreeVideo。'))
 
 # The system lists an NVIDIA card but no driver answers.
 DRIVER_FOR_LISTED_CARD = (
-    ('No driver is installed for the NVIDIA graphics card',
-     'Install the NVIDIA driver, version 580 or newer, restart the computer, then click "Retry installation".'),
-    ('NVIDIA 显卡未安装驱动',
-     '请安装 580 或更新版本的 NVIDIA 显卡驱动，重启电脑后点击“重试安装”。'))
+    ('No driver is installed for the NVIDIA graphics card', 'NVIDIA 显卡未安装驱动'),
+    ('Install the NVIDIA driver, version 580 or newer, restart the computer, then click "Retry installation".',
+     '请安装 580 或更新版本的 NVIDIA 显卡驱动，重启电脑后点击“重试安装”。'),
+    ('Install the NVIDIA driver, version 580 or newer, restart the computer, then click "Retry launch".',
+     '请安装 580 或更新版本的 NVIDIA 显卡驱动，重启电脑后点击“重试启动”。'))
 
 # Windows lists the card under the model name its NVIDIA driver wrote, so a driver is installed, yet none answers.
 DRIVER_NOT_WORKING = (
-    ('The NVIDIA graphics driver is not working',
-     'Reinstall the NVIDIA driver, version 580 or newer, restart the computer, then click "Retry installation".'),
-    ('NVIDIA 显卡驱动未正常工作',
-     '请重新安装 580 或更新版本的 NVIDIA 显卡驱动，重启电脑后点击“重试安装”。'))
+    ('The NVIDIA graphics driver is not working', 'NVIDIA 显卡驱动未正常工作'),
+    ('Reinstall the NVIDIA driver, version 580 or newer, restart the computer, then click "Retry installation".',
+     '请重新安装 580 或更新版本的 NVIDIA 显卡驱动，重启电脑后点击“重试安装”。'),
+    ('Reinstall the NVIDIA driver, version 580 or newer, restart the computer, then click "Retry launch".',
+     '请重新安装 580 或更新版本的 NVIDIA 显卡驱动，重启电脑后点击“重试启动”。'))
+
+
+def card_text(card, zh, launch=False):
+    """(title, action) of one of the tables above in one language; launch: FreeVideo is starting."""
+    action = card[2] if launch and len(card) > 2 else card[1]
+    return card[0][zh], action[zh]
 
 
 # What each download source returned, as one short line per host and route on
@@ -934,6 +1044,27 @@ def source_lines(lines, zh=False):
     return list(rows.values())[-SOURCE_CARD_LINES:]
 
 
+# The installed-but-not-running card when Windows says why the NVIDIA card does not run (device_status.nvidia_state):
+# a title pair and an action pair for each state. The driver that did not start keeps the words of DRIVER_NOT_WORKING.
+NVIDIA_DEVICE_CARDS = {
+    'disabled': (
+        ('The NVIDIA graphics card is disabled', 'NVIDIA 显卡已被禁用'),
+        ('Open Device Manager, right-click the NVIDIA graphics card under "Display adapters", choose "Enable device", '
+         'then click "Retry installation".',
+         '请打开设备管理器，在“显示适配器”下右键点击 NVIDIA 显卡，选择“启用设备”，然后点击“重试安装”。')),
+    'failed': (
+        ('The NVIDIA graphics driver is not working', 'NVIDIA 显卡驱动未正常工作'),
+        ('Reinstall the NVIDIA driver, version 580 or newer, restart the computer, then click "Retry installation".',
+         '请重新安装 580 或更新版本的 NVIDIA 显卡驱动，重启电脑后点击“重试安装”。')),
+    'absent': (
+        ('The NVIDIA graphics card is not available right now', 'NVIDIA 显卡当前不可用'),
+        ('Windows does not detect the NVIDIA graphics card right now. If the computer maker\'s control app sets a graphics '
+         'mode, such as integrated graphics only, switch to a mode that uses the NVIDIA card; if the card is external, make '
+         'sure it is connected. Then restart the computer and click "Retry installation".',
+         'Windows 当前检测不到 NVIDIA 显卡。如果电脑厂商的控制软件设置了显卡模式（例如仅使用集成显卡），请切换到使用 NVIDIA 显卡的模式；'
+         '如果是外接显卡，请确认已连接。然后重启电脑，点击“重试安装”。')),
+}
+
 # Graphics card families that all predate compute capability 8.0 (Ampere), by the name the driver reports.
 BELOW_COMPUTE_FLOOR = re.compile(
     r'\b(?:GeForce\s+)?(?:GT|GTS|GTX)\s*\d'            # GeForce 8 to GTX 16 series, including GT 730
@@ -944,6 +1075,16 @@ BELOW_COMPUTE_FLOOR = re.compile(
     r'|\bTesla\s+[KMPVT]\d'
     r'|\bGeForce\s+MX\s*(?:[1-4]\d0|550)\b'            # MX110 to MX550; the MX570 is Ampere and stays supported
     r'|\bNVS\s*\d', re.I)
+
+# Card lines made with values. The launcher looks each line of a card up in the interface language's file; a line made
+# with values is found by the pair it was made from (launcher_session.Session._paired), and the files keep the {names}.
+DETECTED_DRIVER = ('Detected: {model}, driver {version}', '检测到：{model}，驱动 {version}')
+DETECTED = ('Detected: {model}', '检测到：{model}')
+DETECTED_TWO = ('Detected: {first}, {second}', '检测到：{first}、{second}')
+INSTALLED_DRIVER = ('Installed driver: {version}', '当前驱动版本：{version}')
+VALUE_LINES = (DETECTED_DRIVER, DETECTED, DETECTED_TWO, INSTALLED_DRIVER, NO_CUDA_DEVICES_HIDDEN[0])
+# A card found only in the PCI list has no model name: the line names it in words of the interface language.
+DETECTED_NVIDIA = ('Detected: NVIDIA graphics card', '检测到：NVIDIA 显卡')
 
 
 def launcher_failure(value, *, zh=False, **options):
@@ -965,8 +1106,53 @@ def launcher_failure(value, *, zh=False, **options):
     return failure
 
 
+# Starting an installed or offline FreeVideo: the launcher's button is "Retry launch", not "Retry installation".
+LAUNCH_ACTIONS = {
+    'gpu-driver-old': ('Update the NVIDIA driver to version 580 or newer, restart the computer, then click "Retry launch".',
+                       '请将 NVIDIA 显卡驱动更新到 580 或更新版本，重启电脑后点击“重试启动”。'),
+    'gpu-driver-missing': ('If this computer has an NVIDIA graphics card, install NVIDIA driver 580 or newer, '
+                           'restart the computer, then click "Retry launch".',
+                           '如果这台电脑有 NVIDIA 显卡，请安装 580 或更新版本的 NVIDIA 显卡驱动，重启电脑后点击“重试启动”。'),
+}
+
+# The installation check found the problem before anything was installed: the launcher stays on the check and its button is
+# "Check again". The check is not kept, so after a restart the launcher opens on another page; {button} is that page's
+# button (Session.restart_button), filled in after the sentence is translated.
+CHECK_ACTIONS = {
+    'gpu-driver-old': ('Update the NVIDIA driver to version 580 or newer, then click "Check again". If the computer has '
+                       'restarted, open FreeVideo and click "{button}".',
+                       '请将 NVIDIA 显卡驱动更新到 580 或更高版本，然后点击“重新检查”。如果电脑已经重启，请打开 FreeVideo，'
+                       '再点击“{button}”。'),
+}
+
+
+# A setup that was stopped is no failure: this launcher stopped it (the Stop button, or closing the launcher), Windows signed
+# out or shut down, or something else sent it a stop signal. Completed files are kept and "Check & resume" continues.
+# The title already says it stopped, so a plain stop does not say it again; the card is neutral, not an error.
+SETUP_STOPPED_TITLE = ('Installation stopped', '安装已停止')
+SETUP_STOPPED = {
+    'setup-stopped': ('Completed files are kept; select Check & resume to continue.',
+                      '已完成的文件会保留，点“检查并继续”可继续安装。'),
+    'setup-stopped-session': ('Installation stopped when Windows signed out or restarted. Completed files are kept; '
+                              'select Check & resume to continue.',
+                              '安装因 Windows 注销或重启而停止。已完成的文件会保留，点“检查并继续”可继续安装。'),
+}
+_SETUP_INTERRUPTED = re.compile(r'^(?:KeyboardInterrupt: )?Setup interrupted by signal \d+(?:; Windows console event (\d+)\b.*)?$')
+
+
+def setup_stopped(text):
+    """'setup-stopped', 'setup-stopped-session' (Windows sign-out or shutdown) or '' for the first line of a failure."""
+    first = next((line.strip() for line in str(text).splitlines() if line.strip()), '')
+    if first in ('Stopped; files retained', 'RuntimeError: Stopped; files retained'):
+        return 'setup-stopped'
+    found = _SETUP_INTERRUPTED.match(first)
+    if not found:
+        return ''
+    return 'setup-stopped-session' if found.group(1) in ('5', '6') else 'setup-stopped'
+
+
 def _launcher_failure(value, *, zh=False, other_disk=False, disk_name='', can_repair=False, repairs_comfy=False,
-                      unavailable='none', model_package='', exception=None):
+                      unavailable='none', model_package='', exception=None, launch=False, check=False, reuse_folders=(), crowded_folder='', offline=False):
     """Short guidance for known failures; callers retain the full error separately.
 
     other_disk: the launcher can offer another disk with enough room (macOS).
@@ -977,6 +1163,11 @@ def _launcher_failure(value, *, zh=False, other_disk=False, disk_name='', can_re
     exception: the launcher's record of the exception behind the message (diagnostic_resources.exception_details:
         class names and errno, no text), when the message is that exception's str(); it tells an unexpected
         failure from a message the launcher wrote itself.
+    launch: the failure is of starting FreeVideo, whose button is "Retry launch" (LAUNCH_ACTIONS).
+    reuse_folders: the folders the person added under "Reuse models" on the Models page; one of them that held too much to
+        check can be removed there.
+    crowded_folder: that folder as the unredacted error names it; the card shows it whole (the text handed in is redacted).
+    offline: the failure is of preparing offline packages, which download nothing: the folder cannot be skipped there.
     """
     if not value:
         return dict(title='', detail='', action='', kind='')
@@ -988,6 +1179,21 @@ def _launcher_failure(value, *, zh=False, other_disk=False, disk_name='', can_re
     cause = re.sub(r'^(?:[A-Za-z_][\w.]*(?:Error|Exception)):\s*', '', causes[index]) if len(causes) > index else ''
     if cause == ENGINE_BUSY:
         return dict(title=ENGINE_BUSY_TITLE[zh], detail=ENGINE_BUSY_DETAIL[zh], action='', kind='engine-busy')
+    # The stop note names the installation's Check & resume; a launch failure keeps its own card and Retry launch.
+    stopped = '' if launch else setup_stopped(text)
+    if stopped:
+        return dict(title=SETUP_STOPPED_TITLE[zh], detail=SETUP_STOPPED[stopped][zh], action='', kind=stopped)
+    crowded = re.search(MODEL_FOLDER_CROWDED, text, re.M)
+    if crowded:
+        folder = crowded_folder or crowded.group(1).strip()
+        same = lambda path: os.path.normcase(os.path.normpath(str(path)))
+        removable = same(folder) in {same(path) for path in reuse_folders or ()}
+        if offline:
+            detail = MODEL_FOLDER_CROWDED_OFFLINE_REUSED if removable else MODEL_FOLDER_CROWDED_OFFLINE_PACKAGE
+        else:
+            detail = MODEL_FOLDER_CROWDED_REUSED if removable else MODEL_FOLDER_CROWDED_FOUND
+        return dict(title=MODEL_FOLDER_CROWDED_TITLE[zh], kind='model-folder-crowded', folder=folder, removable=removable,
+                    offline=bool(offline), detail=detail[zh], action='')
     from .offline_errors import alias_failure, guidance
     if alias_failure(text):
         return dict(title=guidance('title', zh), detail=guidance('runtime-alias', zh),
@@ -1100,6 +1306,8 @@ def _launcher_failure(value, *, zh=False, other_disk=False, disk_name='', can_re
                     action='重新检查' if zh else 'Check again')
     # A block by Windows' application control is not a missing file: its own card applies (rules below).
     if text.startswith('ComfyUI could not start.') and not _stopped_on_application_control(summary):
+        if re.search(NO_CUDA_DEVICES, summary, re.M):
+            return _no_cuda_devices_card(summary, zh)
         if can_repair and repairs_comfy and (_stopped_on_missing_module(summary) or ENVIRONMENT_FILES in summary):
             return dict(title=DEPENDENCIES[0][zh], detail='', action=DEPENDENCIES[1][zh], kind='dependencies')
         action = ('完整日志在详情里；使用已有的 ComfyUI 时，请用原来的启动器检查。' if zh else
@@ -1222,8 +1430,8 @@ def _launcher_failure(value, *, zh=False, other_disk=False, disk_name='', can_re
         # Both carry ComfyUI's log, whose unrelated lines must not pick the card.
         (r'ComfyUI is still starting or could not load FreeVideo', 'comfy-nodes',
          ('ComfyUI did not load FreeVideo', 'ComfyUI 未加载 FreeVideo'),
-         ('Click Retry. If it stops here again, the ComfyUI log in the details shows why the FreeVideo nodes did not load; export the report to send it.',
-          '请点“重试”。仍然停在这里时，可以导出报告。')),
+         ('Choose "Retry launch". If it stops here again, the ComfyUI log in the details shows why the FreeVideo nodes did not load; export the report and send it to us.',
+          '请点“重试启动”。仍然停在这里时，详情中的 ComfyUI 日志会说明 FreeVideo 节点为什么没有加载；请导出报告发给我们。')),
         (r'ComfyUI is already running\. Restart it once', 'comfy-restart',
          ('Restart ComfyUI to load FreeVideo', '需要重启 ComfyUI 才能加载 FreeVideo'),
          ('Close the ComfyUI that is running now, then click "Connect again".', '请关闭正在运行的 ComfyUI，然后点击“重新连接”。')),
@@ -1353,11 +1561,10 @@ def _launcher_failure(value, *, zh=False, other_disk=False, disk_name='', can_re
           'Controlled folder access, and the exclusions list), then click Retry installation.',
           '安全软件或 Windows 的保护功能拦截了 FreeVideo 运行环境中的 Python 文件。请在其中允许 FreeVideo 所在的文件夹'
           '（Windows 安全中心：病毒和威胁防护 → 管理勒索软件防护 → 受控文件夹访问，以及排除项），然后点“重试安装”。')),
-        # Windows refuses PyTorch's unsigned DLLs under Smart App Control; reinstalling changes nothing.
+        # Windows refuses unsigned files under Smart App Control: PyTorch's DLLs, or the loader files Triton builds on
+        # this computer. Reinstalling changes nothing, and it has no exception for one program.
         (APPLICATION_CONTROL, 'app-control',
-         ('Windows blocked some runtime files', 'Windows 拦截了运行组件'),
-         ('Smart App Control in Windows blocked these files. Search Windows for "Smart App Control", or open Windows Security → App & browser control → Smart App Control settings.',
-          'Windows 的“智能应用控制”拦截了这些文件。在 Windows 中搜索“智能应用控制”，或打开“Windows 安全中心 → 应用和浏览器控制 → 智能应用控制设置”。')),
+         ('Windows blocked some runtime files', 'Windows 拦截了运行组件'), APPLICATION_CONTROL_ACTION),
         (r'PermissionError|Access is denied|Permission denied|WinError 5\b|os error 5\b', 'permission',
          ('Access denied', '访问被拒绝'),
          ('Choose an installation folder you can write to, then retry.', '选择有写入权限的安装目录后重试。')),
@@ -1406,16 +1613,20 @@ def _launcher_failure(value, *, zh=False, other_disk=False, disk_name='', can_re
         if re.search(pattern, text, re.I):
             if kind in WITHOUT_REPAIR and not can_repair:
                 action = WITHOUT_REPAIR[kind].get(unavailable) or WITHOUT_REPAIR[kind].get('none', WITHOUT_REPAIR_NONE)
+            if launch and kind in LAUNCH_ACTIONS:
+                action = LAUNCH_ACTIONS[kind]
+            elif check and kind in CHECK_ACTIONS:
+                action = CHECK_ACTIONS[kind]
             detail = ''
             if kind == 'gpu-driver-old':
                 version, model = re.search(r'NVIDIA driver(?: ([\w.]+))?(?: \(([^)]*)\))? is older than 580', text, re.I).groups()
                 if model and version:
-                    detail = ('检测到：%s，驱动 %s' if zh else 'Detected: %s, driver %s') % (model, version)
+                    detail = fill(DETECTED_DRIVER[zh], dict(model=model, version=version))
                 elif model:
                     # The CUDA fallback names the card but reads no driver version.
-                    detail = ('检测到：%s' if zh else 'Detected: %s') % model
+                    detail = fill(DETECTED[zh], dict(model=model))
                 elif version:
-                    detail = ('当前驱动版本：' if zh else 'Installed driver: ') + version
+                    detail = fill(INSTALLED_DRIVER[zh], dict(version=version))
                 else:
                     detail = ''
                 # The launcher's failure card shows the action only when there is no detail, so the
@@ -1425,11 +1636,11 @@ def _launcher_failure(value, *, zh=False, other_disk=False, disk_name='', can_re
                 # The card names the model only; its compute capability stays in the exported report.
                 found = re.search(r'\[CUDA_ARCH_UNSUPPORTED\]\s+(.+?)\s+\(SM\w+; compute capability ([\d.]+);', text)
                 if found:
-                    detail = ('检测到：%s' if zh else 'Detected: %s') % found[1]
+                    detail = fill(DETECTED[zh], dict(model=found[1]))
                     return dict(title=title[zh], detail=detail + '\n' + action[zh], action='', kind=kind)
                 found = re.search(r'\[CUDA_ARCH_UNSUPPORTED\]\s+(.+?)\s+\(SMunknown;', text)
                 if found:
-                    detail = ('检测到：%s' if zh else 'Detected: %s') % found[1]
+                    detail = fill(DETECTED[zh], dict(model=found[1]))
                     return dict(title=title[zh], detail=detail + '\n' + action[zh], action='', kind=kind)
             if kind == 'package-resolution':
                 found = re.search(r'Required packages cannot be installed on this computer: ([^\r\n]+?)\.(?:\r?\n|$)', text)
@@ -1446,7 +1657,7 @@ def _launcher_failure(value, *, zh=False, other_disk=False, disk_name='', can_re
                 found = re.search(r'\[CUDA_INIT_FAILED\] NVIDIA driver ([\w.]+) \(([^)]*)\)', text, re.I)
                 if found:
                     version, model = found.groups()
-                    detail = ('检测到：%s，驱动 %s' if zh else 'Detected: %s, driver %s') % (model, version)
+                    detail = fill(DETECTED_DRIVER[zh], dict(model=model, version=version))
                     return dict(title=title[zh], detail=detail + '\n' + action[zh], action='', kind=kind)
             return dict(title=title[zh], detail=detail, action=action[zh], kind=kind)
     # Validation messages are already actionable. Show the cause, not a stack
@@ -1956,10 +2167,14 @@ def generation_failure(run, exit_code=None, *, repair=None):
     return value
 
 
-def startup_failure(message, log, *, exit_code=None, context=None, crash=None):
+def startup_failure(message, log, *, exit_code=None, context=None, crash=None, checks=None):
     detail = _read(Path(log), 8192, tail=True).strip()
     if exit_code is not None:
         message += '\nProcess exit code: ' + str(exit_code)
+    if checks:
+        # What the launcher's checks of the started ComfyUI found while it waited: no folder, only fixed words.
+        message += '\nChecks over %d s: %s' % (checks['seconds'], ', '.join(
+            '%s (%d)' % item for item in sorted(checks['found'].items())))
     if crash:
         # The module Windows recorded for this process's crash (crash_event.read), or why it could not be read.
         from .crash_event import line

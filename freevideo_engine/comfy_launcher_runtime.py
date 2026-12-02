@@ -39,6 +39,8 @@ TEMPLATE = 'FreeVideo-All-in-One.json'
 # Best-effort cancellation must not hold application shutdown hostage. The
 # daemon's join is a wall-clock bound even if a server trickles HTTP bytes.
 SHUTDOWN_CANCEL_SECONDS = 3.
+# What a task this launcher stopped says; failure_details shows it as a stop, not as an error.
+STOPPED = 'Stopped; files retained'
 SHUTDOWN_REQUEST_SECONDS = .5
 # After this long the card says ComfyUI is still loading; the wait goes on while the process lives, up to
 # the limit. The log is no signal: importing Torch and its libraries can print nothing for minutes.
@@ -405,14 +407,18 @@ def get_json(url, timeout=2):
 
 
 def server_info(url):
+    """What answers at `url`. When nothing does, 'reason' says why FreeVideo's own address gave no answer:
+    no_answer_in_time, refused, not_freevideo or failed."""
     url = loopback_url(url)
+    reason = 'failed'
     try:
         value = get_json(url + '/freevideo/launcher')
         if (isinstance(value, dict) and value.get('protocol') == PROTOCOL
                 and all(isinstance(value.get(k), str) and value[k] for k in ('source', 'engine_root', 'comfy_root'))):
             return dict(value, status='freevideo')
-    except (OSError, ValueError):
-        pass
+        reason = 'not_freevideo'
+    except (OSError, ValueError) as error:
+        reason = no_answer_reason(error)
     try:
         value = get_json(url + '/system_stats')
         if isinstance(value, dict) and 'system' in value:
@@ -421,7 +427,36 @@ def server_info(url):
             return dict(status='restart-required', main=main)
     except (OSError, ValueError):
         pass
-    return dict(status='offline')
+    return dict(status='offline', reason=reason)
+
+
+def no_answer_reason(error):
+    """A request's failure in a word: no answer in time, refused (nothing listens), or failed (anything else)."""
+    reason = getattr(error, 'reason', error)   # urllib wraps the socket error
+    if isinstance(reason, (TimeoutError, socket.timeout)):
+        return 'no_answer_in_time'
+    if isinstance(reason, ConnectionRefusedError):
+        return 'refused'
+    return 'failed'
+
+
+def mismatched_paths(info, root, engine, source):
+    """The keys of a FreeVideo answer whose folder is not the selected one (key names only, never the folders)."""
+    return [key for key, path in (('comfy_root', root), ('engine_root', engine), ('source', source))
+            if not info.get(key) or resolved(info[key]) != resolved(path)]
+
+
+def start_check(info, root, engine, source):
+    """One check of a starting ComfyUI, in words that name no folder (launch.json, the failure details)."""
+    if info.get('status') == 'freevideo':
+        try:
+            keys = mismatched_paths(info, root, engine, source)
+        except (OSError, ValueError):
+            keys = ['unreadable']
+        return 'FreeVideo answered for other folders: ' + ', '.join(keys) if keys else 'FreeVideo answered'
+    if info.get('status') == 'restart-required':
+        return 'ComfyUI answered without FreeVideo'
+    return 'no answer: ' + str(info.get('reason') or 'failed')
 
 
 def bind_check(hostname, port):
@@ -790,6 +825,10 @@ class LauncherRunner(SetupRunner):
         return super().command(root, arguments)
 
 
+# One value per launcher process (see Controller.launcher_session).
+LAUNCHER_SESSION = secrets.token_hex(16)
+
+
 class Controller:
     def __init__(self, source, *, child_environment=None):
         self.source = Path(source)
@@ -799,7 +838,11 @@ class Controller:
         self.thread = None
         self._access_poll_thread = None
         self.cancelled = threading.Event()
+        self.stop_reason = 'stop'  # 'exit' when closing the launcher stopped the task
         self.server = None
+        # The ComfyUI this launcher started that ran out its start wait without ever answering: its pid and when it
+        # was created, so the next Connect stops that one process tree and no other program (_connect_comfy).
+        self.unanswered_start = None
         self._exit_seen = None
         self.server_url = None
         self.server_address = None
@@ -807,6 +850,9 @@ class Controller:
         self.access_configuration = None
         # Shared only by the ComfyUI this controller starts and the access proxy in front of it.
         self.hop_secret = secrets.token_urlsafe(32)
+        # This launcher run: written into an exit record and given to each ComfyUI it starts (engine_exit.current).
+        # The run is the launcher process, not this controller: a package makes a new controller on every connect.
+        self.launcher_session = LAUNCHER_SESSION
         self.access_links = []
         self.access_polled = 0
         self._server_lock = threading.RLock()
@@ -885,6 +931,14 @@ class Controller:
     def owns_server(self):
         return self.server is not None and self.server.poll() is None
 
+    def unanswered_owned(self):
+        """Whether the ComfyUI this launcher runs is the one whose start ran out without ever answering: the same
+        process object, still running, with the pid and creation time it had then. Never another program."""
+        record = self.unanswered_start
+        if not record or record['started'] is None or self.server is not record['server'] or not self.owns_server():
+            return False
+        return processes.started_at(record['pid']) == record['started']
+
     def stop_owned_server(self, *, grace=5):
         with self._server_lock:
             self.stop_access_proxy()
@@ -899,6 +953,7 @@ class Controller:
                 processes.stop(self.server, grace=grace)
                 self.server = None
                 self.server_address = None
+                self.unanswered_start = None
 
     def stop_access_proxy(self):
         with self._server_lock:
@@ -938,7 +993,8 @@ class Controller:
             from . import engine_exit
             if not engine or engine_exit.by_the_user(code):
                 return None
-            value = engine_exit.record(engine, code, log, oom_before=getattr(self, 'server_oom_kills', None))
+            value = engine_exit.record(engine, code, log, oom_before=getattr(self, 'server_oom_kills', None),
+                                       session=self.launcher_session)
             self.state = dict(self.state, status='restart-required', engine_exit=engine_exit.public(value))
             return value
 
@@ -1129,6 +1185,7 @@ class Controller:
             # A link check in flight finishes first, so it cannot overwrite this task's state.
             poll.join()
         self.cancelled.clear()
+        self.stop_reason = 'stop'
         self.state = dict(self.state, status='running', action=operation, error=None, exception=None, denied=None, task={}, overall={},
                           model_groups=[] if operation == 'inspect' else self.state.get('model_groups', []))
         if operation in ('connect', 'launch', 'configure_access'):
@@ -1155,17 +1212,19 @@ class Controller:
         self.thread = threading.Thread(target=work, daemon=True)
         self.thread.start()
 
-    def cancel(self):
+    def cancel(self, reason='stop'):
+        if not self.cancelled.is_set():
+            self.stop_reason = reason
         self.cancelled.set()
         if self.setup:
-            self.setup.runner.cancel()
+            self.setup.runner.cancel(self.stop_reason)
 
     def close(self):
         """Stop only the process tree created by this launcher instance."""
         with self._server_lock:
             self._closed = True
         try:
-            self.cancel()
+            self.cancel('exit')
         finally:
             self.stop_owned_server(grace=3)
 
@@ -1179,13 +1238,14 @@ class Controller:
             if phase.get('total') and self.section:
                 self.stage(self.section, done=phase.get('done', 0), total=phase['total'], label=phase.get('label', ''))
             if self.cancelled.is_set():
-                self.setup.runner.cancel()
+                self.setup.runner.cancel(self.stop_reason)
             if not row['busy'] and row['status'] != 'running':
+                if self.cancelled.is_set() or row['status'] == 'cancelled':
+                    # This launcher stopped setup: setup's own words on the way out ("interrupted by signal") are no failure.
+                    raise RuntimeError(STOPPED)
                 if row['status'] != 'complete' and not (row.get('action') == 'plan' and row.get('plan')):
                     raise RuntimeError(row.get('error') or row.get('tail', '') or 'Installation stopped before it finished; completed files are retained. '
                                        'Select Continue to resume.')
-                if self.cancelled.is_set():
-                    raise RuntimeError('Stopped; files retained')
                 return row
             self.cancelled.wait(.1)
 
@@ -1257,6 +1317,7 @@ class Controller:
             # package) has nothing to reuse; it must not stop the installation.
             extra = [p for p in dict.fromkeys(extra) if p.strip() and io_path(Path(p).expanduser()).is_dir()]
             self.setup.inspect(dict(root=str(engine), extra_libraries=extra, copy=False,
+                skip_libraries=[p for p in values.get('skip_libraries') or [] if isinstance(p, str)],
                 sampling_caches=bool(values.get('sampling_caches')), prepared_format=values.get('prepared_format'),
                 **({'download_list': True} if checked else {}), **({'only': 'image'} if values.get('only') == 'image' else {}),
                 frontend=dict(root=descriptor['root'], separate=descriptor['separate'], download=fresh,
@@ -1439,6 +1500,42 @@ class Controller:
         self.state = dict(self.state, selection=dict(self.selection))
         self.refresh_access_links()
 
+    def _stop_without_cuda_devices(self, command, env, directory, context, source=None):
+        """Stop before ComfyUI starts when the CUDA driver is there and shows no device.
+
+        ComfyUI would import Torch and quit on the same fact ("No CUDA GPUs are available") before it
+        loads any node, and the launcher could only report that it quit. The count is read in a child
+        with the environment ComfyUI gets, so a CUDA_VISIBLE_DEVICES that hides every card counts too.
+        A machine without the CUDA driver library (AMD, Intel, Mac), a read that fails, a CPU-only
+        control process and a started device executor all go on as before.
+        The child is ComfyUI's own Python (command[0]) with the installed engine (source): the packaged
+        Windows launcher cannot run a module itself.
+        """
+        if sys.platform == 'darwin' or '--cpu' in command or env.get('FREEVIDEO_EXECUTOR_DEVICE'):
+            return
+        from . import cuda_inventory
+        child = dict(python=command[0], source=source) if source is not None else {}
+        found = cuda_inventory.count_devices(env, **child)
+        visible = env.get('CUDA_VISIBLE_DEVICES')
+        if found is not None:
+            cuda_inventory.remember(found, visible)
+        if not cuda_inventory.has_no_devices(found):
+            return
+        lines = ['[CUDA_NO_DEVICES] CUDA found no usable NVIDIA graphics card; ComfyUI was not started.',
+                 cuda_inventory.report_line(found, visible)]
+        if visible is not None:
+            # Only the variable is the cause when the driver shows a card without it: the card says so then.
+            free = cuda_inventory.count_devices({name: value for name, value in env.items() if name != 'CUDA_VISIBLE_DEVICES'}, **child)
+            if free and free.get('library') is True and free.get('init') == 0 and (free.get('count') or 0) > 0:
+                lines.append('CUDA devices without CUDA_VISIBLE_DEVICES: %d' % free['count'])
+        card = cuda_inventory.named_card()
+        if card:
+            lines.append('nvidia-smi lists: ' + card)
+        log = io_path(self.server_log)
+        log.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+        from .failure_details import startup_failure
+        raise RuntimeError(startup_failure('ComfyUI could not start.', directory / 'comfy.log', context=context))
+
     def _connect_comfy(self):
         retry, self._scope_retry = self._scope_retry, False
         self.state = {key: value for key, value in self.state.items()
@@ -1502,6 +1599,12 @@ class Controller:
                 self.state = dict(self.state, moved_from=self.port_move)
                 self.port_move = None
             return
+        stopped_own = False
+        if info['status'] == 'offline' and self.unanswered_owned():
+            # The ComfyUI the last start left running never answered, so nothing can be running on it: stop that one
+            # tree and start again, rather than find the port taken by it. Shown as any start.
+            self.stop_owned_server(grace=3)
+            stopped_own = True
         movable = self.move_when_taken and not self.owns_server() and launcher_comfy(selected, info)
         moves = 0
         if info['status'] != 'offline':
@@ -1511,7 +1614,7 @@ class Controller:
                 info = dict(status='offline')
             elif not self.owns_server():
                 self.state = dict(self.state, status='restart-required', url=url,
-                    error='ComfyUI is already running. Restart it once to load the installed FreeVideo nodes, then click Connect. Existing jobs are left running.')
+                    error='ComfyUI is already running. Restart it once to load the installed FreeVideo nodes, then choose "Connect again". Existing jobs are left running.')
                 return
             if queue_busy(loopback_url(self.server_address or self.selection['url'])):
                 self.state = dict(self.state, status='restart-required', url=url,
@@ -1528,7 +1631,7 @@ class Controller:
                 break
             except OSError as error:
                 # A server this launcher just stopped can hold the port briefly.
-                if info['status'] != 'offline' and time.monotonic() < deadline:
+                if (info['status'] != 'offline' or stopped_own) and time.monotonic() < deadline:
                     self.cancelled.wait(.5)
                     continue
                 if movable and moves < 12:
@@ -1559,6 +1662,8 @@ class Controller:
         if not loopback_host(parsed.hostname):
             env = bypass_local(env, parsed.hostname)
         env['FREEVIDEO_COMFY_LOG'] = str(self.server_log)
+        from .engine_exit import SESSION_ENV
+        env[SESSION_ENV] = self.launcher_session
         from .proxy_identity import ENV as HOP
         self.hop_secret = env.get(HOP) or self.hop_secret
         env[HOP] = self.hop_secret
@@ -1606,6 +1711,9 @@ class Controller:
                        if runtime_alias.system_long_paths() else command)
         env = launch_view.environment_view(env, view)
         from .windows_ux import external_python
+        if managed:
+            self._stop_without_cuda_devices(command, env, directory, context,
+                                            source=launch_view.value(selected['source'], view) if view.used else selected['source'])
         with self._server_lock, external_python(), io_path(self.server_log).open('wb') as log:
             if self._closed or self.cancelled.is_set():
                 raise RuntimeError('ComfyUI startup cancelled')
@@ -1621,6 +1729,7 @@ class Controller:
             server = processes.popen(started, cwd=selected['root'], env=env, stdin=subprocess.DEVNULL,
                 stdout=log, stderr=subprocess.STDOUT, start_new_session=True, supervise=True)
             self.server = server
+            self.unanswered_start = None
             # When it was started, so a crash record of Windows can be matched to this run (crash_event).
             self.server_started_at = time.time()
             from .engine_exit import oom_baseline
@@ -1633,6 +1742,8 @@ class Controller:
         waiting_since = time.monotonic()
         log_offset = 0
         plugin_name = node_target(selected['root']).name
+        # What the checks found, so a start that runs out says whether ComfyUI ever answered (launch.json, details).
+        checks, answered = {}, False
 
         def fall_back():
             # Once: the user's other plugins stopped FreeVideo; start again with FreeVideo's nodes only.
@@ -1687,6 +1798,9 @@ class Controller:
                         message += '\n\n' + ENVIRONMENT_FILES + ', '.join(changed)
                 raise RuntimeError(message)
             info = server_info(url)
+            check = start_check(info, selected['root'], selected['engine'], selected['source'])
+            checks[check] = checks.get(check, 0) + 1
+            answered = answered or info.get('status') != 'offline'
             if matches_server(info, selected['root'], selected['engine'], selected['source']):
                 self.stage('open', done=1, label='Ready')
                 self.state = dict(self.state, status='open', url=url + '/?freevideo=launch')
@@ -1704,5 +1818,11 @@ class Controller:
                     self.state = dict(self.state, task=dict(progress=dict(
                         label='Starting ComfyUI', detail='Still loading. This may take a few more minutes.'), log=plain(directory)))
             self.cancelled.wait(.5)
+        if not answered:
+            self.unanswered_start = dict(server=server, pid=server.pid, started=processes.started_at(server.pid))
+        summary = dict(seconds=round(time.monotonic() - waiting_since), last=check, found=checks)
+        save(directory / 'launch.json', dict(command=command, pid=server.pid, root=selected['root'], url=url, **context,
+                                             start_checks=summary))
         from .failure_details import startup_failure
-        raise RuntimeError(startup_failure('ComfyUI is still starting or could not load FreeVideo; retry Connect.', directory / 'comfy.log'))
+        raise RuntimeError(startup_failure('ComfyUI is still starting or could not load FreeVideo; choose "Retry launch".', directory / 'comfy.log',
+                                           checks=summary))

@@ -31,7 +31,8 @@ ApplicationWindow {
     property string modelInfo: "video"
     property bool modelInfoOpen: false
     property bool closePending: false
-    // What closing asks about the ComfyUI this launcher started: "running" or "generating"; "" is no question.
+    // What closing asks about the ComfyUI this launcher started: "running", "generating", or "unknown" (its queue
+    // could not be read); "" is no question.
     property string closeChoice: ""
     property string closePlace: "tray"
     property bool cleanupConfirm: false
@@ -205,6 +206,8 @@ ApplicationWindow {
     function plainText(text) { return String(text ?? "").replace(/\u2060/g, "").replace(/\u00a0/g, " ") }
     function reportOpened(error, title) { return s.report_opened === plainText(error) + "\u0001" + plainText(title) }
     readonly property bool notAFault: s.failure.kind === "setup-busy" || s.failure.kind === "update-busy" || s.failure.kind === "busy"
+    // A stopped installation is no fault either, but it keeps "Export report" and its button resumes.
+    readonly property bool setupStopped: s.failure.kind === "setup-stopped" || s.failure.kind === "setup-stopped-session"
     // No NVIDIA card, or one below the supported generation: a report cannot change it, so no "Report a problem" (the
     // export stays). Driver problems keep it.
     readonly property bool unsupportedGpu: s.failure.kind === "gpu-vendor" || s.failure.kind === "gpu-architecture"
@@ -214,6 +217,10 @@ ApplicationWindow {
     // A card whose way out is the user's own step (open a newer launcher, move a file) marks itself manual:
     // retrying first cannot help, so it is not the primary action.
     readonly property bool manualFailure: !!s.retry_kind && s.failure.manual === true
+    // The crowded model folder card's own button leads; the footer's retry stays, as a secondary button, for after the folder
+    // was removed. A package's own folder offline has no button on the card: there the footer's retry leads.
+    readonly property bool crowdedFolderCard: s.failure.kind === "model-folder-crowded" && (!s.failure.offline || !!s.failure.removable)
+    readonly property bool crowdedFolderNoButtons: s.failure.kind === "model-folder-crowded" && !!s.failure.offline && !s.failure.removable
     readonly property bool updateStartRefused: s.failure.kind === "update-start-blocked" && ["threat", "policy", "smart-app-control"].indexOf(s.failure.reason) >= 0
     readonly property bool updateFirst: s.page === "launcher" && s.update.engine && !s.update.phase && !s.busy && s.status !== "open" && s.status !== "restart-required" && !s.needs_consent && !s.repair_offered
     function percent(row) { return row && row.total ? Math.floor(100 * row.done / row.total) + "%" : "" }
@@ -236,12 +243,12 @@ ApplicationWindow {
         if (u.status === "downloaded" || u.status === "switching") return upgradeForFast ? t("Switching models", "正在切换模型")
                                                                                          : t("Switching to the faster model", "正在切换到更快的模型")
         if (u.status === "releasing") return u.waiting ? t("Removing the old model after the current video", "当前视频完成后删除旧模型") : t("Removing the old model", "正在删除旧模型")
-        if (u.status === "releasable") return u.in_use === "int8_convrot" ? t("The old model is still on disk", "旧模型还占着磁盘空间")
+        if (u.status === "releasable") return u.in_use === "int8_convrot" ? t("The old model is still on disk", "旧模型仍占用磁盘空间")
                                                                            : t("Some model files are not in use", "有没在使用的模型文件")
         if (u.status === "complete" && u.in_use) return u.in_use === "int8_convrot" ? t("The old model was removed", "旧模型已删除")
                                                                              : t("Unused model files were removed", "没在使用的模型文件已删除")
         if (u.status === "complete") return upgradeForFast ? t("Switched to the new model", "已换用新模型") : t("Upgraded to the faster model", "已升级到更快的模型")
-        if (u.status === "failed") return u.step === "release" ? t("The old model was not removed", "旧模型没有删除")
+        if (u.status === "failed") return u.step === "release" ? t("The old model could not be removed", "未能删除旧模型")
                                           : upgradeForFast ? t("The model switch stopped", "更换模型未完成") : t("The upgrade stopped", "升级未完成")
         return ""
     }
@@ -258,7 +265,6 @@ ApplicationWindow {
         if (code === "network") return t("The model download lost its connection. Check the network first.", "模型下载时网络连接中断。请先检查网络。")
         if (step === "switch") return upgradeForFast ? t("The switch to the new model did not finish.", "切换到新模型未完成。")
                                                      : t("The switch to the faster model did not finish.", "切换到更快的模型未完成。")
-        if (step === "release") return t("The old model could not be removed.", "旧模型未能删除。")
         return t("The model download did not finish.", "模型下载未完成。")
     }
     function upgradeReportText() {
@@ -309,7 +315,9 @@ ApplicationWindow {
             return (u.released_bytes ? t("Freed {size}.", "已释放 {size}。", {size: bytes(u.released_bytes)}) : "")
                 + (lora ? t(" The old model stays for your fused LoRAs.", "旧模型为需要合并的 LoRA 保留。") : "")
         if (u.status === "failed")
-            return (u.blockers && u.blockers.length ? upgradeBlocker(u.blockers[0]) + t(" ", "") : upgradeCause(u.cause, u.step) + "\n")
+            // A removal that failed is said by the title; the words go on to what is kept.
+            return (u.blockers && u.blockers.length ? upgradeBlocker(u.blockers[0]) + t(" ", "")
+                    : u.step === "release" && u.cause !== "disk" && u.cause !== "network" ? "" : upgradeCause(u.cause, u.step) + "\n")
                 + (u.step === "release" ? (upgradeForFast ? t("The new model is in use; the old model files are kept for now.", "FreeVideo 已在使用新模型，旧模型文件暂时保留。")
                                                           : t("The faster model is in use; the old model files are kept for now.", "FreeVideo 已在使用更快的模型，旧模型文件暂时保留。"))
                    : u.step === "switch" && !u.kept ? t("The previous model's files are all kept. Choose \"Retry\" on the setup page to restore it.", "原来的模型文件均已保留，可在安装页点“重试”恢复。")
@@ -356,6 +364,8 @@ ApplicationWindow {
     }
     function retryText() {
         if (s.retry_kind === "check") return t("Check again", "重新检查")
+        // The stop note names this button.
+        if (s.retry_kind === "install" && setupStopped) return t("Check & resume", "检查并继续")
         // The failure text names the button that rechecks, so the button carries the same name.
         if (s.retry_kind === "launch" && s.failure.kind === "disk") return t("Check again", "重新检查")
         if (s.retry_kind === "launch" && s.failure.kind === "comfy-restart") return t("Connect again", "重新连接")
@@ -392,10 +402,10 @@ ApplicationWindow {
         if (choice) { closePlace = backend.returnPlace(); closeChoice = choice }
         else backend.close()
     }
-    // The tray's Exit: only a video being generated still gets the choice, so it is never stopped unasked.
+    // The tray's Exit: only a video being generated, or one that may be, still gets the choice, so it is never stopped unasked.
     function exitAfterQuestions() {
         var choice = backend.closeChoice()
-        if (choice === "generating") { closePlace = backend.returnPlace(); closeChoice = choice }
+        if (choice === "generating" || choice === "unknown") { closePlace = backend.returnPlace(); closeChoice = choice }
         else backend.close()
     }
     function askExit() {
@@ -593,7 +603,8 @@ ApplicationWindow {
                     id: failureCard
                     objectName: "failureCard"; visible: !!s.error; Layout.fillWidth: true
                     implicitHeight: failureBody.implicitHeight + 36; radius: theme.radiusMd
-                    color: theme.dangerSubtle; border.color: theme.dangerLine
+                    // A stopped installation is no error: the neutral card, not the red one.
+                    color: setupStopped ? theme.surface : theme.dangerSubtle; border.color: setupStopped ? theme.border : theme.dangerLine
                     // A new problem settles in above the page, like other state cards.
                     transform: Translate { id: failureShift }
                     onVisibleChanged: if (visible) failureIn.restart()
@@ -604,8 +615,15 @@ ApplicationWindow {
                     }
                     ColumnLayout {
                         id: failureBody; x: 18; y: 18; width: parent.width - 36; spacing: 10
-                        FText { text: holdNames(s.failure.title) || t("Couldn’t complete this step", "暂时未能完成"); color: theme.danger; font.weight: Font.DemiBold; Layout.fillWidth: true }
-                        FText { visible: !!(s.failure.detail || s.failure.action); text: holdNames(s.failure.detail || s.failure.action); color: theme.text; Layout.fillWidth: true }
+                        FText { objectName: "failureTitle"; text: holdNames(s.failure.title) || t("Couldn’t complete this step", "暂时未能完成"); color: setupStopped ? theme.text : theme.danger; font.weight: Font.DemiBold; Layout.fillWidth: true }
+                        // One paragraph per line, 8 px apart, so what happened, what to do and what it costs read apart.
+                        ColumnLayout {
+                            objectName: "failureParagraphs"; visible: !!(s.failure.detail || s.failure.action); Layout.fillWidth: true; spacing: 8
+                            Repeater {
+                                model: String(s.failure.detail || s.failure.action || "").split("\n").filter(line => line.trim().length > 0)
+                                FText { text: holdNames(modelData); color: theme.text; Layout.fillWidth: true }
+                            }
+                        }
                         FText { visible: !!s.failure.note; text: holdNames(s.failure.note); color: theme.muted; Layout.fillWidth: true }
                         // What each download source returned: one short line per source.
                         FText { objectName: "failureSources"; visible: !!s.failure.sources; text: sourceLines(s.failure.sources); color: theme.muted; font.pixelSize: theme.micro; Layout.fillWidth: true }
@@ -619,7 +637,8 @@ ApplicationWindow {
                         FText { objectName: "repairUpdatesEngine"; visible: !!s.update.with_repair; Layout.fillWidth: true; color: theme.text
                                 text: t("Repair also updates the engine to {version}.", "修复时会一并更新到新版引擎 {version}。", {version: releaseVersion(currentRelease)}) }
                         Flow {
-                            visible: !notAFault; Layout.fillWidth: true; spacing: 8
+                            // No row (and no space for one) when the card has no button to show.
+                            objectName: "failureActions"; visible: !notAFault && !crowdedFolderNoButtons; Layout.fillWidth: true; spacing: 8
                             // Actions that resolve the problem first, then the report buttons.
                             FButton { objectName: "moveToDisk"; visible: diskFailure && s.form.new_comfy && !!bestDisk; enabled: !s.busy; primary: true
                                       text: bestDisk ? t("Install on \"{name}\"", "改装到“{name}”", {name: bestDisk.name}) : ""
@@ -629,6 +648,12 @@ ApplicationWindow {
                             FButton { objectName: "diskCleanupButton"; visible: s.failure.kind === "disk"; enabled: s.can_cleanup; text: t("Clean download cache", "清理缓存"); onClicked: { settingsTab = "general"; settingsOpen = true; backend.cleanupDownloads(false) } }
                             FButton { objectName: "changeSource"; visible: s.failure.kind === "download" || s.failure.kind === "model-source"; text: t("Change source", "切换下载源"); onClicked: { settingsTab = "downloads"; settingsOpen = true } }
                             FButton { objectName: "changeAddress"; visible: s.failure.kind === "port-taken"; text: t("Change address", "更改地址"); onClicked: { settingsTab = "advanced"; settingsOpen = true } }
+                            // A model folder that held too much to check: check again without it, or remove it under "Reuse models".
+                            // Offline packages download nothing, so there the folder can only be removed (the main button).
+                            FButton { objectName: "skipModelFolder"; visible: s.failure.kind === "model-folder-crowded" && !s.failure.offline; primary: true; enabled: !s.busy; width: Math.min(implicitWidth, parent.width)
+                                      text: t("Skip this folder and download", "跳过此文件夹并下载"); onClicked: backend.skipModelFolder(s.failure.folder) }
+                            FButton { objectName: "manageModelFolders"; visible: s.failure.kind === "model-folder-crowded" && !!s.failure.removable; primary: !!s.failure.offline; enabled: !s.busy; width: Math.min(implicitWidth, parent.width)
+                                      text: t("Manage model folders", "管理模型文件夹"); onClicked: backend.manageModelFolder(s.failure.folder) }
                             FButton { objectName: "repairCardButton"; primary: true; visible: !!s.repair_offered; text: t("Repair", "修复"); onClicked: backend.action("repair", false) }
                             FButton { objectName: "openInstallFolder"; visible: s.failure.kind === "missing-file"; primary: true
                                       text: t("Open install folder", "打开安装目录"); onClicked: backend.openInstallFolder() }
@@ -643,8 +668,8 @@ ApplicationWindow {
                             // A missing Visual C++ runtime: Microsoft's page, not the installer file itself; the person can fix it, so no report.
                             FButton { objectName: "vcRuntimeLink"; visible: s.failure.kind === "vc-runtime"
                                       text: t("Download runtime ↗", "下载运行库 ↗"); onClicked: backend.link("https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist") }
-                            FButton { objectName: "exportError"; visible: !diskFailure && !notAFault; text: t("Export report", "导出报告"); enabled: s.report.status !== "running"; onClicked: backend.exportReport() }
-                            FButton { objectName: "reportProblem"; visible: !diskFailure && !notAFault && !unsupportedGpu && s.failure.kind !== "port-taken" && s.failure.kind !== "comfy-restart" && s.failure.kind !== "comfy-folder" && s.failure.kind !== "engine-folder-denied" && s.failure.kind !== "folder-name-invalid" && s.failure.kind !== "vc-runtime" && s.failure.kind !== "python-file-blocked"; text: reportOpened(s.error, s.failure.title || "") ? t("Opened", "已打开") : t("Report a problem", "提交问题"); widthText: t("Report a problem", "提交问题"); enabled: !reportOpened(s.error, s.failure.title || ""); onClicked: backend.reportProblem(plainText(s.error), plainText(s.failure.title || "")) }
+                            FButton { objectName: "exportError"; visible: !diskFailure && !notAFault && s.failure.kind !== "model-folder-crowded"; text: t("Export report", "导出报告"); enabled: s.report.status !== "running"; onClicked: backend.exportReport() }
+                            FButton { objectName: "reportProblem"; visible: s.failure.kind !== "model-folder-crowded" && !diskFailure && !notAFault && !setupStopped && !unsupportedGpu && s.failure.kind !== "port-taken" && s.failure.kind !== "comfy-restart" && s.failure.kind !== "comfy-folder" && s.failure.kind !== "engine-folder-denied" && s.failure.kind !== "folder-name-invalid" && s.failure.kind !== "vc-runtime" && s.failure.kind !== "python-file-blocked"; text: reportOpened(s.error, s.failure.title || "") ? t("Opened", "已打开") : t("Report a problem", "提交问题"); widthText: t("Report a problem", "提交问题"); enabled: !reportOpened(s.error, s.failure.title || ""); onClicked: backend.reportProblem(plainText(s.error), plainText(s.failure.title || "")) }
                         }
                         FButton {
                             objectName: "showError"; visible: !notAFault; text: t("Technical details", "技术详情"); flat: true
@@ -743,7 +768,7 @@ ApplicationWindow {
                             FButton { objectName: "clearRuntime"; visible: usingRuntime; text: t("Use automatic download", "改用自动下载"); flat: true; enabled: !s.busy; onClicked: backend.clearRuntime() }
                         }
                         FText { objectName: "runtimeHelp"; Layout.fillWidth: true; color: theme.muted; font.pixelSize: theme.micro
-                            text: usingRuntime ? t("Environment ready. Import the model packages in the next step.", "运行环境已就绪，下一步导入模型包。") : t("Download the Environment ZIP from Quark, then import it here. Model packages come next.", "从夸克下载「运行环境」ZIP，在这里导入。模型包放在下一步。") }
+                            text: usingRuntime ? t("Environment ready. Import the model packages in the next step.", "运行环境已就绪，下一步导入模型包。") : t("Download the Environment ZIP from ModelScope, then import it here. Model packages come next.", "从魔搭下载「运行环境」ZIP，在这里导入。模型包放在下一步。") }
                         Rectangle {
                             Layout.fillWidth: true; implicitHeight: runtimeContents.implicitHeight + 24; radius: theme.radiusSm
                             color: runtimeDrop.containsDrag ? theme.accentSubtle : theme.bg; border.color: runtimeDrop.containsDrag ? theme.accent : theme.sheen
@@ -758,8 +783,8 @@ ApplicationWindow {
                                     Layout.alignment: Qt.AlignHCenter; Layout.maximumWidth: parent.width; spacing: 8
                                     FButton { objectName: "importRuntime"; text: usingRuntime ? t("Replace package…", "更换环境包…") : t("Choose environment ZIP…", "选择运行环境包…"); enabled: !s.busy; implicitHeight: theme.heightSm; onClicked: backend.browseRuntimePackage() }
                                     Repeater {
-                                        model: cloudLinks
-                                        delegate: FButton { required property var modelData; required property int index; objectName: "runtimeShare-" + index; text: t("Quark download ↗", "夸克网盘下载 ↗"); flat: true; implicitHeight: theme.heightSm; onClicked: backend.link(modelData.url) }
+                                        model: runtimeLinks
+                                        delegate: FButton { required property var modelData; required property int index; objectName: "runtimeShare-" + index; text: t("Download from ModelScope ↗", "从魔搭下载 ↗"); width: Math.min(implicitWidth, runtimeContents.width); flat: true; implicitHeight: theme.heightSm; onClicked: backend.link(modelData.url) }
                                     }
                                 }
                             }
@@ -807,13 +832,28 @@ ApplicationWindow {
                         Repeater {
                             model: s.form.model_dirs
                             delegate: Rectangle {
+                                id: folderRow
                                 required property string modelData; required property int index
+                                // The folder a crowded-folder card sent the person to: in view, outlined, its Remove focused.
+                                readonly property bool sentHere: modelData === s.focus_model_folder
+                                objectName: "modelFolderRow-" + index
                                 Layout.fillWidth: true; implicitHeight: 42; radius: theme.radiusSm; color: theme.bg
+                                border.width: sentHere ? 2 : 0; border.color: theme.accent
+                                function reveal() {
+                                    const flick = scroll.contentItem
+                                    const y = folderRow.mapToItem(flick.contentItem, 0, 0).y
+                                    flick.contentY = Math.max(0, Math.min(y - (flick.height - folderRow.height) / 2, flick.contentHeight - flick.height))
+                                    removeFolderButton.forceActiveFocus(Qt.TabFocusReason)  // the focus ring shows, as for a keyboard
+                                }
+                                // After the page change has scrolled to the top.
+                                Timer { id: revealLater; interval: 60; onTriggered: folderRow.reveal() }
+                                onSentHereChanged: if (sentHere) revealLater.restart()
+                                Component.onCompleted: if (sentHere) revealLater.restart()
                                 RowLayout {
                                     anchors.fill: parent; anchors.leftMargin: 12; anchors.rightMargin: 4; spacing: 10
                                     FIcon { kind: "folder"; ink: theme.muted; Layout.preferredWidth: 16; Layout.preferredHeight: 16 }
                                     FText { text: modelData; font.pixelSize: theme.micro + 1; Layout.fillWidth: true; elide: Text.ElideMiddle; maximumLineCount: 1 }
-                                    FButton { text: t("Remove", "移除"); flat: true; implicitHeight: theme.heightSm; font.pixelSize: theme.micro; enabled: !s.busy; onClicked: backend.removeFolder(index) }
+                                    FButton { id: removeFolderButton; objectName: "removeModelFolder-" + index; text: t("Remove", "移除"); flat: true; implicitHeight: theme.heightSm; font.pixelSize: theme.micro; enabled: !s.busy; onClicked: backend.removeFolder(index) }
                                 }
                             }
                         }
@@ -866,7 +906,12 @@ ApplicationWindow {
                                 FText { text: t("1. Download your packages", "1. 下载离线包"); font.weight: Font.DemiBold; Layout.fillWidth: true }
                                 Repeater {
                                     model: cloudLinks
-                                    delegate: FButton { required property var modelData; required property int index; objectName: "offlineShare-" + index; text: t("Download from Quark ↗", "打开夸克网盘 ↗"); onClicked: backend.link(modelData.url) }
+                                    delegate: FButton { required property var modelData; required property int index; objectName: "offlineShare-" + index; text: t("Download model packs from Quark ↗", "从夸克下载模型包 ↗"); Layout.maximumWidth: parent.width; onClicked: backend.link(modelData.url) }
+                                }
+                                Repeater {
+                                    // The Environment ZIP of this version is on the release mirror, not on the Quark share.
+                                    model: s.offline.runtime_needed && s.offline.runtime_supported ? runtimeLinks : []
+                                    delegate: FButton { required property var modelData; required property int index; objectName: "offlineRuntimeShare-" + index; text: t("Download environment from ModelScope ↗", "从魔搭下载运行环境 ↗"); Layout.maximumWidth: parent.width; onClicked: backend.link(modelData.url) }
                                 }
                                 FText { objectName: "offlinePackageGuide"; text: holdNames(s.offline.guide); color: theme.muted; font.pixelSize: theme.micro; Layout.fillWidth: true }
                                 FButton { objectName: "otherModelLinks"; text: downloads.copy.title + "  ›"; flat: true; enabled: !s.busy; implicitHeight: theme.heightSm; leftPadding: 0; font.pixelSize: theme.micro + 1; onClicked: { backend.setDownloadScope("video"); modelInfoOpen = true } }
@@ -1099,10 +1144,11 @@ ApplicationWindow {
                                 Layout.row: win.narrow ? 1 : 0; Layout.column: win.narrow ? 1 : 2
                                 Layout.fillWidth: win.narrow; Layout.preferredWidth: win.narrow ? 0 : contentWidth
                                 Layout.preferredHeight: implicitHeight; Layout.alignment: win.narrow ? Qt.AlignLeft : Qt.AlignVCenter
-                            FButton { objectName: "modelUpgradeLater"; visible: ["available", "low-disk", "releasable", "complete", "failed"].indexOf(upgrade.status) >= 0; flat: true
-                                      text: upgrade.status === "complete" || upgrade.status === "low-disk" ? t("Close", "关闭") : t("Later", "稍后"); onClicked: backend.dismissModelUpgrade() }
-                            FButton { objectName: "modelUpgradeStop"; visible: upgrade.status === "downloading"; flat: true; text: t("Stop download", "停止下载"); onClicked: backend.cancelModelUpgrade() }
-                            FButton { objectName: "modelUpgradeReport"; visible: upgrade.status === "failed"; flat: true; text: reportOpened(upgradeReportText(), t("Model upgrade", "模型升级")) ? t("Opened", "已打开") : t("Report a problem", "提交问题"); widthText: t("Report a problem", "提交问题"); enabled: !reportOpened(upgradeReportText(), t("Model upgrade", "模型升级")); onClicked: backend.reportProblem(plainText(upgradeReportText()), plainText(t("Model upgrade", "模型升级"))) }
+                                // The main button is listed first: under the words (narrow) it leads, left to right, and a
+                                // frameless button that starts a row has its words at the same left edge (flushLeft keeps its
+                                // width, so the rows do not move); beside the words the line runs right to left, so it reads as
+                                // before, the main button last.
+                                layoutDirection: win.narrow ? Qt.LeftToRight : Qt.RightToLeft
                             FButton {
                                 objectName: "modelUpgradeButton"; primary: true
                                 visible: upgrade.status === "available" || upgrade.status === "releasable"
@@ -1112,6 +1158,10 @@ ApplicationWindow {
                                       : upgradeForFast ? t("Switch model", "更换模型") : t("Download & upgrade", "下载并升级")
                                 onClicked: upgrade.status === "releasable" ? releaseConfirm = true : backend.upgradeModel()
                             }
+                            FButton { objectName: "modelUpgradeReport"; visible: upgrade.status === "failed"; flat: true; flushLeft: win.narrow && x === 0; text: reportOpened(upgradeReportText(), t("Model upgrade", "模型升级")) ? t("Opened", "已打开") : t("Report a problem", "提交问题"); widthText: t("Report a problem", "提交问题"); enabled: !reportOpened(upgradeReportText(), t("Model upgrade", "模型升级")); onClicked: backend.reportProblem(plainText(upgradeReportText()), plainText(t("Model upgrade", "模型升级"))) }
+                            FButton { objectName: "modelUpgradeStop"; visible: upgrade.status === "downloading"; flat: true; flushLeft: win.narrow && x === 0; text: t("Stop download", "停止下载"); onClicked: backend.cancelModelUpgrade() }
+                            FButton { objectName: "modelUpgradeLater"; visible: ["available", "low-disk", "releasable", "complete", "failed"].indexOf(upgrade.status) >= 0; flat: true; flushLeft: win.narrow && x === 0
+                                      text: upgrade.status === "complete" || upgrade.status === "low-disk" ? t("Close", "关闭") : t("Later", "稍后"); onClicked: backend.dismissModelUpgrade() }
                             }
                         }
                         FMeter {
@@ -1358,7 +1408,7 @@ ApplicationWindow {
                 FButton { visible: s.busy && !s.cleanup.busy; text: t("Pause", "暂停"); onClicked: backend.action("stop", false) }
                 FButton { objectName: win.narrow ? "" : "launchInstalledButton"; visible: updateFirst && s.retry_kind !== "launch"; flat: true; text: t("Launch current version", "启动当前版本"); onClicked: backend.action("primary", accepted) }
                 FButton {
-                    objectName: win.narrow ? "" : "primaryButton"; primary: !s.repair_offered && !(s.retry_kind === "launch" && engineUpdate.visible) && !manualFailure; implicitWidth: Math.max(160, contentItem.implicitWidth+40); implicitHeight: theme.heightLg; waiting: !!s.setup_job_wait
+                    objectName: win.narrow ? "" : "primaryButton"; primary: !s.repair_offered && !(s.retry_kind === "launch" && engineUpdate.visible) && !manualFailure && !crowdedFolderCard; implicitWidth: Math.max(160, contentItem.implicitWidth+40); implicitHeight: theme.heightLg; waiting: !!s.setup_job_wait
                     text: s.setup_pending ? s.setup_wait_text : s.busy ? t("Working…", "正在处理…") : primaryText()
                     enabled: !s.busy && !s.setup_pending && !(s.page === "launcher" && s.needs_consent && !accepted)
                              && !(s.page === "progress" && s.status === "review" && !s.retry_kind && (!accepted || !!s.error))
@@ -1395,7 +1445,7 @@ ApplicationWindow {
                 FButton {
                     id: primaryButton; objectName: win.narrow ? "primaryButton" : ""
                     anchors.right: parent.right; y: narrowActions.twoRows ? parent.height - height - 10 : (parent.height - height) / 2
-                    primary: !s.repair_offered && !(s.retry_kind === "launch" && engineUpdate.visible) && !manualFailure
+                    primary: !s.repair_offered && !(s.retry_kind === "launch" && engineUpdate.visible) && !manualFailure && !crowdedFolderCard
                     leftPadding: 12; rightPadding: 12
                     singleLine: !s.setup_job_wait; waiting: !!s.setup_job_wait
                     implicitWidth: Math.max(120, contentItem.implicitWidth + leftPadding + rightPadding); implicitHeight: s.setup_job_wait ? Math.max(theme.heightLg, contentItem.implicitHeight + 18) : theme.heightLg
@@ -2285,6 +2335,13 @@ ApplicationWindow {
                   "正在生成视频。退出会停止 FreeVideo 和这次生成；后台运行时生成会继续，可从任务栏重新打开此窗口。")
                 : t("A video is being generated. Exit stops FreeVideo and this generation. In the background, the generation continues, and this window can be reopened from the tray icon.",
                   "正在生成视频。退出会停止 FreeVideo 和这次生成；后台运行时生成会继续，可从托盘图标重新打开此窗口。"))
+              : closeChoice === "unknown"
+              ? (closePlace === "menubar" ? t("FreeVideo could not check whether a video is being generated. Exit stops FreeVideo and any generation in progress. In the background, FreeVideo keeps running, and this window can be reopened from the menu bar icon.",
+                  "未能确认是否有视频正在生成。退出会停止 FreeVideo 和可能正在进行的生成；后台运行时 FreeVideo 继续运行，可从菜单栏图标重新打开此窗口。")
+                : closePlace === "taskbar" ? t("FreeVideo could not check whether a video is being generated. Exit stops FreeVideo and any generation in progress. In the background, FreeVideo keeps running, and this window can be reopened from the taskbar.",
+                  "未能确认是否有视频正在生成。退出会停止 FreeVideo 和可能正在进行的生成；后台运行时 FreeVideo 继续运行，可从任务栏重新打开此窗口。")
+                : t("FreeVideo could not check whether a video is being generated. Exit stops FreeVideo and any generation in progress. In the background, FreeVideo keeps running, and this window can be reopened from the tray icon.",
+                  "未能确认是否有视频正在生成。退出会停止 FreeVideo 和可能正在进行的生成；后台运行时 FreeVideo 继续运行，可从托盘图标重新打开此窗口。"))
               : (closePlace === "menubar" ? t("Exit stops FreeVideo. In the background, FreeVideo keeps running, and this window can be reopened from the menu bar icon.",
                   "退出会停止 FreeVideo。后台运行时 FreeVideo 继续运行，可从菜单栏图标重新打开此窗口。")
                 : closePlace === "taskbar" ? t("Exit stops FreeVideo. In the background, FreeVideo keeps running, and this window can be reopened from the taskbar.",

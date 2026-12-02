@@ -286,6 +286,9 @@ def list_videos(output_directory, *, before=None, limit=24, favorite=None):
             folders[key[1]], reports[key[1]] = path.parent, report
             # A video made without a request of its own (the editor's merged export) can go to 4K but not up one step.
             summary['saved_request'] = (path.parent / 'comfy-request.json').is_file()
+            settings = run_settings(path.parent, root / 'FreeVideo')
+            if settings:
+                summary['settings'] = settings
             rows.append(dict(summary, id=key[1], bytes=info.st_size, favorite=is_favorite,
                              created_at=datetime.fromtimestamp(info.st_mtime, timezone.utc).isoformat(),
                              cursor=str(key[0]) + ':' + key[1]))
@@ -338,6 +341,183 @@ def prompt_seed(output_directory, identity):
         return None
     seed = state.get('seed') if isinstance(state, dict) and state.get('status') == 'complete' else None
     return seed if type(seed) is int and 0 <= seed < 2**64 else None
+
+
+def _saved_json(path, root):
+    """A small JSON file of a saved run, read the way prompt_seed reads its request: inside the library, not through a
+    link, at most 4 MiB. None when it is missing or cannot be read."""
+    try:
+        if path.is_symlink() or not path.resolve().is_relative_to(root):
+            return None
+        with os.fdopen(os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_BINARY', 0)), 'rb') as stream:
+            data = stream.read(4 * 1024**2 + 1)
+        return json.loads(data) if len(data) <= 4 * 1024**2 else None
+    except (OSError, ValueError):
+        return None
+
+
+def _media_lists(workflow):
+    """The media list each generate node of a saved workflow was given: [rows] per generate node ([] for one with no
+    media), or None when a generate node takes its media from anything but a Media node, or a list cannot be read."""
+    nodes = workflow.get('nodes') if isinstance(workflow, dict) else None
+    links = workflow.get('links') if isinstance(workflow, dict) else None
+    if not isinstance(nodes, list) or not isinstance(links, list):
+        return None
+    by_id = {str(node.get('id')): node for node in nodes if isinstance(node, dict)}
+    # A link is [id, origin, origin slot, target, target slot, type] in a saved workflow, an object in a newer one.
+    origins = {}
+    for link in links:
+        if isinstance(link, list) and len(link) >= 4:
+            origins[str(link[0])] = str(link[1])
+        elif isinstance(link, dict) and 'id' in link and 'origin_id' in link:
+            origins[str(link['id'])] = str(link['origin_id'])
+    lists = []
+    for node in nodes:
+        if not isinstance(node, dict) or node.get('type') != 'FreeVideoGenerate':
+            continue
+        media = next((row for row in node.get('inputs') or [] if isinstance(row, dict) and row.get('name') == 'media'), None)
+        if media is None or media.get('link') is None:
+            lists.append([])
+            continue
+        source = by_id.get(origins.get(str(media['link'])))
+        values = source.get('widgets_values') if isinstance(source, dict) and source.get('type') == 'FreeVideoMedia' else None
+        if not isinstance(values, list) or not values or not isinstance(values[0], str) or len(values[0]) > 128 * 1024:
+            return None
+        try:
+            rows = json.loads(values[0])
+        except ValueError:
+            return None
+        if (not isinstance(rows, list) or len(rows) > 32
+                or not all(isinstance(row, dict) and _input_name(row.get('file')) for row in rows)):
+            return None
+        lists.append(rows)
+    return lists
+
+
+def _input_name(name):
+    """Whether a media row names a file inside ComfyUI's input folder the way the Media node writes it."""
+    return (isinstance(name, str) and 0 < len(name) <= 1024 and '\x00' not in name and '\\' not in name and ':' not in name
+            and not name.startswith('/') and '..' not in name.split('/'))
+
+
+def saved_media(output_directory, input_directory, identity):
+    """The media list a saved video was made from, to fill back into the Media node: {rows, missing}, `rows` as the
+    Media node feeding its generate node held them (cards turned off stay off), `missing` the indexes of rows whose
+    file is no longer in ComfyUI's input folder. Read from the run's own saved workflow, never from the panel; a run
+    that kept none (an export, an import, an Agent job, an old receipt) or whose list cannot be told gives None. The
+    rows go back to this machine's page only: file names are not logged."""
+    path = _video(output_directory, identity)
+    root = Path(output_directory).resolve() / 'FreeVideo'
+    state = _saved_json(path.with_name('comfy-request.json'), root)
+    if not isinstance(state, dict) or state.get('status') != 'complete':
+        return None
+    lists = _media_lists(_saved_json(path.with_name('workflow.json'), root))
+    if not lists:
+        return None
+    base = Path(input_directory).resolve()
+
+    def place(row):
+        try:
+            found = (base / row['file']).resolve()
+            return found if found.is_relative_to(base) else None
+        except (OSError, ValueError):
+            return None
+    distinct = list({json.dumps(rows, sort_keys=True): rows for rows in lists}.values())
+    if len(distinct) > 1:
+        # Several generate nodes with different lists: the one whose files that were on are all files the run read.
+        command = state.get('command') if isinstance(state.get('command'), list) else []
+        media = _saved_json(path.with_name('media.json'), root) if '--media' in command else {}
+        if not isinstance(media, dict):
+            return None
+        read = set()
+        for key in ('first', 'last'):
+            if isinstance(media.get(key), str):
+                read.add(media[key])
+        for key in ('middle', 'references'):
+            for row in media.get(key) if isinstance(media.get(key), list) else ():
+                if isinstance(row, dict) and isinstance(row.get('path'), str):
+                    read.add(row['path'])
+        read = {str(Path(name).resolve()) for name in read}
+        def read_all(rows):
+            on = {str(place(row)) for row in rows if row.get('enabled', True) is not False}
+            # A list with nothing on fits only a run that read no media.
+            return on <= read if on else not read
+        fits = [rows for rows in distinct if read_all(rows)]
+        if len(fits) != 1:
+            return None
+        distinct = fits
+    rows = distinct[0]
+    missing = []
+    for index, row in enumerate(rows):
+        found = place(row)
+        if found is None or not found.is_file():
+            missing.append(index)
+    return dict(rows=rows, missing=missing)
+
+
+def run_settings(folder, root):
+    """The settings a saved video was made with, as the page shows them: its quality level, seed, sampling steps
+    (only where they are not a level's own) and LoRAs (file name and strength). Read from what the run itself was given:
+    the engine command of its saved request and that command's media.json, never from the panel. Only these fields go
+    out, never a path or the command; a run that kept no complete request (an export, an import, an old receipt) has
+    none, and a field that cannot be told is left out."""
+    from . import tiers
+    state = _saved_json(folder / 'comfy-request.json', root)
+    if not isinstance(state, dict) or state.get('status') != 'complete':
+        return {}
+    result = {}
+    seed = state.get('seed')
+    if type(seed) is int and 0 <= seed < 2**64:
+        result['seed'] = seed
+    command = state.get('command')
+    if not isinstance(command, list) or 'generate' not in command or not all(isinstance(part, str) for part in command):
+        return result
+    arguments = command[command.index('generate') + 1:]
+    def value(flag):
+        return arguments[arguments.index(flag) + 1] if flag in arguments[:-1] else None
+    # The level: the one the request recorded as asked for (comfy_bridge.generate), when the run's own settings are that
+    # level, and always for a first-pass preview, which is that level's first pass. A preview's second pass that ran
+    # otherwise (a 1.5x level's preview goes on at 2x) names the level it ran at, marked as coming from a preview. A
+    # work from before the record names the level its settings are; one that came from a preview (the preview or its
+    # second pass) names none, as which level was asked cannot be told. Settings that are no level show their steps.
+    from .comfy_bridge import request_level
+    actual = steps = None
+    try:
+        fast = value('--fast-mode')
+        if fast is not None or value('--base-steps') is not None:
+            two_pass = '--no-two-pass' not in arguments
+            steps = int(value('--base-steps') or 8)
+            refine = int(value('--refine-steps') or tiers.REFINE_STEPS)
+            upscale = float(value('--upscale-factor') or 2) if two_pass else 2
+            actual = request_level(fast, steps, two_pass, refine, value('--step-cache'), upscale)
+    except ValueError:
+        steps = None
+    recorded = state.get('level') if state.get('level') in (*tiers.TIERS, 'fast') else None
+    preview = '--preview' in arguments
+    if recorded is not None and (preview or actual == recorded):
+        result['level'] = recorded
+    elif actual is not None and (recorded is not None or not (preview or '--refine-from' in arguments)):
+        result['level'] = actual
+        if recorded is not None and '--refine-from' in arguments:
+            result['preview_first'] = True
+    elif actual is None and steps is not None:
+        result['steps'] = steps
+    # The run's own media.json only (the command names it): LoRAs by their file name, as the LoRA list writes them.
+    if '--media' in arguments:
+        media = _saved_json(folder / 'media.json', root)
+        loras = media.get('loras') if isinstance(media, dict) else None
+        rows = []
+        for row in loras if isinstance(loras, list) else ():
+            path, strength = (row.get('path'), row.get('strength', 1.)) if isinstance(row, dict) else (None, None)
+            if not isinstance(path, str) or type(strength) not in (int, float):
+                continue
+            name = re.split(r'[\\/]', path)[-1]
+            name = name[:-len('.safetensors')] if name.lower().endswith('.safetensors') else name
+            if name:
+                rows.append(dict(name=name, strength=round(float(strength), 2)))
+        if rows:
+            result['loras'] = rows
+    return result
 
 
 def thumbnail(output_directory, identity, *, cached=False):
@@ -1796,7 +1976,14 @@ def register():
             raise web.HTTPNotFound(text='Prompt unavailable') from None
         # The seed is optional: without it, reusing the settings fills only the prompt and the size.
         seed = await asyncio.to_thread(prompt_seed, folder_paths.get_output_directory(), request.query.get('id'))
-        return web.json_response(dict(prompt=text, **({} if seed is None else {'seed': seed})), headers={'Cache-Control': 'no-store'})
+        # The media list is optional too: without it, reusing the settings leaves the Media node as it is.
+        try:
+            media = await asyncio.to_thread(saved_media, folder_paths.get_output_directory(), folder_paths.get_input_directory(),
+                                            request.query.get('id'))
+        except (OSError, ValueError):
+            media = None
+        return web.json_response(dict(prompt=text, **({} if seed is None else {'seed': seed}), **({} if media is None else {'media': media})),
+                                 headers={'Cache-Control': 'no-store'})
 
     @server.routes.post('/freevideo/library/favorite')
     async def favorite(request):

@@ -312,15 +312,18 @@ def capabilities(port, jobs):
 
 
 def plan(port, value, jobs=None):
-    from ..two_pass import plan as sampling_plan
+    from ..two_pass import plan as sampling_plan, sampling_canvas
     from ..geometry import geometry
     spec = specs.normalize(value, port=port)
     result = dict(spec={k: v for k, v in spec.items() if k != 'depends_on'}, warnings=[])
     if spec['kind'] != 'generate' or spec.get('refine_from'):
         return result
-    from .jobs import continuation_problems, cut_problems, middle_problems, part_prompt_problems, parts_problems
-    problems = (continuation_problems(spec) + cut_problems(spec, spec['seconds']) + middle_problems(spec)
-                + part_prompt_problems(spec))
+    from .jobs import (continuation_problems, cut_problems, middle_problems, original_audio_problems, part_prompt_problems,
+                       parts_problems)
+    # First, as on submit: an audio file used as it is replaces the seconds with its own length for every later check.
+    problems = original_audio_problems(spec, port.input_root)
+    problems += (continuation_problems(spec) + cut_problems(spec, spec['seconds']) + middle_problems(spec)
+                 + part_prompt_problems(spec))
     if jobs is not None:
         problems += parts_problems(spec, jobs.port.chain_runner(), work=jobs.continued_work(spec),
                                    planned=jobs.planned_parts(spec))
@@ -328,14 +331,18 @@ def plan(port, value, jobs=None):
         problems += parts_problems(spec, None)
     if problems:
         raise specs.SpecError(problems)
+    result['spec'] = {k: v for k, v in spec.items() if k != 'depends_on'}
     if jobs is not None:
         jobs.require_continuation(spec)
         if spec.get('continue_from') and not jobs.continuation_ready():
             from .jobs import continuation_unavailable
             raise continuation_unavailable()
     canvas = geometry(spec['width'], spec['height'], seconds=spec['seconds'])
-    passes = sampling_plan(canvas, spec['two_pass'], spec['task'], base_steps=spec['base_steps'],
-                           refine_steps=spec['refine_steps'])
+    # What the job will sample, decided as the generation decides it: a preview keeps the requested canvas and its
+    # half-size first pass; a small size is rendered larger; the factor is the one the job's graph carries.
+    sampled, _ = sampling_canvas(canvas, staged=spec['preview'])
+    passes = sampling_plan(sampled, spec['two_pass'], spec['task'], base_steps=spec['base_steps'],
+                           refine_steps=spec['refine_steps'], staged=spec['preview'], scale=specs.upscale_factor(spec))
     result['geometry'] = {k: canvas[k] for k in ('width', 'height', 'frames', 'seconds', 'fps', 'latent_frames')}
     result['sampling'] = dict(two_pass=passes['enabled'], total_steps=passes['total_steps'],
                               first_pass=passes.get('first'), second_pass=passes.get('second') if passes['enabled'] else None)
@@ -514,7 +521,7 @@ def register():
     connection = dict(connected=False, client=None, via=None, last_seen_at=None, disconnected_at=None, refused_at=None)
     refused_connects = set()
 
-    def note_connect_refusal(code, request):
+    def note_connect_refusal(code, request, reason=None):
         # The card only says the address could not be had; the log says why, once per reason and kind of address.
         # The kind, never the name: a computer or network name does not belong in a log that may be sent along.
         import ipaddress
@@ -528,9 +535,12 @@ def register():
             kind = 'IP address'
         except ValueError:
             kind = 'localhost' if host == 'localhost' else 'name'
-        if (code, kind) not in refused_connects:
-            refused_connects.add((code, kind))
-            logging.getLogger(__name__).warning('[FreeVideo] Agent connection address refused: %s (opened by %s)', code, kind)
+        # The reason is one of access.check's fixed words (port, origin, name), never the request's own text.
+        reason = reason if reason in ('port', 'origin', 'name') else None
+        if (code, kind, reason) not in refused_connects:
+            refused_connects.add((code, kind, reason))
+            logging.getLogger(__name__).warning('[FreeVideo] Agent connection address refused: %s%s (opened by %s)',
+                                                code, ' ' + reason if reason else '', kind)
     # The conversation in the Autopilot view: the page and the connected agent talk in the agent's latest session.
     chat = dict(client=None, waiting=0, folds={}, told={})
     chat_writes = asyncio.Lock()
@@ -638,7 +648,7 @@ def register():
             except JobError as error:
                 value = error.view()
                 if suffix.endswith('/connect'):
-                    note_connect_refusal(error.code, request)
+                    note_connect_refusal(error.code, request, next((d.get('reason') for d in error.details.get('details') or [] if isinstance(d, dict)), None))
                 if value.get('next') and request.match_info.get('id'):
                     value['next'] = value['next'].replace('{id}', request.match_info['id'])
                 if error.code == 'too_large':
@@ -1033,26 +1043,27 @@ def register():
         return dict(state, name=shown,
                     listening=state['connected'] and (chat['waiting'] > 0 or now - connection['last_seen_at'] < 90))
 
-    def chat_name(said):
-        """A job the agent left unnamed is called by what the user asked for: the first words after a colon."""
-        text = re.split(r'[:：]', said or '', maxsplit=1)[-1].strip()
-        text = re.split(r'[，。！？；、,.!?;\n]', text, maxsplit=1)[0].strip() or text
-        if not text:
-            return None
-        if text.isascii():
-            return text if len(text) <= 24 else text[:25].rsplit(' ', 1)[0][:24]
-        return text[:8]
-
     wide = str.maketrans(',:;!?', '，：；！？')
 
     def chat_text(text):
         """Chinese an agent writes keeps Chinese punctuation: a mark right after a Chinese character is the wide one."""
         return re.sub(r'(?<=[\u3400-\u4dbf\u4e00-\u9fff])[,:;!?]', lambda found: found.group().translate(wide), text)
 
-    def chat_card(row, fold):
+    def job_prompt(row, known):
+        """The prompt a job is made from, in full: its own, or the text of the enhancement it takes it from (once there)."""
+        prompt = row['spec'].get('prompt')
+        if isinstance(prompt, dict) and isinstance(prompt.get('from_job'), str):
+            other = known.get(prompt['from_job']) or {}
+            prompt = (other.get('result') or {}).get('text') if other.get('kind') == 'enhance' else None
+        return prompt.strip() if isinstance(prompt, str) and prompt.strip() else None
+
+    def chat_card(row, known):
         card = activity_item(row, card=True)
-        if not card.get('label') and fold is not None:
-            card['label'] = fold['names'].get(row['id'])
+        # A card tells its job by what the job itself carries: the label the agent gave it and the prompt it was made
+        # from. A sentence from the conversation never stands in for either: the job may not have come from it.
+        prompt = job_prompt(row, known)
+        if prompt:
+            card['prompt'] = prompt
         estimate = jobs.estimate(row)
         if estimate:
             card['progress']['estimate'] = estimate
@@ -1070,7 +1081,7 @@ def register():
             while len(chat['folds']) >= 8:
                 chat['folds'].pop(next(iter(chat['folds'])))
             # Message IDs persist in session events and rebuild deduplication when a fold is evicted.
-            fold = chat['folds'][sid] = dict(seq=0, items=[], jobs={}, entities={}, asked={}, sent={}, ids={}, names={}, said=None)
+            fold = chat['folds'][sid] = dict(seq=0, items=[], jobs={}, entities={}, asked={}, sent={}, ids={})
         while store.get(sid)['last_seq'] > fold['seq']:
             rows = store.events(sid, after=fold['seq'], limit=500)
             if not rows:
@@ -1082,13 +1093,11 @@ def register():
                     fold['items'].append(dict(base, role='user' if row['by'] == 'user' else 'agent', text=row['text'],
                                               **({'attachments': row['attachments']} if row.get('attachments') else {}),
                                               **({'revises': row['revises']} if row.get('revises') else {})))
-                    if row['by'] == 'user':
-                        fold['said'] = row['text']
-                        if row.get('mid'):
-                            fold['sent'][row['mid']] = row['seq']
-                            fold['ids'][row['seq']] = row['mid']
-                            while len(fold['sent']) > 500:
-                                fold['ids'].pop(fold['sent'].pop(next(iter(fold['sent']))), None)
+                    if row['by'] == 'user' and row.get('mid'):
+                        fold['sent'][row['mid']] = row['seq']
+                        fold['ids'][row['seq']] = row['mid']
+                        while len(fold['sent']) > 500:
+                            fold['ids'].pop(fold['sent'].pop(next(iter(fold['sent']))), None)
                 elif row['type'] == 'step' and row['state'] == 'done':
                     refs = row.get('refs') or {}
                     job = refs.get('job')
@@ -1098,7 +1107,6 @@ def register():
                         fold['entities'][entity[0]] = entity[1]
                     if job and job not in fold['jobs']:
                         fold['jobs'][job] = row['seq']
-                        fold['names'][job] = chat_name(fold['said'])
                         fold['items'].append(dict(base, type='job', job=job, **({'entity': entity[0]} if new_entity else {})))
                     elif new_entity:
                         fold['items'].append(dict(base, type=entity[1], entity=entity[0]))
@@ -1170,7 +1178,7 @@ def register():
             now = time.time()
             shown = {r['id']: r for r in mine if r['status'] in ACTIVE or (r.get('finished_at') or 0) > now - 1800}
             shown.update((i['job'], known[i['job']]) for i in items if i['type'] == 'job')
-            value['jobs'] = {identity: chat_card(row, fold) for identity, row in shown.items()}
+            value['jobs'] = {identity: chat_card(row, known) for identity, row in shown.items()}
             for identity, kind in fold['entities'].items():
                 try:
                     entity = jobs.productions.get(identity, compact=False) if kind == 'production' else jobs.cast.get(identity)
@@ -1206,7 +1214,7 @@ def register():
             value['stage'] = store.stage(sid)
             value['current'] = current['id'] if current else None
             if current and current['id'] not in value['jobs']:
-                value['jobs'][current['id']] = chat_card(current, fold)
+                value['jobs'][current['id']] = chat_card(current, known)
             return value
         return reply(await asyncio.to_thread(read))
 
@@ -1219,7 +1227,7 @@ def register():
             rows = jobs.rows()
             fold = chat_fold(store, sid) if sid else None
             current = chat_current(rows, sid, fold)[1] if sid else None
-            return dict(agent=agent_state(), current=chat_card(current, fold) if current else None,
+            return dict(agent=agent_state(), current=chat_card(current, {r['id']: r for r in rows}) if current else None,
                         active=sum(1 for r in rows if r['status'] in ACTIVE))
         return reply(await asyncio.to_thread(read))
 
@@ -1626,9 +1634,9 @@ def register():
     @guarded
     async def connect(request):
         # For the Autopilot view: how to connect an agent on this computer. The token itself stays in its file.
-        from ..comfy_bridge import installation_root, source_root
+        from ..comfy_bridge import installation_root
         from .guide import page_language
-        from .mcp import client_config, linux_wrapper_supported, python_shell_command, shell_quote
+        from .mcp import cli_command, client_config
         page_language(request[query_key].get('lang'))
         try:
             root = installation_root()
@@ -1637,13 +1645,8 @@ def register():
             note_connect_refusal('not_ready', request)
             return problem('not_ready', str(error), 503)
         config = await asyncio.to_thread(client_config, root)
-        if os.name != 'nt' and not linux_wrapper_supported():
-            cli = python_shell_command(config, 'freevideo_engine.agent.cli') + ' status'
-        else:
-            script = next((folder / name for folder in (root, source_root())
-                           for name in (('freevideo.cmd',) if os.name == 'nt' else ('freevideo',))
-                           if (folder / name).is_file()), None)
-            cli = shell_quote(str(script), windows=os.name == 'nt') + ' agent status' if script else None
+        # The same entry as the MCP server: the installation's Python, which follows every update.
+        cli = cli_command(config, 'status', windows=os.name == 'nt')
         seen = {}
         for row in jobs.rows():
             if row.get('client'):

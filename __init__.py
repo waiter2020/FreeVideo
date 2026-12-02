@@ -12,8 +12,9 @@ WEB_DIRECTORY = './web'
 
 async def comfy_entrypoint():
     from .freevideo_engine.comfy_environment import control_process
-    from .freevideo_engine.gpu_pool import pool_enabled
-    if control_process() and pool_enabled():
+    # The launcher made this the control process; register_pool reads the cards (again if it must) and either starts
+    # the multi-GPU queue or turns this back into a single-card process.
+    if control_process():
         from server import PromptServer
         from .freevideo_engine import comfy_bridge
         from .freevideo_engine.comfy_pool import register_pool
@@ -29,6 +30,9 @@ async def comfy_entrypoint():
         logging.warning('[FreeVideo] Chain routes not registered: %s', error)
     from .freevideo_engine.comfy_upload import register
     register()
+    # A work read back as a generate request (read only; the page does not ask for it yet).
+    from .freevideo_engine.restore import register as restore_routes
+    restore_routes()
     from .freevideo_engine.comfy_setup import register as setup_routes
     setup_routes()
     from .freevideo_engine.prompt_vlm.service import register as prompt_routes
@@ -65,6 +69,8 @@ async def comfy_entrypoint():
     update_routes()
     from .freevideo_engine.reload_keep import register as reload_keep_routes
     reload_keep_routes()
+    from .freevideo_engine.user_store import register as user_store_routes
+    user_store_routes()
     from .freevideo_engine.comfy_library import register as library_routes
     library_routes()
     from .freevideo_engine.comfy_editor import register as editor_routes

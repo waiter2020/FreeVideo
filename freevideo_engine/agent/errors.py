@@ -149,13 +149,13 @@ ERRORS.update({
 IMAGE_REASONS = {
     'small_memory': ('This Mac has less than 16 GB of memory and cannot generate images.',
                      '这台 Mac 的内存不足 16 GB，无法生成图片。'),
-    'no_memory': ('Not enough GPU memory, even at the smallest size. Close other apps using the GPU, then try again.',
-                  '显存不足，最小尺寸也无法生成。请关闭其他占用显卡的程序后重试。'),
+    'no_memory': ('Not enough GPU memory to generate this image. Close other apps using the GPU, then try again.',
+                  '显存不足，无法生成这张图。请关闭其他占用显卡的程序后重试。'),
     'busy_video': ('A video is generating. Try again when it finishes.', '视频正在生成，完成后再试。'),
     'pack_missing': ('Download "Image generation models" in the launcher first.',
                      '请先在启动器里下载“图像生成模型”。'),
-    'model_unavailable': ('This computer does not support the chosen image model. Use Qwen-Image 2.1.',
-                          '这台电脑不支持所选的图片模型。请改用 Qwen-Image 2.1。'),
+    'model_unavailable': ('The chosen image model needs an NVIDIA graphics card, which this computer does not have. Use Qwen-Image 2.1 instead.',
+                          '所选的图片模型需要 NVIDIA 显卡，这台电脑没有。请改用 Qwen-Image 2.1。'),
     'model_unreadable': ('The image generation model files could not be read. Repair them in the launcher and try again.',
                          '无法读取图像生成模型的文件。请在启动器里修复后再试。'),
     'device_unavailable': ('The graphics card is not available right now. Try again later.',
@@ -298,10 +298,12 @@ def safe_details(value):
     if isinstance(value, dict):
         return {k: (v if k == 'failure_kind' and v in ('allocation', 'gpu_oom', 'ram_pressure', 'invalid_inputs')
                     or k == 'confirm' and isinstance(v, str) and re.fullmatch(r'cf[0-9a-f]{10}', v)
+                    # Why an address was refused (access.check): one of three fixed words, never request text.
+                    or k == 'reason' and v in ('port', 'origin', 'name')
                     else safe_details(v)) for k, v in value.items() if k in {
             'field', 'path', 'allowed', 'got', 'limit_bytes', 'block', 'total',
             'width', 'height', 'frames', 'seconds', 'failure_kind', 'alternatives', 'owner', 'agent', 'ui', 'count',
-            'confirm'}}
+            'confirm', 'reason', 'port'}}
     if value is None or type(value) in (bool, int):
         return value
     if type(value) is float:
@@ -341,8 +343,8 @@ FAILURE_REASONS = {
                       '需要的模型尚未安装'),
     'pack_missing': ('The image model is not installed yet',
                      '图片模型尚未安装'),
-    'model_unavailable': ('This computer does not support the chosen image model',
-                          '这台电脑不支持所选的图片模型'),
+    'model_unavailable': ('The chosen image model needs an NVIDIA graphics card',
+                          '所选的图片模型需要 NVIDIA 显卡'),
     'not_ready': ('The generation environment is not installed yet',
                   '生成所需的环境尚未安装'),
     'cancelled': ('Generation was stopped',

@@ -1,7 +1,7 @@
-// "Generate with AI" page of the new-character dialog: one description becomes five pictures of the
-// same person (front, three-quarter, side, back, face). Each picture shows as it is finished; the
-// dialog's Save waits for all five. Pictures are made one by one through the page's image client
-// and stay in the input folder; the dialog puts them on the card.
+// The pictures of a new card: a character's four views (front, face close-up, side, back; cast_photo.js draws the
+// character dialog around them and puts them on one 1 x 4 sheet) or a scene's three candidates ("Generate with AI" page of
+// the new-scene dialog, below). Each picture shows as it is finished; the dialog's Save waits for all of them. Pictures
+// are made one by one through the page's image client and stay in the input folder; the dialog puts them on the card.
 import { setTip } from './tip_words.js';
 import {createImageGenClient, imageGenProgress, imagePackUnavailableMessage, renderImageFailure, originStep, errorType,
     IMAGE_GEN_POLL_MS, IMAGE_GEN_INFO_POLL_MS} from './image_generation.js';
@@ -11,17 +11,18 @@ import { translatorFor } from './i18n.js';
 
 export {imageGenerationSupported as castGenerateSupported} from './image_generation.js';
 
-export const CAST_VIEWS = Object.freeze(['front', 'three_quarter', 'side', 'back', 'face']);
+// In the engine's order (image_gen/cast_views.py VIEWS): the front first, the other three made from it.
+export const CAST_VIEWS = Object.freeze(['front', 'face', 'side', 'back']);
 // A scene is not a sheet of views: one description is drawn three times with different seeds and the user picks one.
 export const SCENE_CANDIDATES = Object.freeze(['a', 'b', 'c']);
 const VIEW_TITLES = Object.freeze({
-    front: ['Front', '正面'], three_quarter: ['Three-quarter', '四分之三'], side: ['Side', '侧面'],
+    front: ['Front', '正面'], side: ['Side', '侧面'],
     back: ['Back', '背面'], face: ['Face', '脸部'],
 });
 
 function el(tag, cls, text) { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; }
 const failureOf = error => ({error: error?.code || 'generation_failed', report_id: error?.report_id || null,
-    stage: error?.stage || '', step: originStep(error, 'cast'), error_type: errorType(error), fitted: error?.fitted || null, memory: error?.memory || '', other_usage: error?.other_usage || null});
+    stage: error?.stage || '', step: originStep(error, 'cast'), error_type: errorType(error), fitted: error?.fitted || null, memory: error?.memory || '', need: error?.need || null, other_usage: error?.other_usage || null});
 const randomSeed = () => crypto.getRandomValues(new Uint32Array(1))[0] >>> 1;
 
 // From a photo: the face close-up comes first, from the photo alone; the front is then made from the photo (<Picture 1>)
@@ -226,7 +227,7 @@ export function createCastGenerator({client, kind = 'character', views = null, f
     }
     // A sent request until its picture is made (the picture's name), or null when the run was stopped.
     async function waitFor(row, alive, progress) {
-        if (!row.job) throw Object.assign(new Error(row.error || 'generation_failed'), {code: row.error, report_id: row.report_id, memory: row.memory, step: originStep({code: row.error, report_id: row.report_id}, 'submit')});
+        if (!row.job) throw Object.assign(new Error(row.error || 'generation_failed'), {code: row.error, report_id: row.report_id, memory: row.memory, need: row.need, step: originStep({code: row.error, report_id: row.report_id}, 'submit')});
         if (!alive()) { await cancelJob(row.job); return null; }
         job = row.job;
         for (;;) {
@@ -236,7 +237,7 @@ export function createCastGenerator({client, kind = 'character', views = null, f
             if (!alive()) return null;
             if (status.state === 'error') {
                 throw Object.assign(new Error(status.error), {code: status.error, report_id: status.report_id,
-                    stage: status.stage, fitted: status.fitted, memory: status.memory, other_usage: status.other_usage});
+                    stage: status.stage, fitted: status.fitted, memory: status.memory, need: status.need, other_usage: status.other_usage});
             }
             if (status.state === 'done') {
                 if (!status.file) throw Object.assign(new Error('generation_failed'), {step: 'result_missing'});
@@ -558,7 +559,7 @@ export function mountCastGenerate({container, api, text, t = text, viewURL, onSt
         field.readOnly = running;
         if (picker) picker.element.inert = running;
         action.hidden = !!isMissing;
-        // One accent button at a time: Generate until the five pictures exist, then Regenerate is neutral.
+        // One accent button at a time: Generate until every picture exists, then Regenerate is neutral.
         const finishedAll = generator.done() && !running;
         action.textContent = running ? tr('Stop', '停止') : finishedAll ? tr('Regenerate', '重新生成') : tr('Generate', '生成');
         action.dataset.primary = String(!running && !finishedAll);

@@ -199,8 +199,11 @@ def register():
         image = getattr(server, '_freevideo_image_gen', None)
         return dict(input_root=folder_paths.get_input_directory(), output_root=folder_paths.get_output_directory(),
                     user_root=folder_paths.get_user_directory(), queue=getattr(server, 'prompt_queue', None),
-                    extra=image.held_tokens() if image is not None and hasattr(image, 'held_tokens') else ())
+                    extra=image.held_tokens() if image is not None and hasattr(image, 'held_tokens') else (),
+                    roots=private_refs.held_roots())
     private_refs.start_sweeps(sweep_context)
     private_refs.register_routes(server, web, folder_paths, sweep_context)
+    from . import first_generation
+    first_generation.register_routes(server, web, folder_paths)
 
     server._freevideo_upload_registered = True

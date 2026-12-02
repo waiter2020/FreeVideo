@@ -88,6 +88,29 @@ def required_labels(value):
     return [label(row) for row in value['media']] + unseen_labels(value)
 
 
+# The rewrite model sometimes writes a label in other brackets, case or spacing: "<Subject 1> (Picture 1): ...",
+# "（Picture 2）", "[Picture 3]", "<Picture4>". Those spans become the exact label, and only for a label this request
+# uses; the rest of the text, and the same forms of any other number, stay as written. Quoted words (writing on
+# screen) and spoken lines (<d>...</d>) are the user's own words and stay as written too.
+LABEL_FORM = re.compile(r'([(\[<（［【＜〈《])[ \t]*(picture|video|audio)[ \t]*(\d{1,2})[ \t]*([)\]>）］】＞〉》])', re.I)
+LABEL_BRACKETS = dict(zip('([<（［【＜〈《', ')]>）］】＞〉》'))
+
+
+def label_forms(text, value):
+    used = set(required_labels(value))
+    def exact(match):
+        written = '<%s %d>' % (match.group(2).capitalize(), int(match.group(3)))
+        return written if LABEL_BRACKETS[match.group(1)] == match.group(4) and written in used else match.group(0)
+    kept = sorted((found.start(), found.end()) for pattern in (QUOTED, TAGGED) for found in pattern.finditer(text))
+    pieces, at = [], 0
+    for start, end in kept:
+        if end > at:
+            start = max(start, at)
+            pieces += [LABEL_FORM.sub(exact, text[at:start]), text[start:end]]
+            at = end
+    return ''.join(pieces) + LABEL_FORM.sub(exact, text[at:])
+
+
 def instruction(value):
     rule = """Rewrite the user scene as an English MiniMax H3 video prompt. Follow the requested
 actions and camera movement exactly. Image references describe appearance, not whether an
@@ -147,6 +170,29 @@ def sections(text, fields):
     text = re.sub(r'(?<=\S)[ \t]+(%s):' % '|'.join(fields[1:]), r'\n\n\1:', text)
     text = re.sub(r'[ \t]+\n', '\n', text)
     return re.sub(r'\n+(?=(?:%s):)' % names, '\n\n', text).strip()
+
+
+# A media label the rewrite still leaves out after the correction is added in a short sentence of its own at the end of
+# the scene section, the part the prompt box shows, so the rewrite is used and the addition can be seen.
+ADDED_REFERENCE = {'first': '%s is the first frame.', 'last': '%s is the last frame.', 'reference': '%s is also a reference.'}
+
+
+def add_references(text, value):
+    """(draft, labels): the draft laid out in sections, with one sentence for each media label it does not write, and
+    the labels added. A draft whose sections are not all there in order comes back with no labels added."""
+    text = text.strip() if isinstance(text, str) else ''
+    if text.startswith('```') and text.endswith('```'):
+        text = '\n'.join(text.splitlines()[1:-1]).strip()
+    text = label_forms(text, value)
+    fields = REF_FIELDS if value['mode'] == 'ref2va' else BASE_FIELDS
+    text = sections(text, fields)
+    end = text.find('\n\noverall_soundscape:')
+    missing = [each for each in required_labels(value) if each not in text]
+    if re.findall(r'(?m)^([a-z_]+):', text) != list(fields) or end < 0 or not missing:
+        return text, []
+    roles = {label(row): row['role'] for row in value['media']}
+    added = ' '.join(ADDED_REFERENCE[roles.get(each, 'reference')] % each for each in missing)
+    return text[:end].rstrip() + ' ' + added + text[end:], missing
 
 
 # Every output check has one fixed name and one category. Names and categories are the only thing a
@@ -263,6 +309,7 @@ def validate_output(text, value):
     text = text.strip()
     if text.startswith('```') and text.endswith('```'):
         text = '\n'.join(text.splitlines()[1:-1]).strip()
+    text = label_forms(text, value)
     fields = REF_FIELDS if value['mode'] == 'ref2va' else BASE_FIELDS
     text = sections(text, fields)
     found = re.findall(r'(?m)^([a-z_]+):', text)
@@ -778,6 +825,7 @@ def validate_image(text, value):
     and names no picture it was not given."""
     if not isinstance(text, str) or not 1 <= len(text.strip()) <= 20000:
         raise InvalidOutput('type_or_length', text, value)
+    text = label_forms(text, value)
     for found in QUOTED.finditer(value['text']):
         words = next(each for each in found.groups() if each is not None).strip()
         if words and words not in text:

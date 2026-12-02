@@ -16,7 +16,8 @@ import { fitStudioHeader } from './studio_header_fit.js';
 import { agentInterfaceState } from './agent_connect.js';
 import { createUpdateNotice, createVersionInfo, productVersion } from './updates.js';
 import { createPortNotice } from './port_notice.js';
-import { focusReportTip, hideReportTip, reportIssue, reportTipClosed, showReportTip } from './report_issue.js';
+import { downloadSavedReport, focusReportTip, hideReportTip, reportIssue, reportTipClosed, showReportTip } from './report_issue.js';
+import { reportSource } from './report_source.js';
 import { issueButton } from './issue_button.js';
 import { skinSelect } from './fv_select.js';
 import { loraMenu } from './lora_menu.js';
@@ -27,7 +28,7 @@ import { createUpscaleOffer, upscaleChoices, UPSCALE_USE, UPSCALE_QUEUED, UPSCAL
 import { createStudioQueue, randomSeed, turnNodeOn } from './studio_queue.js';
 import { isNetworkTypeError, connectionLostText, wrappedFetchOnly } from './browser_extension.js';
 import { newEngineExit, engineExitText, watchEngineExit, refreshLoopStalls } from './engine_exit.js';
-import { attachReferencePicker, referenceItems, enhancementMedia, syncReferencePrompt, referenceInputs, mentionAt, handleNames, mediaRows } from './prompt_references.js';
+import { attachReferencePicker, referenceItems, enhancementMedia, syncReferencePrompt, referenceInputs, mentionAt, handleNames, mediaRows, withoutReferenceGaps, requestRow } from './prompt_references.js';
 import { attachTermSuggest } from './prompt_terms.js';
 import { problem as timedProblem, timedText, parse as timedParse } from './timed_prompt.js';
 import { castInRows, expandCast, mentionHandle, mentionState, mentionedIds, restoreCast, withCharacter, MAX_PICTURES_EACH } from './cast_mention.js';
@@ -35,6 +36,7 @@ import { attachMentionOverlay } from './cast_overlay.js';
 import { openCastLibrary } from './cast_source.js';
 import { uploadMedia } from './media_upload.js';
 import { reconcileLoraTriggers, promptLines } from './lora_triggers.js';
+import { batchMedia, AT_WORD } from './batch_line_media.js';
 import { createVerdicts, describeVerdict, feedbackDraft } from './lora_check.js';
 import { FAST_EFFORT, FAST_OPTION_TEXT, continuationUpscale, createSamplingEffort, effortFor, effortsFrom, fastAnswered, fastOfferOf, fastUnavailableText, passSwitch, stepCacheOf, upscaleOf, withFastLevel } from './sampling_effort.js';
 import { fastPackControl } from './fast_pack.js';
@@ -48,7 +50,8 @@ import { createFrameChip, createFrameIcon, createPopChip } from './glass/frame_p
 import { createWarm } from './studio_warm.js';
 import { attach as attachPlayer } from './glass/player_bar.js';
 import { enlarged, toggleEnlarge } from './video_enlarge.js';
-import { framesOf, savedPrompt, savedSettings } from './result_reuse.js';
+import { differs, framesOf, savedPrompt, savedSettings } from './result_reuse.js';
+import { filledReceipt, undoable } from './reuse_media.js';
 import { addVideoLabel, addVideoModel, applyVideoModelSnapshot, COMFY_H3_SAMPLING,
     createVideoModelPicker, isPiVideoModel, missingVideoText, piVideoDownloadText, piVideoModeInfo, piVideoProblem,
     piVideoSteps, sameVideoChoice, videoChoiceProblem, videoModelState } from './video_model.js';
@@ -71,7 +74,7 @@ import { firstFrameRow } from './first_frame_row.js';
 import { createReplacePerson, swapMissingText } from './replace_person.js';
 import { swapState, swapMissing, effectiveRows, prepareSwapLora, releaseSwapLora, peopleOf, swapLoraNames } from './replace_state.js';
 import { swapLoraDownload } from './swap_lora.js';
-import { createStudioChain, chainPosition, chainParts, chainSplit, composePartText, readChainResult, sumPartEstimates, singleRunSnapshot } from './studio_chain.js?v=20261117-chain-errors';
+import { createStudioChain, chainPosition, chainParts, chainSplit, composePartText, readChainResult, sumPartEstimates, singleRunSnapshot, partsShown, withShownEstimate } from './studio_chain.js?v=20261117-chain-errors';
 import { activeOriginal, checkOriginal, lockMark, blockOriginal, originalBlocked, usesOriginal, referenceRow, partsNeedTwoPassText } from './audio_original.js';
 import { joiningText, waitingText } from './chain_support.js';
 import { createExtendState, extendText, extendSourceProblem, extendSourceState, readExtendRecord, extendSnapshot, mountExtendThumbnail, videoUnavailableText } from './studio_extend.js';
@@ -88,7 +91,11 @@ import { toast, toastHeight } from './notifications.js';
 import { mediaQueue } from './work_media.js';
 import { userMessage } from './user_message.js';
 import { fieldNote } from './field_note.js';
-import { isChinese, translator } from './i18n.js';
+import { isChinese, translator, holdShortWordsIn, keepShortWordsUnder, LANGUAGE, SHORT_WORDS } from './i18n.js';
+import { promptText } from './i18n_tables.js';
+
+// The writing guide's book: the key above the prompt and its item in the phone's More menu.
+const GUIDE_BOOK = '<svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 4.2C6.6 3.2 4.7 2.8 2.5 3v9.6c2.2-.2 4.1.2 5.5 1.2 1.4-1 3.3-1.4 5.5-1.2V3c-2.2-.2-4.1.2-5.5 1.2ZM8 4.2v9.6"/></svg>';
 
 const cn = isChinese();
 const t = translator(cn);
@@ -1030,9 +1037,13 @@ export function openStudio(node, {extendFrom = null} = {}) {
     let estimateLive = false, queueRewriteCase = 'now';
     // Why the Rewrite key waits: set once the queue state below exists.
     let enhanceBusy = () => '';
+    // Whether this video's voice comes from the prompt: not while a sound file is used as is (set once that state exists).
+    let voiceFromPrompt = () => true;
     const enhancer = createPromptEnhancer({node, input: prompt, editor: promptEditor, api, t, starter, issueButton, busyReason: line => enhanceBusy(line),
+        speech: () => voiceFromPrompt(),
         // One rewrite runs at a time, so the subjects of the text it was given are the ones its numbers refer to.
-        prepare: text => { const out = expandCast(timedRun() ? timedText(text, Number(value(node, 'seconds'))) : text, mediaRows(node), {continued: Boolean(extension.source)}); rewriteSubjects = out.subjects; return out.text; },
+        // Placeholders of media taken out or turned off name nothing the model is given: left out, as in the request.
+        prepare: text => { text = withoutReferenceGaps(text, mediaRows(node), t); const out = expandCast(timedRun() ? timedText(text, Number(value(node, 'seconds'))) : text, mediaRows(node), {continued: Boolean(extension.source)}); rewriteSubjects = out.subjects; return out.text; },
         restore: text => restoreCast(text, rewriteSubjects), display: text => shownRewrite(text, t('en', 'zh')) ?? text,
         // The rewrite has its own report; the video's report entry is not touched.
         onReport: row => { node.freevideoPromptReportId = row.rewrite_report_id || row.report_id; },
@@ -1064,7 +1075,7 @@ export function openStudio(node, {extendFrom = null} = {}) {
     const promptHelp = el('a', null, 'fv-prompt-help');
     promptHelp.href = 'https://github.com/MiniMax-AI/MiniMax-H3/blob/main/skills/h3-prompt-writing/SKILL.md';
     promptHelp.target = '_blank'; promptHelp.rel = 'noopener noreferrer';
-    promptHelp.innerHTML = '<svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 4.2C6.6 3.2 4.7 2.8 2.5 3v9.6c2.2-.2 4.1.2 5.5 1.2 1.4-1 3.3-1.4 5.5-1.2V3c-2.2-.2-4.1.2-5.5 1.2ZM8 4.2v9.6"/></svg>';
+    promptHelp.innerHTML = GUIDE_BOOK;
     promptHelp.setAttribute('aria-label', t('How to write a prompt', '提示词写法'));
     tip(promptHelp, t('How to write a prompt', '提示词写法'), t('Open the guide to writing a good prompt', '打开提示词写法指南，写得更准'));
     // Expand: a large box for long prompts; Generate works from there too.
@@ -1187,6 +1198,9 @@ export function openStudio(node, {extendFrom = null} = {}) {
         '先出低分辨率预览，满意后在结果里点“继续二采”，成片与直接生成一致。');
     twoPassLabel.append(el('span', t('Second pass', '二采')), twoPassStatus, passMode);
     let effortEstimate = {}, effortEstimateKey = '', effortEstimateTimer = null, effortEstimateRequest = null, lengthControl = null, chainController = null;
+    // What the time beside Generate said for the current plan ({estimate_seconds | estimate_range, estimate_parts?}),
+    // kept with the request so its report can set it beside the time the video took. null while none is shown.
+    let shownEstimate = null;
     // A level's step cache; custom steps and workflows without the input sample every step.
     const stepCacheNow = () => stepCacheOf(value(node, 'step_cache'));
     const clearStepCache = () => { if (stepCacheNow()) set(node, 'step_cache', 'none'); };
@@ -1234,7 +1248,8 @@ export function openStudio(node, {extendFrom = null} = {}) {
         if ((!fastPack.present || fastPack.published === false) && fastOn()) chooseEffort(effort.levels().find(tier => tier.name === 'Light'));
         // Files not yet on the download sources: the level is not listed (fast_pack.published).
         if (fastPack.published !== fastPublished) { fastPublished = fastPack.published; effort.setLevels(fastLevels()); }
-        if (qualityChip.element.isConnected) paintQuality();
+        // The level's line is in the quality column on a wide window and in the chip's panel otherwise: repaint it wherever it is shown.
+        if (qualityChip.element.isConnected || levelUse.isConnected) paintQuality();
     }});
     cleanup.push(() => fastPack.dispose());
     // The Edit view sends the level only while this panel lists it with its files here (editor.js).
@@ -1505,6 +1520,7 @@ export function openStudio(node, {extendFrom = null} = {}) {
         set(node, 'first_frame_reference', firstFrame.input.checked); firstFrame.input.checked = value(node, 'first_frame_reference') === true;
     };
     let manyParts = false, originalOn = false;
+    voiceFromPrompt = () => !originalOn;
     function updateFirstFrame() {
         // While the editor borrows the bar, the editor says when the switch applies and what is on.
         const lent = borrowed?.firstFrame;
@@ -1697,10 +1713,14 @@ export function openStudio(node, {extendFrom = null} = {}) {
         if (comfyH3Model) return;
         if (piMode()) { effort.setEstimate(''); effort.setWarning(''); effort.setWays(); return; }
         effort.setWarning(''); effort.setWays();
+        // The time shown for the current plan goes with its request (a previewed level is not the plan).
+        const current = !arguments.length, show = value => { if (current) shownEstimate = value; };
+        show(null);
         if (!arguments.length && fastOn()) {
             // Its time where the planner has one; a video made in parts is sampled at Light.
             const cell = fastCell();
             effort.setEstimate(cell?.fits ? cell.estimate : '', cell?.fits && cell.estimate ? rewriteTip(rewriteExtra()) : '');
+            if (cell?.fits && cell.estimate && cell.seconds > 0) show({estimate_seconds: cell.seconds});
             // In the three-column Quality section this sentence is the level's own line, under the levels (sayLevel), so the
             // levels do not move; the Quality window keeps it above them.
             if (lengthControl.plan?.count > 1) { if (!levelsInColumn()) effort.setWarning(fastPartsWords()); }
@@ -1728,12 +1748,14 @@ export function openStudio(node, {extendFrom = null} = {}) {
                 ? sumPartEstimates(plan, lengthControl.estimate) : null;
             effort.setEstimate(seconds > 0 ? t('{count} parts · about {minutes} min', '分 {count} 段 · 约 {minutes} 分钟', { count: plan.count, minutes: Math.ceil(seconds / 60) })
                 : t('{count} parts', '分 {count} 段', { count: plan.count }), '', plan.count);
+            show(partsShown(seconds, plan));
             return;
         }
         const rewriting = rewriteExtra();
         const rangeEstimate = capabilityView?.estimate(steps, twoPassPlan, arguments.length ? 3 : Number(refineSteps.value), cache, factor, rewriting);
         if (rangeEstimate) {
             effort.setEstimate(rangeEstimate, rewriteTip(rewriting));
+            show({estimate_seconds: capabilityView.estimateSeconds(steps, twoPassPlan, arguments.length ? 3 : Number(refineSteps.value), cache, factor, rewriting)});
             effort.setWarning(capabilityView.warning(steps, twoPassPlan, arguments.length ? 3 : Number(refineSteps.value), cache, factor));
             return;
         }
@@ -1751,6 +1773,7 @@ export function openStudio(node, {extendFrom = null} = {}) {
         const unit = minutes ? t('min', '分钟') : t('s', '秒');
         const extra = estimate.includes_text_encoding ? '' : t(' + prompt', ' + 提示词准备');
         effort.setEstimate(`${t('~', '约 ')}${low}–${high} ${unit}${extra}`, rewriteTip(rewriting));
+        show({estimate_range: [estimate.low_seconds + rewriting, estimate.high_seconds + rewriting]});
     }
     function refreshEffortEstimate(force = false) {
         if (comfyH3Model) {
@@ -1876,11 +1899,55 @@ export function openStudio(node, {extendFrom = null} = {}) {
     stage.dataset.fvTaskStage = 'studio';
     // Before the first video: one quiet line under the empty frame's icon says where to start.
     stage.style.setProperty('--fvs-empty-hint', JSON.stringify(t('Describe a scene to start', '写一句描述，开始生成')));
+    // Before this FreeVideo ever generated (first_generation.py), three example prompts under that line: one fills the
+    // prompt box and generates nothing. Not while the box has words; never again once anything was made (deleting every
+    // work does not bring them back). An engine that cannot say shows none.
+    const examples = el('div', null, 'fvs-examples'); examples.setAttribute('role', 'group'); examples.setAttribute('aria-label', t('Example', '示例'));
+    let neverGenerated = false;
+    let placeExamples = () => {};
+    const paintExamples = () => { examples.dataset.on = String(neverGenerated && !prompt.value.trim() && stage.dataset.empty === 'true'); placeExamples(); };
+    // Prompts are what the model reads: Chinese on a Chinese page, English on every other (promptText, as the first-run
+    // guide and the tutorial book's examples); the button's hover card follows the page's language.
+    for (const words of [['A red fox runs through fresh snow at dawn, in soft golden light.', '黎明时分，一只红狐狸在新雪里奔跑，光线柔和金黄。'],
+        ['Waves roll onto a quiet beach at sunset as the camera slowly pans right.', '日落时，海浪涌上安静的海滩，镜头缓缓向右平移。'],
+        ['A street musician plays the violin in the rain under a neon sign.', '雨中，一位街头艺人在霓虹招牌下拉小提琴。']].map(pair => promptText(pair))) {
+        const example = el('button', null, 'fvs-example'); example.type = 'button'; example.textContent = words;
+        example.dataset.fvTipName = t('Example', '示例'); example.dataset.fvTipUse = t('Fill in this example prompt', '把这条示例填进提示词');
+        example.onclick = () => { prompt.value = words; prompt.dispatchEvent(new Event('input', {bubbles: true})); prompt.focus(); paintExamples(); };
+        examples.append(example);
+    }
+    paintExamples();
+    prompt.addEventListener('input', paintExamples);
+    void Promise.resolve(api.fetchApi('/freevideo/first-generation', {cache: 'no-store'}))
+        .then(reply => reply?.ok ? reply.json() : null)
+        .then(value => { if (!disposed) { neverGenerated = value?.generated === false; paintExamples(); } }, () => {});
     const stageMedia = el('div', null, 'fv-stage-media');
+    // Russian and Ukrainian: a short word in the stage's own note (a video that cannot be opened) stays with the next word.
+    keepShortWordsUnder(stageMedia);
     // The next generation's empty frame: the stage itself, at the chosen (or pointed-at) shape, with its pixels.
     const nextSize = el('span', null, 'fvs-next-size');
     let nextShown = false;
-    stage.append(stageMedia); previewSpace.append(stage);
+    stage.append(stageMedia, examples); previewSpace.append(stage);
+    // A stage too short for them (a phone) has the examples just under it, over the player and bar it keeps room for
+    // and which show nothing yet; otherwise they stand in it, under its line.
+    // The frame's icon, its line and the examples stand as one group in the middle of the stage, at least 16 px from its
+    // top and bottom; where they do not fit (a phone, a low laptop window, a long language) the examples stand just under
+    // the stage instead. Nothing is made smaller or cut.
+    placeExamples = () => {
+        if (examples.dataset.on !== 'true') { stage.style.removeProperty('--fvs-group-shift'); return; }
+        if (examples.parentElement !== stage) stage.append(examples);
+        examples.dataset.place = 'in'; delete previewSpace.dataset.examples;
+        // From the icon's top (12 px above the middle) to the examples' foot (56 px under the middle, then their height).
+        const group = 12 + 56 + examples.offsetHeight;
+        const fits = stage.clientHeight > 0 && group + 2 * 16 <= stage.clientHeight;
+        if (fits) { stage.style.setProperty('--fvs-group-shift', Math.round(12 - group / 2) + 'px'); return; }
+        stage.style.removeProperty('--fvs-group-shift');
+        examples.dataset.place = 'below'; previewSpace.dataset.examples = 'below'; previewSpace.append(examples);
+    };
+    const examplesWatch = typeof ResizeObserver === 'function' ? new ResizeObserver(() => placeExamples()) : null;
+    examplesWatch?.observe(stage);
+    const stageEmpty = new MutationObserver(paintExamples); stageEmpty.observe(stage, {attributes: true, attributeFilter: ['data-empty']});
+    cleanup.push(() => { examplesWatch?.disconnect(); stageEmpty.disconnect(); examples.remove(); });
     // Plays two seconds either side of a seam and stops there; pausing or jumping elsewhere hands the video back.
     let seamFrame = 0;
     function playAround(seconds) {
@@ -1901,6 +1968,8 @@ export function openStudio(node, {extendFrom = null} = {}) {
     }
     cleanup.push(() => cancelAnimationFrame(seamFrame));
     const progress = createGenerationProgress(t, undefined, {compact: true, api}); stage.append(progress.element);
+    // Russian and Ukrainian: the progress card's lines (step, live line, the memory and retry notices) hold their short words.
+    keepShortWordsUnder(progress.element);
     const chainLine = el('div', '', 'fv-muted fv-chain-position'); chainLine.hidden = true; progress.element.prepend(chainLine);
     // The queued count sits after the part number; a line too narrow for both puts the count on its own line.
     const setChainLine = text => {
@@ -2156,8 +2225,21 @@ export function openStudio(node, {extendFrom = null} = {}) {
     // A fault in the status line carries the report button; the next text written to the line removes it.
     // The run's diagnostic report: errors beside it go the report route instead of the feedback form.
     const reportRoute = {has: () => progress.hasReport(), download: () => progress.downloadReport(), fetch: progress.fetchReport, version: productVersion};
-    const statusIssue = issueButton(t, () => ({where: ['Generate', '生成'], message: status.firstChild?.textContent}), {className: 'fv-status-issue', route: reportRoute});
+    // The status's own words: its text, with the words held for Russian and Ukrainian (.fv-keep, .fv-keep-run), up to the
+    // first thing added after it (the issue button).
+    const statusWords = () => {
+        let words = '';
+        for (const node of status.childNodes) { if (node.nodeType === 3 || node.matches?.('.fv-keep, .fv-keep-run')) words += node.textContent; else break; }
+        return words;
+    };
+    const statusIssue = issueButton(t, () => ({where: ['Generate', '生成'], message: statusWords()}), {className: 'fv-status-issue', route: reportRoute});
     function fault(text) { status.dataset.error = 'true'; status.textContent = text; status.append(statusIssue); }
+    // Russian and Ukrainian: whatever writes the status line, its short words are held to the next word (holdShortWordsIn).
+    // Only this line is watched; holding again finds nothing new, so the watch settles after one pass.
+    if (SHORT_WORDS[LANGUAGE] && typeof MutationObserver === 'function') {
+        const keep = new MutationObserver(() => holdShortWordsIn(status));
+        keep.observe(status, {childList: true, characterData: true, subtree: true}); cleanup.push(() => keep.disconnect());
+    }
     const stats = el('div', null, 'fv-stats'), budget = el('div', '', 'fv-budget'), links = el('div', null, 'fv-result-links');
     // New text in the status line replaces the report card under the result.
     let statusHeight = 0;
@@ -2241,16 +2323,21 @@ export function openStudio(node, {extendFrom = null} = {}) {
         catch (error) { resultActionFailed(error); throw error; }
     };
     const memoryNote = el('div', t('This run used the low-memory mode, so it was slower. A lower resolution or a shorter video is faster.', '这次用了省显存方式，所以较慢。降低分辨率或缩短时长会更快。'), 'fv-note'); memoryNote.hidden = true;
+    const virtualMemoryNote = el('div', t('Generation was slower because Windows was low on virtual memory. Increasing virtual memory can make it faster.', '这次生成因 Windows 虚拟内存不足而变慢。调大虚拟内存可以加快生成。'), 'fv-note'); virtualMemoryNote.hidden = true;
     const thermalNote = el('div', '', 'fv-note'); thermalNote.hidden = true;
     const powerNote = el('div', '', 'fv-note'); powerNote.hidden = true;
     const sharedGpuNote = el('div', '', 'fv-note'); sharedGpuNote.hidden = true;
     const encoderNote = el('div', '', 'fv-note'); encoderNote.hidden = true;
     const keepSoundNote = el('div', keepSoundText(t), 'fv-note'); keepSoundNote.hidden = true;
     output.append(status, reuseRow, progress.stall, progress.report, prewarm);
+    // Russian and Ukrainian: the stalled-progress line holds its short words too (the status line has its own watch above).
+    keepShortWordsUnder(progress.stall);
     // The actions join the bar under the picture; the numbers and notes go into its Details (one place to look).
     stageBar.end.append(links);
-    stageBar.element.querySelector('.fvs-info-panel').prepend(stats, budget, trimNote, memoryNote, thermalNote, powerNote, sharedGpuNote, keepSoundNote, encoderNote);
-    stageBar.details = [stats, budget, trimNote, memoryNote, thermalNote, powerNote, sharedGpuNote, keepSoundNote, encoderNote];
+    stageBar.element.querySelector('.fvs-info-panel').prepend(stats, budget, trimNote, memoryNote, virtualMemoryNote, thermalNote, powerNote, sharedGpuNote, keepSoundNote, encoderNote);
+    // Russian and Ukrainian: a short word in the Details' notes stays with the next word, also when a note is rewritten.
+    keepShortWordsUnder(stageBar.element.querySelector('.fvs-info-panel'));
+    stageBar.details = [stats, budget, trimNote, memoryNote, virtualMemoryNote, thermalNote, powerNote, sharedGpuNote, keepSoundNote, encoderNote];
     const failure = createErrorPanel(t, reportRoute);
     // The failure card opens on the picture it replaces (no new video was made), so it is seen without scrolling;
     // its close button puts the earlier picture back, and the next run clears it anyway.
@@ -2319,7 +2406,7 @@ export function openStudio(node, {extendFrom = null} = {}) {
         },
         onChange: () => { syncHistory(); const count = worksColumn ? worksColumn.rows().length : 0; if (count !== shownCount) { shownCount = count; fitPreview(); } },
         // The info page's Reuse settings fills the panel as the result bar's does.
-        onReuse: async row => { const saved = await savedSettings(api, row); if (saved) reuse.apply(saved); }});
+        onReuse: async row => { const saved = await savedSettings(api, row); if (saved) reuse.fill(saved); }});
     recentCount = () => worksColumn.rows().length;
     cleanup.push(() => worksColumn.dispose());
     // Phones have no rail; Creations is the top bar's works entry, there at every width.
@@ -2347,18 +2434,33 @@ export function openStudio(node, {extendFrom = null} = {}) {
         if (![...mp.options].some(option => Number(option.value) === pixels)) { const option = el('option', `${pixels.toFixed(2)} MP`); option.value = pixels; mp.append(option); }
         mp.value = String(pixels); syncCanvasSize();
     }
+    // The media list Reuse settings fills: the Media node's ({rows}), or null when the panel has none it can fill.
+    const reuseMedia = () => {
+        const assets = mediaNode && widget(mediaNode, 'assets');
+        if (!assets || swapState(mediaNode)) return null;
+        try { const rows = JSON.parse(assets.value || '[]'); return Array.isArray(rows) ? {rows} : null; } catch { return null; }
+    };
     const reuse = {
         now: saved => {
             const sizeLocked = dimensionsLinked || Boolean(extension.source), lengthLocked = linked(node, 'seconds') || Boolean(extension.source);
             return {text: prompt.disabled ? saved.text : requestText(prompt.value, node.properties?.freevideo_prompt_versions), width: sizeLocked ? saved.width : Number(value(node, 'width')),
                 height: sizeLocked ? saved.height : Number(value(node, 'height')),
                 frames: lengthLocked ? saved.frames : framesOf(seconds.value), seconds: Number(seconds.value),
-                seed: linked(node, 'seed') || !widget(node, 'seed') ? saved.seed ?? null : Number(value(node, 'seed'))};
+                seed: linked(node, 'seed') || !widget(node, 'seed') ? saved.seed ?? null : Number(value(node, 'seed')),
+                media: reuseMedia()};
         },
         apply: saved => {
             reuseApplying = true;
             try {
+                // The media list goes first, so the prompt written after it is not numbered again for the change; the
+                // labels the prompt box remembers start over from the list filled.
+                const assets = saved.media && reuseMedia() && widget(mediaNode, 'assets');
+                if (assets) {
+                    assets.value = JSON.stringify(saved.media.rows); mediaNode.graph?.change();
+                    window.dispatchEvent(new CustomEvent('freevideo-media', {detail: mediaNode.id}));
+                }
                 if (!prompt.disabled) { set(node, 'text', saved.text); window.dispatchEvent(new CustomEvent('freevideo-reference-prompt', {detail: node.id})); }
+                if (assets) syncReferencePrompt(node, t, true);
                 if (!dimensionsLinked && !extension.source) setSize(saved.width, saved.height);
                 if (saved.seconds !== null && !linked(node, 'seconds') && !extension.source) {
                     seconds.value = String(saved.seconds);
@@ -2368,10 +2470,16 @@ export function openStudio(node, {extendFrom = null} = {}) {
                 if (saved.seed != null && !linked(node, 'seed') && widget(node, 'seed')) { set(node, 'seed', saved.seed); seed.value = String(saved.seed); }
             } finally { reuseApplying = false; }
         },
+        // An edit of the panel: its controls, or the Media node's list (the tray says so with 'freevideo-media').
         onEdit: listener => {
             const heard = () => { if (!reuseApplying) listener(); };
+            const media = event => { if (mediaNode && event.detail === mediaNode.id) heard(); };
             controls.addEventListener('input', heard, true); controls.addEventListener('change', heard, true);
-            return () => { controls.removeEventListener('input', heard, true); controls.removeEventListener('change', heard, true); };
+            window.addEventListener('freevideo-media', media);
+            return () => {
+                controls.removeEventListener('input', heard, true); controls.removeEventListener('change', heard, true);
+                window.removeEventListener('freevideo-media', media);
+            };
         },
     };
     // The library opened from elsewhere hands Reuse settings to this panel once it is in front
@@ -2379,7 +2487,7 @@ export function openStudio(node, {extendFrom = null} = {}) {
     const reuseCommand = event => {
         const detail = event.detail;
         if (detail?.id !== 'settings.reuse' || detail.handled || !detail.saved || !dialog.open) return;
-        reuse.apply(detail.saved); detail.handled = true;
+        reuse.fill(detail.saved); detail.handled = true;
     };
     window.addEventListener('freevideo-command', reuseCommand); cleanup.push(() => window.removeEventListener('freevideo-command', reuseCommand));
     let reportTipTimer = null, watchedRun = false, reportTipFor = null, shownReport = null, freshVideo = null;
@@ -2461,6 +2569,7 @@ export function openStudio(node, {extendFrom = null} = {}) {
         const trims = Array.isArray(r.reference_trims) ? r.reference_trims : [];
         trimNote.textContent = trims.map(row => referenceTrimText(row, t)).join('\n'); trimNote.hidden = !trims.length;
         memoryNote.hidden = !r.low_memory || !!r.result_cache_hit;
+        virtualMemoryNote.hidden = !r.virtual_memory || !!r.result_cache_hit;
         thermalNote.textContent = r.thermal ? thermalText(r.thermal, t) : ''; thermalNote.hidden = !r.thermal || !!r.result_cache_hit;
         powerNote.textContent = r.power_limit ? powerLimitText(r.power_limit, t) : ''; powerNote.hidden = !r.power_limit || !!r.result_cache_hit;
         sharedGpuNote.textContent = r.shared_gpu ? sharedGpuText(r.shared_gpu, t) : ''; sharedGpuNote.hidden = !sharedGpuNote.textContent || !!r.result_cache_hit;
@@ -2482,9 +2591,12 @@ export function openStudio(node, {extendFrom = null} = {}) {
             : (Number.isFinite(r.gpu_budget_bytes) ? `${t('VRAM budget', '可用显存预算')} ${number(r.gpu_budget_bytes, 2 ** 30, 'GiB')} · ${t('Device', '显卡总量')} ${number(r.gpu_total_bytes, 2 ** 30, 'GiB')}` : '');
         // One report entry: the diagnostic export joins the report menu once a result exists.
         progress.report.dataset.covered = 'true';
-        const reported = progress.hasReport();
+        // While a run is under way, an older video picked from the list keeps the run's progress (and its report) as it
+        // is: that video's own report is fetched by its number instead, and a video without one shows no report key.
+        const source = reportSource({chosen, busy, token: wanted, runHasReport: progress.hasReport()});
+        const reported = source !== null;
         const tipShowing = !!links.querySelector('.fv-report-tip:not(.fv-report-tip-leaving)');
-        links.replaceChildren(resultActions(r, t, {diagnostic: reported ? downloadReport : null,
+        links.replaceChildren(resultActions(r, t, {diagnostic: !source ? null : source.kind === 'saved' ? () => downloadSavedReport(source.token, path => api.fetchApi(path)) : downloadReport,
                                                    extend: saved => openExtendEditor(saved, node, {studio: dialog,
                                                        isCurrent: () => dialog.open && dialog.dataset.closing !== 'true' && topDialog() === dialog && result === r}),
                                                    secondPass: r.preview ? secondPass(r) : null, reuse: r.preview ? null : reuse, layout: 'stage',
@@ -2619,6 +2731,64 @@ export function openStudio(node, {extendFrom = null} = {}) {
     const linesUsable = () => !linked(node, 'text') && !linked(node, 'conditioning');
     const byLine = () => runMode === 'batch' && perLine.checked && linesUsable();
     const lineTexts = () => promptLines(shown(value(node, 'text')), (node.properties?.[LORA_TRIGGERS] || []).map(row => row?.words));
+    // One prompt per line: a line that names media with @ takes only that media (batch_line_media.js). References from
+    // connected nodes travel outside the media list, so then every line takes all of them.
+    const mediaFromNodes = media => Boolean(media?.inputs?.some(input => [...referenceInputs, 'reference_audio'].includes(input.name) && input.link != null));
+    function lineMediaProblem(texts) {
+        if (!mediaNode || swapState(mediaNode)) return '';
+        return lineProblemText(batchMedia(texts, mediaRows(node), {connected: mediaFromNodes(mediaNode)}).lines);
+    }
+    // The first line with a label that names no media that is on, said as the status line says it.
+    function lineProblemText(lines) {
+        const at = lines.findIndex(line => line.problem), problem = lines[at]?.problem;
+        if (!problem) return '';
+        const words = {line: at + 1, label: problem.label};
+        return problem.removed
+            ? t('Line {line} names media that was removed. Add it again and name it with @, or remove it from this line.',
+                '第 {line} 行引用的素材已被移除。请重新添加，再用 @ 引用；或从这一行删除。', words)
+            : problem.off
+                ? t('Line {line} names {label}, which is turned off in Media. Turn it on, or remove it from this line.',
+                    '第 {line} 行引用的 {label} 在素材中已关闭。请打开它，或从这一行删除。', words)
+                : t('Line {line} names {label}, which is not in Media. Add it to Media, or remove it from this line.',
+                    '第 {line} 行引用的 {label} 不在素材中。请在素材中添加，或从这一行删除。', words);
+    }
+    // The texts and media lists the lines' requests carry, from the request's own media list (the one the engine reads).
+    // Each line's characters become <Subject N> for that line's media, as the box's text does for one request.
+    function lineRequests(snapshot, texts) {
+        const link = snapshot.output[node.id]?.inputs?.media, mediaId = Array.isArray(link) ? String(link[0]) : null;
+        const media = mediaId ? snapshot.output[mediaId] : null;
+        let rows = null;
+        try { rows = typeof media?.inputs?.assets === 'string' ? JSON.parse(media.inputs.assets) : null; } catch { rows = null; }
+        // Without the list, or while Replace person is on, each line goes as written but without placeholders; the saved work keeps it.
+        if (!Array.isArray(rows) || swapState(mediaNode)) return {texts: texts.map(text => withoutReferenceGaps(text, rows, t)), saved: texts, media: null, note: false, problem: ''};
+        // Whether references come from connected nodes is read from the request itself, as the lines are split.
+        const connected = [...referenceInputs, 'reference_audio'].some(name => Array.isArray(media.inputs[name]));
+        // The lines are matched against the Media node's own rows: the request's rows leave out the names of pictures and
+        // characters, and "@Su Wan" is found by the character's name. They are the same rows when they send as the
+        // request does; otherwise the request's rows are used as they are.
+        let full = rows;
+        try { const own = mediaRows(node); if (JSON.stringify(own.map(requestRow)) === JSON.stringify(rows)) full = own; } catch { full = rows; }
+        rows = full;
+        const plan = batchMedia(texts, rows, {connected}), continued = Boolean(extension.source);
+        const problem = lineProblemText(plan.lines);
+        // What each request carries (characters as subjects) and what its saved workflow shows: the line as written.
+        // A placeholder of media taken out or turned off names nothing the model is given: it is not sent.
+        const sent = plan.lines.map(line => expandCast(withoutReferenceGaps(line.text, rows, t), line.rows, {continued}).text), saved = plan.lines.map(line => line.text);
+        if (plan.whole || !plan.lines.some(line => line.named)) return {texts: sent, saved, media: null, note: plan.note, problem};
+        const assetsIndex = mediaNode?.widgets?.findIndex(w => w.name === 'assets') ?? -1;
+        // Each line's request carries its rows as the Media node sends them; its saved workflow keeps them whole.
+        return {texts: sent, saved, note: false, problem, media: plan.lines.map(line => ({node: mediaId, assets: JSON.stringify(line.rows.map(requestRow)), saved: JSON.stringify(line.rows), assetsIndex}))};
+    }
+    // "@" stays on one line with the word after it ("@ does", "@ 不会"): an inline block, so a find on the page still matches.
+    function holdAt(element) {
+        const text = element.lastChild;
+        const found = text?.nodeType === 3 ? AT_WORD.exec(text.data) : null;
+        if (!found) return;
+        const after = text.splitText(found.index), rest = after.splitText(found[0].length);
+        const hold = el('span', after.data); hold.style.display = 'inline-block';
+        after.replaceWith(hold); void rest;
+    }
+    const mediaReferences = () => mediaRows(node).filter(row => row?.enabled !== false && row?.role === 'reference').length;
     prompt.addEventListener('input', () => { if (byLine()) updateRunButton(); });
     perLine.onchange = () => { node.properties.freevideo_batch_lines = perLine.checked; rememberPromptDraft(api, node); updateRunButton(); };
     const modeHelp = el('p', '', 'fv-muted'); optionsPanel.append(modeHelp);
@@ -2896,7 +3066,11 @@ export function openStudio(node, {extendFrom = null} = {}) {
             if (count.value !== shownCount) { count.value = shownCount; count.fvAtPaint?.(); }
         }
         put(perLineField, 'hidden', !linesUsable()); put(perLine, 'disabled', runMode !== 'batch');
-        const lineTip = {fvTipName: t('One prompt per line', '每行一条提示词'), fvTipUse: lineUse,
+        // The tray shows the switch's sentence in its hover card (the help line under it is for screen readers): with two or
+        // more media cards on, the card also says how a line chooses among them.
+        const lineMediaUse = mediaReferences() > 1 ? t('A line that names media with @ uses only that media; other lines use all media that is on.',
+            '某一行用 @ 引用了素材时，这一行只用被引用的素材；其他行使用全部已启用的素材。') : '';
+        const lineTip = {fvTipName: t('One prompt per line', '每行一条提示词'), fvTipUse: lineMediaUse ? [lineUse + t('.', '。'), lineMediaUse].join(t(' ', '')) : lineUse,
             fvTipWhy: perLine.disabled ? t('Choose Batch to use it', '选“批量”后可用') : ''};
         for (const [key, text] of Object.entries(lineTip)) {
             if (text) { if (perLineField.dataset[key] !== text) perLineField.dataset[key] = text; } else delete perLineField.dataset[key];
@@ -2904,9 +3078,12 @@ export function openStudio(node, {extendFrom = null} = {}) {
         put(modeHelp, 'hidden', runMode === 'single' && !multiple);
         put(modeHelp, 'textContent', multiple ? t('Videos made in parts cannot use batch or loop.', '分段视频不能批量或循环生成。') : runMode === 'loop'
             ? t('Same settings, a new seed each time. Stops when this page closes.', '用当前设置，每次换一个种子；关闭网页后停止。')
-            : byLine() ? (enhancer.element.dataset.enabled === 'true'
+            : byLine() ? [enhancer.element.dataset.enabled === 'true'
                 ? t('Each line of the prompt is one video, sent as written without enhancement.', '提示词的每一行生成一个视频，按原文发送，不做提示词增强。')
-                : t('Each line of the prompt is one video.', '提示词的每一行生成一个视频。'))
+                : t('Each line of the prompt is one video.', '提示词的每一行生成一个视频。'),
+                // With two or more media cards on, a line can choose among them.
+                mediaReferences() > 1 ? t('A line that names media with @ uses only that media; other lines use all media that is on.',
+                    '某一行用 @ 引用了素材时，这一行只用被引用的素材；其他行使用全部已启用的素材。') : ''].filter(Boolean).join(t(' ', ''))
             : t('Same settings, a new seed for each video.', '用当前设置，每个视频换一个种子。'));
         // With one video per GPU each running row carries its own Cancel; "current" would be ambiguous.
         put(cancelCurrent, 'hidden', !chainController?.active && (!queueState?.running || Boolean(queueState?.running_all)));
@@ -3204,6 +3381,14 @@ export function openStudio(node, {extendFrom = null} = {}) {
         if (texts && !texts.length) { status.dataset.error = 'true'; status.textContent = t('Write one prompt per line, then add them.', '每行写一条提示词后再添加。'); prompt.focus(); return; }
         if (texts && texts.length > 100) { status.dataset.error = 'true'; status.textContent = t('At most 100 lines at a time; there are {count}.', '一次最多 100 行，现在有 {count} 行。', { count: texts.length }); prompt.focus(); return; }
         if (texts && timedParse(texts.join('\n'))[1].length) { status.dataset.error = 'true'; status.textContent = t('Timed lines cannot be split into separate videos. Turn off One prompt per line.', '带时间的台词不能拆成多个视频，请关闭“每行一条提示词”。'); return; }
+        const mediaProblem = texts ? lineMediaProblem(texts) : '';
+        if (mediaProblem) { status.dataset.error = 'true'; status.textContent = mediaProblem; prompt.focus(); return; }
+        // The model and the time shown beside Generate belong to this submission, even if a pack has to download first.
+        let reportEstimate = fixedSampling ? null : shownEstimate;
+        if (explicitPi && keyEta.textContent) {
+            const secondsShown = piInfo(selection, packageId).seconds;
+            if (secondsShown > 0) reportEstimate = {estimate_seconds: secondsShown};
+        }
         if (explicitPi && !videoPicker.status(selection, packageId)?.present) {
             const pending = waitingForPi = {model: selection, draft: piDraft()};
             updateRunButton();
@@ -3219,11 +3404,14 @@ export function openStudio(node, {extendFrom = null} = {}) {
                 return;
             }
         }
+        let lineNote = '';
         const originalSeed = value(node, 'seed'), seedMode = mode.value;
         // A request that is not accepted leaves the node mode as the user had it; a retry turns it on again.
         // Once the server has taken a request it stays taken; only a request it never took is undone.
         let held = null, accepted = false, snapshot = null;
-        const onAccepted = () => { accepted = true; };
+        // A request taken by the queue is a generation started: the first-run examples go then (the engine remembers it
+        // too), not on a Generate that stopped short (an empty box, a missing model, a value to fix).
+        const onAccepted = () => { accepted = true; neverGenerated = false; paintExamples(); };
         try {
             stopNote = ''; lastQueueError = null; failure.clear(); node.freevideoFailure = ''; node.freevideoFailureReport = null;
             capturing = true; updateRunButton(); status.dataset.error = 'false'; runOptions.open = false;
@@ -3293,6 +3481,8 @@ export function openStudio(node, {extendFrom = null} = {}) {
                 clearFastMode(inputs);
                 Object.assign(inputs, {two_pass: true, preview: false});
             }
+            // The time shown beside Generate, for the report only (the node leaves it out of the saved workflow).
+            snapshot = withShownEstimate(snapshot, node.id, reportEstimate);
             // The prompt as it is now goes with the request, with what its rewrite reads; the box is not touched later.
             if (queuedEnhance) Object.assign(snapshot.output[node.id].inputs, {text: queuedEnhance.original,
                 freevideo_enhance: {...queuedEnhance, subjects: rewriteSubjects.map(subject => ({handle: subject.handle ?? subject.name}))}});
@@ -3305,9 +3495,17 @@ export function openStudio(node, {extendFrom = null} = {}) {
                 if (disposed) return;
                 if (chain && chainController.waiting > waitingBefore) { status.dataset.error = 'false'; status.textContent = addedNote; return; }
                 if (!chain) { if (source) throw new Error(extendText(t, 'unavailable')); lengthControl.fallback(); if (!durationNote.settle()) return;
+                    // The time shown was the parts' total; no time was shown for the one run made instead.
+                    snapshot = withShownEstimate(snapshot, node.id, null);
                     await queueController.start(snapshot, {count: batchCount, repeat: chosenMode === 'loop', seedIndex, onAccepted}); }
-            } else await queueController.start(snapshot, {count: batchCount, repeat: chosenMode === 'loop', seedIndex, onAccepted,
-                ...(texts ? {texts, textIndex: node.widgets.findIndex(w => w.name === 'text')} : {})});
+            } else {
+                const lines = texts ? lineRequests(snapshot, texts) : null;
+                if (lines?.problem) { status.dataset.error = 'true'; status.textContent = lines.problem; prompt.focus(); return; }
+                if (lines?.note) lineNote = t('Some reference images come from connected nodes, so every line uses all reference images in this batch; @ does not choose images.',
+                    '部分参考图来自连接的节点，这一批每行都会使用全部参考图，@ 不会按行挑选图片。');
+                await queueController.start(snapshot, {count: batchCount, repeat: chosenMode === 'loop', seedIndex, onAccepted,
+                    ...(lines ? {texts: lines.texts, textIndex: node.widgets.findIndex(w => w.name === 'text'), media: lines.media, saved: lines.saved} : {})});
+            }
             if (queuedEnhance && accepted) enhancer.noteQueued();
             // Preserve draft changes made while the POST was in flight.
             if (chosenMode === 'single' && !linked(node, 'seed') && value(node, 'seed') === originalSeed) {
@@ -3317,8 +3515,11 @@ export function openStudio(node, {extendFrom = null} = {}) {
                     ? (originalSeed <= 0 ? max : originalSeed - 1) : originalSeed;
                 set(node, 'seed', next); seed.value = next;
             }
-            if (!queueController.state().error) status.textContent = held
-                ? t('The FreeVideo node was off in Nodes view. It has been turned back on.', 'FreeVideo 节点在节点视图里是关闭的，已自动打开。') : '';
+            if (!queueController.state().error) {
+                status.textContent = [held
+                    ? t('The FreeVideo node was off in Nodes view. It has been turned back on.', 'FreeVideo 节点在节点视图里是关闭的，已自动打开。') : '', lineNote].filter(Boolean).join(' ');
+                if (lineNote) holdAt(status);
+            }
         } catch (error) { showQueueError(createErrorReport(error, {stage: 'submission', snapshot, node, graph: app.graph})); }
         finally {
             if (accepted) held?.done(); else held?.restore();
@@ -3478,7 +3679,7 @@ export function openStudio(node, {extendFrom = null} = {}) {
         const row = activeOriginal(mediaNode ? JSON.parse(value(mediaNode, 'assets') || '[]') : []);
         const result = row ? await checkOriginal(api, row) : null;
         if (disposed || revision !== audioRevision || result?.code === 'unreachable') return;
-        originalOn = Boolean(result?.ok); updateFirstFrame();
+        originalOn = Boolean(result?.ok); updateFirstFrame(); enhancer.checkWords();
         if (result?.ok) {
             lengthControl.forceSingle(result.seconds <= 30);
             if (linked(node, 'seconds')) return;
@@ -3626,6 +3827,17 @@ export function openStudio(node, {extendFrom = null} = {}) {
             element.dataset.fvLocked = name;
         };
         const state = {shell, prompt, controls, sync: () => { syncVideoSampling(); updateRunButton(); consoleUI?.sync?.(); },
+            // Escape in the editor closes this bar's open pop-up or tray first, as it does in this panel. The pop-ups listen for
+            // Escape on the document or on themselves, which the editor's own key handling does not pass on: the quality and
+            // size pop-ups, the reference list under the prompt, the prompt library and the "What to generate" menu.
+            dismiss: () => {
+                const popped = [qualityChip, framePicker].find(chip => chip?.pop?.dataset.open === 'true');
+                if (popped) { popped.close(true); return true; }
+                if (references?.dismiss?.()) return true;
+                if (promptLibrary?.hide()) { promptLibrary.button.focus({preventScroll: true}); return true; }
+                if (keyMore.open) { keyMore.open = false; keyMoreToggle.focus({preventScroll: true}); return true; }
+                return Boolean(consoleUI?.dismiss());
+            },
             values: () => ({width: Number(value(node, 'width')), height: Number(value(node, 'height')), seconds: Number(value(node, 'seconds'))}),
             // Every setting changed in the bar while it is borrowed (the request is built from these).
             overrides: () => Object.fromEntries(shadow?.get(node) || []),
@@ -3760,9 +3972,12 @@ export function openStudio(node, {extendFrom = null} = {}) {
         }
     }
     function guideItem() {
-        const item = el('a', null, 'fv-action fv-action-secondary fvs-phone-only');
+        // As every other item of More: its icon (the book of the writing guide's key above the prompt) and its words; the
+        // arrow says it opens in a new window, the only item of the menu that leaves the page.
+        const item = el('a', null, 'fv-action fv-action-secondary fvs-phone-only fvs-guide-item');
         item.href = promptHelp.href; item.target = '_blank'; item.rel = 'noopener noreferrer';
-        item.append(el('span', t('How to write a prompt', '提示词写法')));
+        const glyph = el('span', null, 'fv-icon'); glyph.setAttribute('aria-hidden', 'true'); glyph.innerHTML = GUIDE_BOOK;
+        item.append(glyph, el('span', t('How to write a prompt ↗', '提示词写法 ↗')));
         item.dataset.fvTipName = t('How to write a prompt', '提示词写法'); item.dataset.fvTipUse = t('Open the guide to writing a good prompt', '打开提示词写法指南，写得更准');
         return item;
     }
@@ -3888,7 +4103,8 @@ export function openStudio(node, {extendFrom = null} = {}) {
     if (body.dataset.cols === '3') controls.prepend(body.foldLeft), controls.append(body.settingsRail);
     if (body.dataset.cols === '3') {
         const part = id => consoleUI.chip(id);
-        columns = layoutColumns({t, controls, consoleUI, fold: body.foldLeft, rail: body.settingsRail, parts: {model: videoPicker.element, media: part('media'), mention, enhance: enhancer.chip, size: framePicker.element,
+        columns = layoutColumns({t, controls, consoleUI, fold: body.foldLeft, rail: body.settingsRail, parts: {model: videoPicker.element, media: part('media'), mention, enhance: enhancer.chip,
+            enhanceStatus: enhancer.element.querySelector('.fv-enhance-status'), size: framePicker.element,
             duration: stepper.element, quality: effort.element, pass: passMode, runbar,
             // The level's line and the Fast level's download row stand under the levels, as in the Quality window (the column has no such window).
             qualityMore: [levelUse, fastPack.element]}});
@@ -4010,13 +4226,14 @@ export function openStudio(node, {extendFrom = null} = {}) {
     const notice = el('div', '', 'fvs-console-notice'); notice.hidden = true; notice.setAttribute('role', 'status');
     consoleUI.slot.prepend(notice);
     let noticeTimer = 0;
-    const notify = (text, undo = null, tone = 'ok') => {
+    // `quoted`: [opening marks, name, closing marks] of a name in the text, kept together and cut only in the name.
+    const notify = (text, undo = null, tone = 'ok', quoted = null) => {
         const withUndo = typeof undo === 'function';
         if (!withUndo || toast.actions === true) {
             // A failure stays until closed (sticky); a toast without that option keeps it for 15 s.
-            toast(text, {tone, ms: tone === 'fail' && toast.actions !== true ? 15000 : withUndo ? 8000 : 5000, sticky: tone === 'fail',
+            // The toast's handle (truthy): a caller can take the notice, and its Undo, back.
+            return toast(text, {tone, quoted, ms: tone === 'fail' && toast.actions !== true ? 15000 : withUndo ? 8000 : 5000, sticky: tone === 'fail',
                 ...(withUndo ? {action: {label: t('Undo', '撤销'), run: undo}} : {})});
-            return true;
         }
         clearTimeout(noticeTimer); notice.replaceChildren(text);
         if (typeof undo === 'function') {
@@ -4026,8 +4243,20 @@ export function openStudio(node, {extendFrom = null} = {}) {
         notice.hidden = false; noticeTimer = setTimeout(() => { notice.hidden = true; }, 8000);
         return false;
     };
-    // Reuse settings in the bar under the picture reports the same way once the shared toast takes Undo.
-    reuse.receipt = (text, undo) => toast.actions === true && notify(text, undo);
+    // Reuse settings in the bar under the picture reports the same way once the shared toast takes Undo; it gets the
+    // notice's handle, to close it when the panel is edited after the fill.
+    reuse.receipt = (text, undo, quoted = null) => toast.actions === true && notify(text, undo, 'ok', quoted);
+    // Reuse settings from the info page of the works column and from the library fills the same way and says so the
+    // same way: "Filled in", what was not filled back, and an Undo that gives back the prompt, media, size, length and
+    // seed the panel held, until the panel is edited.
+    reuse.fill = saved => {
+        const before = reuse.now(saved), back = undoable(saved, before, differs(saved, before));
+        reuse.apply(saved);
+        let off = () => {};
+        const filled = filledReceipt(saved.media?.missing ?? [], t);
+        const receipt = notify(filled.text, back ? () => { off(); reuse.apply(before); } : null, 'ok', filled.quoted);
+        if (back && receipt) off = reuse.onEdit(() => { off(); receipt.close?.(); });
+    };
     cleanup.push(() => clearTimeout(noticeTimer));
     // Prompt history, templates and presets (F4): history is written when a request is accepted, below in submitDraft.
     const levelNow = () => fastOn() ? FAST_EFFORT : effortFor(Number(baseSteps.value), twoPass.checked, Number(refineSteps.value), stepCacheNow(), effort.levels(), upscaleNow());
@@ -4156,9 +4385,10 @@ export function openStudio(node, {extendFrom = null} = {}) {
             {keys: 'Escape', title: ['Close the open panel or tray', '关闭打开的面板或托盘']}]);
         if (typeof off === 'function') cleanup.push(off);
     }).catch(() => {});
-    // Enhancement progress and its errors read in the console's status slot (one line, fixed height).
+    // Enhancement progress and its errors read in the console's status slot (one line, fixed height); the three-column panel
+    // keeps them right under the prompt's key row instead (studio_columns.js), and gives them back to the slot when undone.
     const enhanceStatus = enhancer.element.querySelector('.fv-enhance-status');
-    if (enhanceStatus) consoleUI.slot.append(enhanceStatus);
+    if (enhanceStatus && body.dataset.cols !== '3') consoleUI.slot.append(enhanceStatus);
     enhancer.chip.after(enhancer.bar);
     // At phone width the prompt tools stand in a column beside the box, and a third key would make the console taller than it
     // is without reverse: there the key sits in the options row, right of Enhance, as an icon (same key, same words).

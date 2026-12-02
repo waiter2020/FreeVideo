@@ -79,6 +79,27 @@ def code_identity():
     return dict(version=__version__, files_sha256=values)
 
 
+def virtual_memory_short(engine):
+    """What Windows virtual memory running out cost this request, or None.
+
+    Only limits measured while it ran and named 'commit' count: the page file a
+    person can enlarge. 'pinned' when loading locked fewer model layers in memory
+    than planned; 'read_ahead' with the sampling passes (1-based) that gave up
+    their extra read-ahead block. Low physical memory, a GPU driver limit or a
+    refused allocation are not this, and other systems record no commit limit.
+    """
+    engine = mapping(engine)
+    passes = engine.get('sampling_passes')
+    rows = [mapping(row) for row in passes] if isinstance(passes, list) and passes else [engine]
+    read_ahead = [index for index, row in enumerate(rows, 1)
+                  if mapping(row.get('offload')).get('host_prefetch_shared_reason') in ('live_host_pressure', 'host_headroom')
+                  and mapping(row.get('offload')).get('host_prefetch_shared_limit') == 'commit']
+    pinned = mapping(engine.get('load_breakdown')).get('host_pin_limit') == 'commit'
+    if not (pinned or read_ahead):
+        return None
+    return dict(pinned=pinned, read_ahead=read_ahead)
+
+
 def summarize(report, engine, encoding):
     profile = mapping(report.get('profile'))
     policy = mapping(profile.get('policy'))
@@ -210,6 +231,17 @@ def summarize(report, engine, encoding):
             helpers['helpers_mean_percent'], OtherPrograms.share_percent, round(100 * helpers['share'])),
             message_zh='这次请求计算期间，FreeVideo 的其他任务占用了约 %d%% 的显卡，其中 %d%% 的时间里不低于 %d%%，所以比独占显卡时慢。' % (
             helpers['helpers_mean_percent'], round(100 * helpers['share']), OtherPrograms.share_percent)))
+    short = virtual_memory_short(engine)
+    if short:
+        done = (['locked fewer model layers in memory while loading'] if short['pinned'] else []) + (
+            ['gave up its extra read-ahead block in sampling pass%s %s' % ('es' if len(short['read_ahead']) > 1 else '',
+                                                                          ' and '.join(map(str, short['read_ahead'])))]
+            if short['read_ahead'] else [])
+        done_zh = (['加载时少锁定了部分模型层'] if short['pinned'] else []) + (
+            ['第 %s 遍采样停用了额外的提前读取缓冲' % '、'.join(map(str, short['read_ahead']))] if short['read_ahead'] else [])
+        hints.append(dict(kind='measured', message='Windows was low on virtual memory (system commit) during this request, '
+            'so FreeVideo %s. Increasing virtual memory can make generation faster.' % ' and '.join(done),
+            message_zh='这次请求中 Windows 虚拟内存（提交内存）不足，FreeVideo 因此%s。调大虚拟内存可以加快生成。' % '，'.join(done_zh)))
     attempts = report.get('resource_attempts', [])
     failures = [dict(state=r.get('state'), failure=r.get('failure')) for r in attempts
                 if isinstance(r, dict) and r.get('failure')] if isinstance(attempts, list) else []
@@ -261,6 +293,8 @@ def summarize(report, engine, encoding):
             host_prefetch_buffer_bytes=offload.get('host_prefetch_buffer_bytes'),
             host_prefetch_disabled_reason=offload.get('host_prefetch_disabled_reason'),
             host_prefetch_shared_reason=offload.get('host_prefetch_shared_reason'),
+            host_prefetch_shared_limit=offload.get('host_prefetch_shared_limit'),
+            host_pin_limit=mapping(engine.get('load_breakdown')).get('host_pin_limit'),
             h2d_seconds=offload.get('h2d_seconds'), timing_scope='Transfer/wait timers may overlap; do not add to wall time.',
             pinning_scope='pin_host_gb is requested decimal GB. pinned_model_bytes is actual weight payload; '
                           'pinned_host_allocated_bytes includes rounded active and cached host allocations at load. '
@@ -372,6 +406,20 @@ def resident_releases(rows):
         if item:
             found.append(item)
     return found[-RESIDENT_ROWS:]
+
+
+FALLBACK_REASONS = ('switched_off', 'no_card_read', 'one_card')
+
+
+def multi_gpu_fallback(value):
+    """The single-card fallback of the multi-GPU queue as it may leave this computer: a fixed reason and two small
+    counts (cards found by the last read, reads made), or None."""
+    if not isinstance(value, dict) or value.get('reason') not in FALLBACK_REASONS:
+        return None
+    counts = {key: value.get(key) for key in ('cards', 'reads')}
+    if any(type(count) is not int or not 0 <= count <= 64 for count in counts.values()):
+        return None
+    return dict(reason=value['reason'], **counts)
 
 
 def write(output, report=None, bridge=None, *, _retry=None, live=False, restarted=False):
@@ -532,6 +580,11 @@ def write(output, report=None, bridge=None, *, _retry=None, live=False, restarte
             from .diagnostic_resources import precompile as sanitize_precompile
             precompile = sanitize_precompile(None)
         summary['precompile'] = precompile
+        from .diagnostic_resources import choice
+        chosen = choice(bridge.get('choice'))
+        if chosen:
+            # The level and the time shown beside Generate: what the person expected, next to what it took.
+            summary['choice'] = chosen
         if live and not restarted and bridge.get('status') in ('starting', 'running'):
             summary['status'] = 'running'
         if bridge.get('status') == 'reused':
@@ -673,14 +726,19 @@ def write(output, report=None, bridge=None, *, _retry=None, live=False, restarte
         from .diagnostic_summary import summary_report
         cleaned['analysis'] = summary_report(cleaned)
         try:
-            # Why the ComfyUI before this one stopped, when the launcher saw it end: numbers and fixed words.
+            # Why the ComfyUI before this one stopped, when the launcher saw it end in this launcher run: numbers and
+            # fixed words. An exit from an earlier run is about another time and is left out.
             from .comfy_bridge import installation_root
-            from .engine_exit import public, read
-            stopped = public(read(installation_root()))
+            from .engine_exit import current, public
+            stopped = public(current(installation_root()))
             if stopped:
                 cleaned['engine_exit'] = stopped
         except Exception:
             pass
+        fallback = multi_gpu_fallback(bridge.get('multi_gpu_fallback'))
+        if fallback is not None:
+            # The launcher started this ComfyUI for the multi-GPU queue, which could not start: why, as fixed words and counts.
+            cleaned['multi_gpu_fallback'] = fallback
         try:
             # When the engine's event loop was held up: what every thread was doing (file names, lines and functions only).
             from .comfy_bridge import installation_root

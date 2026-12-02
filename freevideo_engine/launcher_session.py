@@ -146,6 +146,11 @@ class Session:
     bundled = False
     # Update flow defaults; __init__ starts each launcher session from these.
     update_snoozed = {}
+    # Model folders this session leaves out of the check because they held too much to check (never saved).
+    skipped_model_folders = ()
+    skip_check_ran = False  # the check started with skipped folders has been seen running
+    # The "Reuse models" folder the Models page brings into view with its Remove focused (from a crowded-folder card).
+    focus_model_folder = ''
     update_intent = None
     update_source = 'launcher'
     update_waiting = update_restarting = False
@@ -427,6 +432,9 @@ class Session:
             self.persist()
 
     def edit(self, key, value):
+        if key == 'model_dirs':
+            # A changed list of folders starts afresh: nothing is skipped any more.
+            self.skipped_model_folders, self.skip_check_ran = (), False
         # A rejected entry stays explained until that field is accepted; the text is in the old
         # interface language after a switch.
         if self.field_error and key in (self.field_error.get('key'), 'language'):
@@ -636,6 +644,8 @@ class Session:
 
     def remove_folder(self, index):
         removed = self.form['model_dirs'][index]
+        if removed == self.focus_model_folder:
+            self.focus_model_folder = ''
         self.edit('model_dirs', [p for i, p in enumerate(self.form['model_dirs']) if i != index])
         self.edit('offline_models', [p for p in self.form['offline_models']
                                     if io_path(p) / 'models' != io_path(removed)])
@@ -744,6 +754,8 @@ class Session:
         """Only the visible automatic-setup option can request every quality level."""
         form = self.form if form is None else form
         values = dict(form, token=self.token, **extra)
+        if self.skipped_model_folders:
+            values['skip_libraries'] = list(self.skipped_model_folders)
         if self.image_only_choice(form):
             # MiniMax H3 Image alone: an automatic download of the engine and the image model, nothing of the video model.
             values.update(only='image', model_method='auto', offline_models=[], sampling_caches=False,
@@ -777,7 +789,7 @@ class Session:
         self.persist()
 
     def action(self, name, accepted=False, *, retry=None):
-        if self.action_notice == 'installation_unavailable':
+        if self.action_notice in ('installation_unavailable', 'engine_current'):
             self.action_notice = ''
         if name == 'stop':
             self.pending_action = None
@@ -1001,10 +1013,56 @@ class Session:
         except (OSError, TypeError, ValueError):
             return False
 
+    def runtime_needed(self):
+        """A new installation with the offline environment chosen and no Environment ZIP imported yet."""
+        return bool(self.form['new_comfy'] and self.form['environment_method'] == 'manual' and not self.form['offline_runtime'])
+
     def offline_page(self):
         """The progress page shows the offline import: its review, then its assembly."""
         return self.page == 'progress' and (self.offline_review_page is not None
                                             or self.importer.state.get('status') == 'review')
+
+    def nvidia_device_state(self):
+        """device_status.nvidia_state, read again at most every few seconds: the view is built many times a second, and
+        a card enabled in Device Manager meanwhile shows on the next reading."""
+        import time
+        from .device_status import nvidia_state
+        now = time.monotonic()
+        last = getattr(self, '_nvidia_device_state', None)
+        if last is None or now - last[0] > 5:
+            last = self._nvidia_device_state = (now, nvidia_state())
+        return last[1]
+
+    def skip_model_folder(self, folder):
+        """Check again without the model folder that held too much to check, for this session only: the models it
+        could have provided are downloaded instead. The folder stays in Settings."""
+        if not isinstance(folder, str) or not folder.strip():
+            return
+        self.skipped_model_folders = tuple(dict.fromkeys((*self.skipped_model_folders, folder)))
+        self.skip_check_ran = False
+        self.focus_model_folder = ''
+        self.controller.run('inspect', self.setup_values(self.repair_request or self.form))
+        self.page = 'progress'
+        self.model_groups = []
+        self.started = time.monotonic()
+
+    def manage_model_folder(self, folder):
+        """Back to the Models page with the folder that held too much to check in view, its Remove button focused."""
+        if not isinstance(folder, str) or folder not in (self.form.get('model_dirs') or []):
+            return
+        self.focus_model_folder = folder
+        self.page = 'models'
+
+    def _end_skip_when_check_ends(self):
+        """A skipped folder is for one check only: once the check that started with it has ended (reviewed, failed or
+        cancelled) the list is empty again. The installation after the review keeps it: it runs with that check's
+        manifest, which names the folders to skip."""
+        if not self.skipped_model_folders:
+            return
+        if self.controller.busy:
+            self.skip_check_ran = True
+        elif self.skip_check_ran:
+            self.skipped_model_folders, self.skip_check_ran = (), False
 
     def retry_kind(self):
         if self.importer.state.get('status') == 'error' and self.import_retry:
@@ -1021,6 +1079,33 @@ class Session:
             if self.page == 'progress':
                 return 'install'
         return ''
+
+    def restart_button(self):
+        """(English, Chinese) of the main button the launcher shows when it opens again after a restart, as Main.qml names
+        it: an installation it can open starts it; a kept installation run resumes; a new installation starts on its first
+        page, which asks for the environment package first when one is needed."""
+        if self.selected:
+            return ('Update & launch', '更新并启动') if self._engine_update_after_restart() else ('Launch FreeVideo', '启动 FreeVideo')
+        if self.saved_setup.get('status') in ('running', 'failed', 'cancelled'):
+            return ('Check & resume', '检查并继续')
+        if self.runtime_needed():
+            return ('Choose environment package', '选择运行环境包')
+        return ('Continue', '继续')
+
+    def _engine_update_after_restart(self):
+        """What engine_update_pending() will say when a restart has read the installation again: restore marks an
+        engine update when this launcher's source differs from the installed one, and an older bundle is never offered."""
+        source = (self.selected or {}).get('source')
+        if not source:
+            return False
+        from .desktop_runtime import matching_source
+        from .release_notes import older
+        try:
+            if matching_source(self.source, Path(source)):
+                return False
+        except (OSError, ValueError):
+            return False
+        return not older(self.stamped(self.source, self.bundled_identity)[1], self.stamped(source, self.engine_identity)[1])
 
     def cleanup_downloads(self, remove=False):
         if not self.can_manage() or self.updater and self.updater.busy:
@@ -1111,13 +1196,15 @@ class Session:
         """What closing the window asks about the ComfyUI this launcher started.
 
         '' when there is nothing to keep (none running, or one started elsewhere, which is never stopped),
-        'running' when it is up, 'generating' when it is also making a video. Read when the window is closed,
-        so the queue is asked directly rather than taken from the cached poll; an unreadable queue counts as busy."""
+        'running' when it is up, 'generating' when it is also making a video, 'unknown' when its queue cannot be read
+        (it may or may not be making one). Read when the window is closed, so the queue is asked directly rather than
+        taken from the cached poll."""
         owns = getattr(self.controller, 'owns_server', None)
         if not callable(owns) or owns() is not True:
             return ''
         url = (self.controller.selection or self.selected or {}).get('url') or self.form['url']
-        return 'running' if queue_state(url, timeout=1) == 'idle' else 'generating'
+        state = queue_state(url, timeout=1)
+        return 'running' if state == 'idle' else 'unknown' if state == 'unknown' else 'generating'
 
     def image_disk_fits(self, total):
         """Whether the disk the image model downloads to has room for it, by the margin that
@@ -1496,8 +1583,16 @@ class Session:
             # A card's text is often a few sentences joined line by line (a detected model, then the steps): when the
             # whole is not in the file, each line is looked up on its own.
             lines_en, lines_zh = en.split('\n'), zh.split('\n')
-            if len(lines_en) > 1 and len(lines_en) == len(lines_zh) and not self._held(en, zh):
+            held = self._held(en, zh)
+            if len(lines_en) > 1 and len(lines_en) == len(lines_zh) and not held:
                 return '\n'.join(self._paired(a, b, where) for a, b in zip(lines_en, lines_zh))
+            if not held:
+                # A line made with values (a detected card and driver) is looked up as the pair it was made from.
+                from .failure_details import VALUE_LINES
+                from .i18n import made_from
+                found = made_from(VALUE_LINES, en, zh)
+                if found:
+                    return self.t(*found)
             return self.t(en, zh)
         return en
 
@@ -1597,10 +1692,23 @@ class Session:
                                                          'FreeVideo 已就绪。请重新打开浏览器，或复制地址手动打开。\n') + cause(t))
 
     def select_source(self, name):
-        self.probe.select(self.engine_root(), name)
+        self._engine_write(lambda root: self.probe.select(root, name))
 
     def select_proxy_mode(self, mode):
-        self.probe.select(self.engine_root(), proxy_mode=mode)
+        self._engine_write(lambda root: self.probe.select(root, proxy_mode=mode))
+
+    def _engine_write(self, write):
+        """A choice saved in the engine folder, which may not exist before installing: where Windows does not let this
+        account create it there, the error says so in the installation folder failure's words, not as a bare refusal."""
+        root = self.engine_root()
+        try:
+            return write(root)
+        except OSError as error:
+            from .denied_access import engine_folder_error
+            explained = engine_folder_error(error, root)
+            if explained is None:
+                raise
+            raise explained from error
 
     def speed_test(self):
         self.probe.start(self.engine_root(), self.token)
@@ -1676,6 +1784,9 @@ class Session:
             # Six reports said the driver was missing without saying whether a card was there.
             from .display_adapters import adapters, report_line
             raw += ('\n' if raw else '') + report_line(adapters())
+        from .launcher_issue import cuda_lines
+        # A failure about the GPU or the start of ComfyUI also says how many CUDA devices the driver showed.
+        raw += ''.join('\n' + line for line in cuda_lines(raw))
         pack_report = self.image_pack_report()
         if pack_report:
             # The existing ZIP exporter retains launcher/error.txt in full.
@@ -1709,8 +1820,11 @@ class Session:
             partial = target.with_name('.%s.%s.partial.zip' % (target.name, uuid.uuid4().hex[:8])) if overwrite else target
             replacing = False
             try:
+                # The count is read here, off the window's thread, when no ComfyUI start has read it.
+                from .launcher_issue import cuda_lines
+                text = notes + ''.join('\n' + line for line in cuda_lines(notes, read=True))
                 result = collect(root, root / 'machine.json', None, partial,
-                                 complete=True, extra_files=logs, notes=notes, progress=packed)
+                                 complete=True, extra_files=logs, notes=text, progress=packed)
                 if partial != target:
                     replacing = True
                     os.replace(io_path(partial), io_path(target))
@@ -1946,6 +2060,17 @@ class Session:
         self._write_bridge_status(force=True)
         self.closing = True
 
+    def engine_still_outdated(self):
+        """Compare again before an engine update starts: the offer was made when the launcher opened, and the code
+        may be in place by now (or a file could not be read then). When it is, the offer is withdrawn quietly."""
+        outdated = getattr(self.controller, 'engine_outdated', None)
+        if outdated is None or outdated():
+            return True
+        self.controller.state = dict(self.controller.state, engine_update_available=False)
+        self.update_waiting = False
+        self.action_notice = 'engine_current'
+        return False
+
     def _update_engine_when_idle(self):
         if self.task_busy():
             return
@@ -1955,6 +2080,8 @@ class Session:
             return
         self.repair_request = None
         self.update_intent = None
+        if not self.engine_still_outdated():
+            return
         self.engine_updating = self.engine_autoinstall = True
         # Open pages reload themselves after the restart; without any, open
         # the browser as soon as ComfyUI is ready.
@@ -2381,6 +2508,13 @@ class Session:
             retire = getattr(self.controller, 'retire_old_versions', None)
             if retire:
                 retire(dict(selection))
+        if not busy and row.get('action') == 'inspect' and row.get('engine_current'):
+            # The update found its code already in place: back to the launcher, without a card.
+            self.engine_autoinstall = self.engine_updating = self.reload_expected = False
+            self.controller.state = row = dict(row, engine_current=False)
+            self.action_notice = 'engine_current'
+            if self.page == 'progress':
+                self.page = 'launcher'
         if self.engine_autoinstall and not busy and row.get('action') == 'inspect' and row.get('status') != 'running':
             self.engine_autoinstall = False
             selection = row.get('selection') or {}
@@ -2824,6 +2958,7 @@ class Session:
             overall = dict(label=label, done=state.get('done'), total=state.get('total'))
         shortcut = row.get('shortcut') or {}
         # The offline import reports through self.error; what the idle installer last reported stays off its page.
+        self._end_skip_when_check_ends()
         raw_error = self._raw_error(installer=not self.offline_page())
         error = redacted_launcher_error(raw_error,
                                         [(self.token, '<REDACTED>')] if self.token else [])
@@ -2962,8 +3097,9 @@ class Session:
         update = self.update_view()
         probe = self.probe.snapshot()
         if probe.get('status') == 'failed' and probe.get('error'):
-            from .download_settings import SPEED_TEST_REASONS
-            probe = dict(probe, error=self.t(*SPEED_TEST_REASONS.get(probe.get('reason'), SPEED_TEST_REASONS['other'])))
+            from .download_settings import SPEED_TEST_DENIED, SPEED_TEST_REASONS
+            reasons = dict(SPEED_TEST_REASONS, denied=SPEED_TEST_DENIED)
+            probe = dict(probe, error=self.t(*reasons.get(probe.get('reason'), SPEED_TEST_REASONS['other'])))
         speeds = []
         for group, entries in probe.get('sources', {}).items():
             for entry in entries:
@@ -2983,8 +3119,24 @@ class Session:
         own = (bool(row.get('error')) and not (self.error or self.browser_error or self.page_error)
                and not self.offline_page())
         repair_state = dict(can_repair=self.can_repair(), repairs_comfy=self.repairs_comfy(), unavailable=self.repair_unavailable())
+        retry = self.retry_kind()
+        launch = retry == 'launch'
+        import re
+        from .failure_details import MODEL_FOLDER_CROWDED
+        # The person's own folder, as the unredacted error names it: shown whole on the card, matched with "Reuse models".
+        crowded = re.search(MODEL_FOLDER_CROWDED, str(raw_error or ''), re.M)
         failure = self.both(lambda zh: launcher_failure(error, zh=zh, **repair_state, model_package=model_mismatch_package(raw_error, zh),
-                                                        exception=row.get('exception') if own else None))
+                                                        exception=row.get('exception') if own else None, launch=launch,
+                                                        check=retry == 'check', reuse_folders=self.form.get('model_dirs') or (),
+                                                        crowded_folder=crowded.group(1).strip() if crowded else '',
+                                                        offline=retry in ('import', 'prepare')))
+        if failure.get('kind') == 'model-folder-crowded':
+            # Translated with the placeholder; the path is shown whole, as found.
+            failure['detail'] = failure['detail'].replace('{folder}', failure['folder'])
+        if retry == 'check' and '{button}' in failure.get('detail', ''):
+            # The sentence was translated with the placeholder; the button keeps its own name in the interface language.
+            from .i18n import fill
+            failure['detail'] = fill(failure['detail'], dict(button=self.t(*self.restart_button())))
         if failure.get('kind') == 'gpu-driver-missing':
             from .display_adapters import adapters, line, nvidia_driver_listed, only_other_vendors
             names = adapters()
@@ -2993,17 +3145,24 @@ class Session:
                 failure['note'] = note
             if only_other_vendors(names):
                 # No NVIDIA card is listed: the card says what FreeVideo needs; the note names what was found.
-                from .failure_details import UNSUPPORTED_VENDOR
-                failure['title'], failure['action'] = self.both(lambda zh: UNSUPPORTED_VENDOR[1 if zh else 0])
+                from .failure_details import UNSUPPORTED_VENDOR, card_text
+                failure['title'], failure['action'] = self.both(lambda zh: card_text(UNSUPPORTED_VENDOR, zh, launch))
                 # Its own kind: like an unsupported card it offers no "Report a problem" (a report cannot change it).
                 failure['kind'] = 'gpu-vendor'
             elif nvidia_driver_listed(names):
                 # Its driver named the card, so a driver is installed but does not answer: reinstall it.
-                from .failure_details import DRIVER_NOT_WORKING
-                failure['title'], failure['action'] = self.both(lambda zh: DRIVER_NOT_WORKING[1 if zh else 0])
+                from .failure_details import DRIVER_NOT_WORKING, card_text
+                failure['title'], failure['action'] = self.both(lambda zh: card_text(DRIVER_NOT_WORKING, zh, launch))
             elif names:
-                from .failure_details import DRIVER_FOR_LISTED_CARD
-                failure['title'], failure['action'] = self.both(lambda zh: DRIVER_FOR_LISTED_CARD[1 if zh else 0])
+                from .failure_details import DRIVER_FOR_LISTED_CARD, card_text
+                failure['title'], failure['action'] = self.both(lambda zh: card_text(DRIVER_FOR_LISTED_CARD, zh, launch))
+        if failure.get('kind') == 'gpu-driver-not-loaded':
+            # Windows can say why the installed driver does not answer: a disabled card, a driver that did not start, or
+            # a card Windows does not detect now. Any other answer, or none, keeps the general card.
+            from .failure_details import NVIDIA_DEVICE_CARDS
+            card = NVIDIA_DEVICE_CARDS.get(self.nvidia_device_state())
+            if card:
+                failure['title'], failure['action'] = self.both(lambda zh: (card[0][zh], card[1][zh]))
         if failure.get('path'):
             # The local repair instruction needs the actual file location; copied details stay redacted.
             from .model_repair import MISMATCH_PATH
@@ -3083,13 +3242,13 @@ class Session:
             model_upgrade=dict(model_upgrade, switching=bool(self.model_switch)),
             offline=dict(progress_view(self.importer.state, language), runtime=bool(self.form['offline_runtime']),
                 runtime_supported=runtime_packages_supported(),
-                models=self.offline_model_count(), guide=package_instructions(
-                    self.form['new_comfy'] and self.form['environment_method'] == 'manual' and not self.form['offline_runtime'],
-                    t=self.t)),
+                models=self.offline_model_count(), runtime_needed=self.runtime_needed(),
+                guide=package_instructions(self.runtime_needed(), t=self.t)),
             video_model_guide=self.both(video_instructions),
             adaln_dialog=self.adaln_dialog_view(error, update),
             selected=bool(self.selected), can_repair=self.can_repair(), repair_offered=repair_offered, error=error,
             field_error=dict(self.field_error or {}), retry_kind=self.retry_kind(), notice=self.notice,
+            focus_model_folder=self.focus_model_folder,
             # Qt reads a list as an array; LEVELS is a tuple.
             compatibility=dict(self.compatibility, levels=list(self.compatibility.get('levels') or ())),
             report=dict(self.report, error=self.t(*EXPORT_FAILURES.get(self.report.get('reason') or 'other',

@@ -4,6 +4,7 @@ import { shareButton } from './share.js';
 import { canExtend, extendText, extendSourceProblem, extendSourceState } from './studio_extend.js';
 import { issueButton } from './issue_button.js';
 import { savedSettings, differs } from './result_reuse.js';
+import { filledReceipt, undoable } from './reuse_media.js';
 import { REPORT_GONE } from './report_issue.js';
 import { listenDialogKey } from './dialog_keys.js';
 import { userMessage } from './user_message.js';
@@ -187,32 +188,44 @@ export function actionsUnavailable(bar) {
 // The clipboard copy lives in clipboard_text.js so light modules can use it; callers that import it from here keep working.
 export const copyText = text => copyClipboardText(text);
 
-// Fills the prompt, size and duration of an earlier video back into the panel. It is offered only when
+// Fills the prompt, media, size and duration of an earlier video back into the panel. It is offered only when
 // the video kept its prompt and the panel does not already hold the same settings. Resolves to the button or null.
-// `reuse`: {now(saved), apply(saved), onEdit(listener) -> stop}
+// The receipt also names media that was not filled back because its file is gone.
+// `reuse`: {now(saved), apply(saved), onEdit(listener) -> stop, receipt?(text, undo, quoted) -> {close()} | false}
 async function reuseAction(record, t, reuse) {
     const saved = await savedSettings(api, record);
     if (!saved) return null;
-    const label = t('Reuse settings', '复用设置'), filled = t('Filled in', '已填入'), undoLabel = t('Undo', '撤销');
+    const label = t('Reuse settings', '复用设置'), said = filledReceipt(saved.media?.missing ?? [], t), filled = said.text, undoLabel = t('Undo', '撤销');
     const make = (...parts) => {
         const text = document.createElement('span'); text.className = 'fv-reuse-text';
         const inner = document.createElement('span'); inner.append(...parts); text.append(inner);
         return text;
     };
-    let timer = 0, stop = () => {}, current = null;
+    let timer = 0, stop = () => {}, current = null, quit = () => {};
     const offered = () => differs(saved, reuse.now(saved));
     const idle = () => {
         clearTimeout(timer); stop();
         const button = action('button', '', 'reuse', 'fv-action-secondary fv-action-reuse');
         button.dataset.tourId = 'library-reuse';
-        button.dataset.fvTipName = label; button.dataset.fvTipUse = t('Bring back its prompt, size and length', '带回这条的提示词、尺寸和时长');
+        button.dataset.fvTipName = label; button.dataset.fvTipUse = t('Bring back its prompt, media, size and length', '带回这条的提示词、素材、尺寸和时长');
         button.lastElementChild.replaceWith(make(label));
         button.hidden = !offered();
         button.onclick = () => {
-            const before = reuse.now(saved), hadContent = Boolean(before.text.trim()) && differs(saved, before);
+            const before = reuse.now(saved), hadContent = undoable(saved, before, differs(saved, before));
+            quit();
             reuse.apply(saved);
             // A page with the shared toast reports there (with Undo) and keeps the button; otherwise the bar shows it in place.
-            if (reuse.receipt?.(filled, hadContent ? () => { reuse.apply(before); button.hidden = !offered(); } : null)) { button.hidden = !offered(); return; }
+            const receipt = reuse.receipt?.(filled, hadContent ? () => { quit(); reuse.apply(before); button.hidden = !offered(); } : null, said.quoted);
+            if (receipt) {
+                button.hidden = !offered();
+                // An edit after the fill takes the notice and its Undo away, as it does in the bar, so Undo never
+                // takes back what was typed since.
+                if (hadContent) {
+                    const off = reuse.onEdit(() => { quit(); receipt.close?.(); });
+                    quit = () => { off(); quit = () => {}; };
+                }
+                return;
+            }
             show(hadContent ? before : null);
         };
         stop = reuse.onEdit(() => {
@@ -261,6 +274,58 @@ function moreMenu(t, items) {
     menu.append(summary, panel);
     popover(menu, summary);
     return menu;
+}
+
+// When the bar under the picture has no room left (the work's name beside it is already as short as it gets), the
+// report key goes into More, as an item with the same words; it comes back when there is room again (never an
+// icon alone). Room is measured, not set by a width: on a wide window the bar no longer fits beside the name and would
+// drop to a line of its own; on a phone, where the keys have their own rows, the report key would start a row alone.
+function fitReport(bar, report, menu) {
+    const panel = menu.querySelector('.fv-more-menu');
+    const home = () => { if (report.parentElement !== bar) { report.classList.remove('fv-more-item'); report.removeAttribute('role'); bar.insertBefore(report, menu); } };
+    const away = () => { report.classList.add('fv-more-item'); report.setAttribute('role', 'menuitem'); panel.prepend(report); };
+    const fits = () => {
+        const row = bar.closest('.fvs-stagebar');
+        if (!row) return true;
+        if (getComputedStyle(bar).flexWrap !== 'wrap') {
+            const start = row.firstElementChild;
+            if (start && start !== bar && bar.getBoundingClientRect().top >= start.getBoundingClientRect().bottom - 1) return false;
+            if (bar.getBoundingClientRect().right > row.getBoundingClientRect().right + 1) return false;
+            // The work's name gets its shortest width first (6 em, or all of it when it is shorter): below that there is no room.
+            const name = row.querySelector('.fvs-summary-name');
+            if (name && name.textContent.trim()) {
+                const least = Math.min(parseFloat(getComputedStyle(name).fontSize) * 6, name.scrollWidth);
+                if (name.getBoundingClientRect().width + 1 < least) return false;
+            }
+            return true;
+        }
+        // On a phone the keys after Download share one row: the report key fits only if all of them, More included,
+        // stay on the row it starts on.
+        const row2 = [...bar.children].filter(key => !key.classList.contains('fv-action-primary') && key.checkVisibility?.() !== false);
+        const top = report.getBoundingClientRect().top;
+        return row2.every(key => Math.abs(key.getBoundingClientRect().top - top) < 2);
+    };
+    const place = () => {
+        if (!bar.isConnected) return;
+        home();
+        if (!fits()) away();
+        // More holds nothing else: it shows only while the report key is in it.
+        menu.hidden = !panel.childElementCount;
+    };
+    menu.hidden = !panel.childElementCount;
+    if (typeof ResizeObserver !== 'function') return;
+    let frame = 0;
+    const watch = new ResizeObserver(() => { cancelAnimationFrame(frame); frame = requestAnimationFrame(place); });
+    const attach = () => {
+        const row = bar.closest('.fvs-stagebar');
+        if (!row) return;
+        // The row keeps its width while what is beside the bar grows or shrinks: watch those as well.
+        for (const part of [row, row.firstElementChild, row.querySelector('.fvs-summary-name'), bar]) if (part) watch.observe(part);
+        place();
+        document.fonts?.ready.then(() => { if (bar.isConnected) place(); });
+    };
+    // The bar is built before it is placed on the page.
+    queueMicrotask(attach);
 }
 
 export function resultActions(record, t, {diagnostic = null, secondPass = null, remove = null, extend = null, reuse = null, favorite = null, layout = '', more = []} = {}) {
@@ -366,9 +431,8 @@ export function resultActions(record, t, {diagnostic = null, secondPass = null, 
     if (diagnostic) {
         const reportLabel = t('Download report', '下载报告');
         const report = action('button', reportLabel, 'report', 'fv-action-secondary fv-action-report');
-        report.title = t('Diagnostic report: hardware, settings and timings', '诊断报告：硬件、设置和耗时');
         report.dataset.fvTipName = reportLabel; report.dataset.fvTipUse = t('Hardware, settings and timings, to send us', '硬件、设置和耗时，可发给我们');
-        if (stage) { report.classList.add('fv-action-icon'); report.setAttribute('aria-label', reportLabel); }
+        // Written out in every layout: replies to reports send people to it by this name, so it is never an icon alone.
         const text = report.lastElementChild;
         let problem;
         report.onclick = async () => {
@@ -387,12 +451,19 @@ export function resultActions(record, t, {diagnostic = null, secondPass = null, 
             }
             finally { report.disabled = gone; }
         };
-        bar.append(report);
+        // In a video's details it follows Download video, as in the viewer of Creations; under the video in Create the
+        // keys keep their order and the report key closes the row.
+        if (!stage && download?.parentElement === bar) download.after(report); else bar.append(report);
     }
     if (remove) bar.append(deleteAction(t, remove));
     if (stage) {
         const rest = [copy, ...more].filter(Boolean);
-        if (rest.length) bar.append(moreMenu(t, rest));
+        const reportKey = bar.querySelector('.fv-action-report');
+        if (rest.length || reportKey) {
+            const menu = moreMenu(t, rest);
+            bar.append(menu);
+            if (reportKey) fitReport(bar, reportKey, menu);
+        }
     }
     return bar;
 }

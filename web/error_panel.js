@@ -1,5 +1,5 @@
 // Shared by the Studio and graph view. Text only; never render exception HTML.
-import { holdNames, plainText } from './i18n.js';
+import { holdNames, holdShortWordsIn, plainText } from './i18n.js';
 import {readOtherUsage, otherUsageText} from './other_usage.js';
 import {pageRepair, repairAction, repairButton} from './repair_hint.js';
 import {detectBrowserExtension, browserExtensionAdvice, extensionSteps, isNetworkTypeError, connectionLostText, engineNotRunning, engineNotRunningText, engineNotResponding, engineNotRespondingText, isRequestTimeout, requestTimeoutText, requestTimeoutAction} from './browser_extension.js';
@@ -60,7 +60,8 @@ const PLAIN_ERRORS = [
         summary: ['Set the audio to "Reference".', '请把音频改选“参考”。']},
     {key: 'audio-use-unconnected', message: 'Connect audio before selecting Use as is',
         title: ['No audio is connected', '未接入音频'],
-        summary: ['Connect audio to "Reference audio" on the "FreeVideo · Media" node, or set "Audio use" to "reference".', '请把音频接到“FreeVideo · 素材”节点的“参考音频”，或把“音频用途”改为“参考”。']},
+        summary: ['Connect audio to "Reference audio" on the "FreeVideo · Media" node, or set "Audio use" to "reference". To use added audio as is, choose "Use as is" on its card.',
+            '请把音频接到“FreeVideo · 素材”节点的“参考音频”，或把“音频用途”改为“参考”。已添加的音频要原样使用时，请在它的卡片上选“原样使用”。']},
     {key: 'chain-too-long', prefixes: ['One continuous shot can have up to '],
         title: ['This shot has too many parts', '这个镜头的段数太多'],
         summary: ['Choose a shorter duration, or add the next shot in Edit.', '请缩短时长，或在剪辑视图中添加下一个镜头。']},
@@ -715,6 +716,7 @@ function showFailureDialog(report, t) {
                 if (next.textContent.includes(button)) { next.textContent = next.textContent.replace(button, t(...to)); break; }
             }
         }
+        holdShortWordsIn(next);
     }
     const close = document.createElement('button'); close.type = 'button'; close.className = 'fv-failure-primary';
     close.textContent = t('Close', '关闭'); close.onclick = () => dialog.close();
@@ -942,6 +944,7 @@ export function createErrorPanel(t, route = null) {
             });
         }
         title.textContent = advice.title; explanation.textContent = advice.summary; explanation.hidden = !advice.summary; action.textContent = advice.action;
+        for (const node of [title, explanation, action]) holdShortWordsIn(node);
         element.querySelector('.fv-extension-steps')?.remove();
         if (advice.kind === 'browser-extension') action.after(extensionSteps(advice));
         knownAdvice = advice.plain && PLAIN_ERRORS.some(error => error.key === advice.kind) ? advice.summary : ''; adviceShown = false;

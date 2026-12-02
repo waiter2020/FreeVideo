@@ -6,6 +6,7 @@ import time
 
 import torch
 
+from .checkpoint_files import checkpoint_files
 from .offload import LayerOffloader, pin_layer_weights
 from .vae_tiles import TileDecoder, compile_blocks
 from .model_components_generation import vae_directory
@@ -91,7 +92,7 @@ def decode_to_file(latents, audio_latents, out_path, *, base, offload=False, pre
                     from .system import memory_sample
                     used = memory_sample(ProcessMemory().sample(os.getpid()))
                     return ram_budget_bytes - used if type(used) is int and used >= 0 else None
-            weight_source = SafetensorLayers(video_vae_dir.glob('*.safetensors'),
+            weight_source = SafetensorLayers(checkpoint_files(video_vae_dir),
                 [f'decoder.transformer_blocks.{index}.' for index in range(count, layers)],
                 intermediate_dtype=torch.float32 if linear_compute_cache else None,
                 keep_converted=True, converted_room=room,
@@ -143,7 +144,7 @@ def decode_to_file(latents, audio_latents, out_path, *, base, offload=False, pre
         # buffers, avoiding small random page faults in the offload thread.
         read_started = time.perf_counter()
         buffer = bytearray(8 * 1024 * 1024)
-        for path in sorted(video_vae_dir.glob('*.safetensors')):
+        for path in checkpoint_files(video_vae_dir):
             with path.open('rb', buffering=0) as stream:
                 while stream.readinto(buffer):
                     pass

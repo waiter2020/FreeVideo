@@ -47,8 +47,8 @@ KINDS = ('generate', 'edit', 'cast', 'compose', 'download', 'install')
 MESSAGES = {
     **LORA_MESSAGES,
     **CLOUD_ERRORS,
-    'no_memory': ('Not enough GPU memory, even at the smallest size. Close other apps using the GPU, then try again.',
-                 '显存不足，最小尺寸也无法生成。请关闭其他占用显卡的程序后重试。'),
+    'no_memory': ('Not enough GPU memory to generate this image. Close other apps using the GPU, then try again.',
+                 '显存不足，无法生成这张图。请关闭其他占用显卡的程序后重试。'),
     'small_memory': ('This Mac has less than 16 GB of memory and cannot generate images.',
                     '这台 Mac 的内存不足 16 GB，无法生成图片。'),
     'busy_video': ('A video is generating. Try again when it finishes.',
@@ -57,8 +57,8 @@ MESSAGES = {
             '等待生成的图片已满，请等前面的图片完成后再试。'),
     'pack_missing': ('Download the image model in the launcher first.',
                     '请先在启动器中下载图片模型。'),
-    'model_unavailable': ('This computer does not support the chosen image model. Use Qwen-Image 2.1.',
-                         '这台电脑不支持所选的图片模型。请改用 Qwen-Image 2.1。'),
+    'model_unavailable': ('The chosen image model needs an NVIDIA graphics card, which this computer does not have. Use Qwen-Image 2.1 instead.',
+                         '所选的图片模型需要 NVIDIA 显卡，这台电脑没有。请改用 Qwen-Image 2.1。'),
     'model_unreadable': ('The image generation model files could not be read. Repair them in the launcher and try again.',
                         '无法读取图像生成模型的文件。请在启动器里修复后再试。'),
     'model_component_unavailable': (
@@ -114,8 +114,8 @@ _MODEL = re.compile(
 _MPS_MEMORY = re.compile(r'MPS backend out of memory', re.I)
 _LIMIT = 16 * 1024
 # On a Mac the GPU's memory is the machine's: the same failure, in its words.
-UNIFIED_MESSAGES = {'no_memory': ('Not enough memory, even at the smallest size. Close other apps, then try again.',
-                                  '内存不足，最小尺寸也无法生成。请关闭其他程序后重试。')}
+UNIFIED_MESSAGES = {'no_memory': ('Not enough memory to generate this image. Close other apps, then try again.',
+                                  '内存不足，无法生成这张图。请关闭其他程序后重试。')}
 HOST_MESSAGE = ('Not enough virtual memory to load the image model. Close other apps, or increase virtual memory in system '
                 'settings, then try again.', '虚拟内存不足，无法载入图像模型。请关闭其他程序，或在系统设置中调大虚拟内存，然后重试。')
 UNIFIED_MESSAGE_ZH = {code: pair[1] for code, pair in UNIFIED_MESSAGES.items()}
@@ -125,6 +125,19 @@ HOST_MESSAGE_ZH = HOST_MESSAGE[1]
 def host_memory_shortage(error):
     """The machine's own memory ran out, not the card's."""
     return commit_exhausted(error)
+
+
+def memory_need(context):
+    """What a request refused at admission needs and what it was planned against (bytes), and how many reference pictures it
+    carries, or None: a refusal that is not about the card's memory (host memory, a plan that fitted) has no such numbers."""
+    plan = getattr(context, 'plan', None)
+    if not isinstance(plan, dict) or plan.get('feasible') is not False or plan.get('host_mode') == 'insufficient':
+        return None
+    need, free = plan.get('need_bytes'), plan.get('budget_bytes')
+    if type(need) is not int or type(free) is not int or not 0 <= free < need:
+        return None
+    references = (getattr(context, 'request', None) or {}).get('references')
+    return dict(need_bytes=need, free_bytes=free, references=references if type(references) is int and references >= 0 else 0)
 
 
 def append_other_usage(result, machine):

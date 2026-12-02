@@ -23,6 +23,7 @@ import os
 import sys
 import threading
 import time
+from .checkpoint_files import checkpoint_files
 
 from .encoder_prewarm import CHUNK, GiB, available_memory as host_available_memory, cgroup_memory
 from .model_components_generation import vae_directory
@@ -50,7 +51,7 @@ def available_memory():
 
 def decoder_ranges(base):
     plans = []
-    for path in sorted(vae_directory(base).glob('*.safetensors')):
+    for path in checkpoint_files(vae_directory(base)):
         size = path.stat().st_size
         with path.open('rb') as file:
             length = int.from_bytes(file.read(8), 'little')

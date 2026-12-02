@@ -10,7 +10,7 @@ import {mediaName, uploadMedia} from '../web/media_upload.js';
 import {plainText} from '../web/i18n.js';
 import {outputDownloadURL, checkedDownload, anchoredNotice, unreadableVideoText} from '../web/output_download.js';
 import * as studioQueue from '../web/studio_queue.js';
-import {referenceInputs, mediaRows} from '../web/prompt_references.js';
+import {referenceInputs, mediaRows, requestRow} from '../web/prompt_references.js';
 import {expandCast} from '../web/cast_mention.js';
 import {cleanAudioUse, cleanOptionalPrompt, cleanOptionalWidgets, optionalInputValue} from '../web/optional_inputs.js';
 import {hfModelSettings} from '../web/settings_video_models.js';
@@ -117,7 +117,7 @@ test('main browser entry registers both views and preserves node hooks', async t
         installNavigation: callback => installed.push(callback),
         refreshNavigation: () => refreshed++, preferredView: () => rememberedView,
         beginWorkspaceRestore: () => { openingEvents.push(['begin']); return opening; }, finishWorkspaceRestore: () => { restoreReleases++; }, waitForLauncherRestore: () => launchReady,
-        attachReferencePicker() {}, referenceItems: () => [], syncReferencePrompt() {},
+        attachReferencePicker() {}, referenceItems: () => [], syncReferencePrompt() {}, requestRow,
         shareButton: () => new Element('button'), reportFileName: () => 'FreeVideo-report-20261008-101530.json',
         rememberPromptDraft() {}, savePromptDraft: async () => false, openImageEditor: async () => null, icon: () => '',
         AUDIO_USE: {reference: 'reference', original: 'original'}, usesOriginal: row => row?.use === 'original', checkOriginal: async () => ({ok: true}),
@@ -158,6 +158,8 @@ test('main browser entry registers both views and preserves node hooks', async t
         source = source.replace("from './cut_tip.js'", `from '${new URL('../web/cut_tip.js', import.meta.url).href}'`);
         source = source.replace("from './middle_frames.js'", `from '${new URL('../web/middle_frames.js', import.meta.url).href}'`);
         source = source.replace("from './workflow_drafts.js'", `from '${new URL('../web/workflow_drafts.js', import.meta.url).href}'`);
+        // The storage mirror wraps the page's localStorage; here each load only says it was asked to (user_store_mirror.mjs tests it).
+        source = source.replace("import { installMirror } from './user_store_mirror.js';", 'const installMirror = () => { globalThis.__freevideoEntryTest.mirrors = (globalThis.__freevideoEntryTest.mirrors || 0) + 1; };');
         source = source
             .replace("import { createErrorPanel, errorText, createErrorReport, adviceFor } from './error_panel.js';", 'const {createErrorPanel,errorText,createErrorReport,adviceFor} = globalThis.__freevideoEntryTest;')
             .replace('import { app } from "../../scripts/app.js";', 'const {app} = globalThis.__freevideoEntryTest;')
@@ -170,7 +172,7 @@ test('main browser entry registers both views and preserves node hooks', async t
             .replace("import { startUpdateChecks, productVersion } from './updates.js';", 'const {startUpdateChecks,productVersion} = globalThis.__freevideoEntryTest;')
             .replace("import { startWhatsNew } from './whatsnew.js';", 'const {startWhatsNew} = globalThis.__freevideoEntryTest;')
             .replace("import { startDoneNotify, askDesktopPermission, DESKTOP_SETTING } from './done_notify.js';", 'const {startDoneNotify} = globalThis.__freevideoEntryTest; const askDesktopPermission = (...args) => globalThis.__permissionAsks.push(args); const DESKTOP_SETTING = "FreeVideo.DoneNotify.Desktop";')
-            .replace("import { attachReferencePicker, referenceItems, syncReferencePrompt, referenceInputs, mediaRows, mediaNodeOf } from './prompt_references.js';", 'const {attachReferencePicker,referenceItems,syncReferencePrompt,referenceInputs,mediaRows} = globalThis.__freevideoEntryTest; const mediaNodeOf = () => null;')
+            .replace("import { attachReferencePicker, referenceItems, syncReferencePrompt, referenceInputs, mediaRows, mediaNodeOf, withoutReferenceGaps, requestRow } from './prompt_references.js';", 'const {attachReferencePicker,referenceItems,syncReferencePrompt,referenceInputs,mediaRows,requestRow} = globalThis.__freevideoEntryTest; const mediaNodeOf = () => null; const withoutReferenceGaps = text => text;')
             .replace("import { timedText } from './timed_prompt.js';", 'const timedText = text => text;')
             .replace("import { openReferenceMenu } from './image_library.js';", 'const openReferenceMenu = () => {};')
             .replace("import { pinSoon } from './private_pin.js';", 'const pinSoon = () => {};')
@@ -673,9 +675,21 @@ test('main browser entry registers both views and preserves node hooks', async t
                     }
                     owner.inputs = [{name: 'reference_audio', link: null}, {name: 'reference', link: 1}];
                     owner.onConnectionsChange(); await Promise.resolve(); assertWarning(true);
-                    // Uploaded audio has its own use switch and does not satisfy the connected input.
+                    // Uploaded audio has its own use switch: the warning points to the card while it is a reference.
                     owner.widgets[0].value = JSON.stringify([{file: 'voice.wav', role: 'reference'}]);
+                    owner.onConfigure(); await Promise.resolve();
+                    assert.equal(plainText(warning.textContent), language === 'zh'
+                        ? '请在音频卡片上选“原样使用”，或把“音频用途”改为“参考”后再生成。'
+                        : 'Choose "Use as is" on the audio card, or set "Audio use" to "reference", before generating.');
+                    assert.equal(warning.classList.contains('fv-error'), true);
+                    // A card used as is says it all: the node's setting has nothing left to warn about.
+                    owner.widgets[0].value = JSON.stringify([{file: 'voice.wav', role: 'reference', use: 'original'}]);
+                    owner.onConfigure(); await Promise.resolve(); assertWarning(false);
+                    assert.equal(warning.classList.contains('fv-error'), false);
+                    // A card that is turned off is not sent, so the warning is back.
+                    owner.widgets[0].value = JSON.stringify([{file: 'voice.wav', role: 'reference', use: 'original', enabled: false}]);
                     owner.onConfigure(); await Promise.resolve(); assertWarning(true);
+                    owner.widgets[0].value = '[]';
                     widget.value = ''; owner.onConfigure(); await Promise.resolve();
                     assert.equal(widget.value, 'reference'); assertWarning(false);
                     widget.value = 'original'; owner.inputs = [];

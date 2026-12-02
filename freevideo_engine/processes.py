@@ -34,14 +34,26 @@ def descriptors():
     return () if descriptor is None else (descriptor,)
 
 
-def module_command(module, *arguments):
-    """Also works with portable Windows Python, whose ._pth ignores PYTHONPATH."""
-    if getattr(sys, 'frozen', False) and sys.platform.startswith('linux'):
+def frozen_windows():
+    """The packaged Windows launcher: sys.executable is FreeVideo.exe, which has no Python command line. A child it
+    starts with its own environment joins its PyInstaller extraction instead of running Python."""
+    return bool(getattr(sys, 'frozen', False)) and os.name == 'nt'
+
+
+def module_command(module, *arguments, python=None, source=None):
+    """Also works with portable Windows Python, whose ._pth ignores PYTHONPATH.
+
+    python and source name another interpreter and the folder holding freevideo_engine, as the packaged Windows
+    launcher needs: it cannot run a module itself (frozen_windows)."""
+    if python is None and getattr(sys, 'frozen', False) and sys.platform.startswith('linux'):
         # The Linux launcher (AppImage) runs its own helpers; see modern_launcher.main.
         return [sys.executable, '--freevideo-module', module, *map(str, arguments)]
     from .installed_entry import INSTALLED_ONLY
     code = (INSTALLED_ONLY + "import runpy;sys.path.insert(0,sys.argv.pop(1));"
             "runpy.run_module(sys.argv.pop(1),run_name='__main__',alter_sys=True)")
+    if python is not None:
+        return [str(python), '-B', '-X', 'utf8', '-c', code, str(source or Path(__file__).resolve().parents[1]), module,
+                *map(str, arguments)]
     source = Path(__file__).resolve().parents[1]
     view = launch_view.current()
     if view is not None:
@@ -175,6 +187,25 @@ def gone(process):
         return False
 
 
+def started_at(pid):
+    """When process `pid` was created, as a value comparable only with another reading for the same pid on this
+    computer: a process that was given the pid later reads differently. None when it cannot be read."""
+    try:
+        if windows():
+            from .win32 import process_start_tick
+            return process_start_tick(pid)
+        if sys.platform.startswith('linux'):
+            stat = Path('/proc/%d/stat' % pid).read_text(encoding='ascii', errors='replace')
+            # The name in parentheses may hold spaces; the start time is field 22, the 20th after it.
+            return int(stat[stat.rindex(')') + 2:].split()[19])
+        if sys.platform == 'darwin':
+            found = subprocess.run(['ps', '-o', 'lstart=', '-p', str(pid)], capture_output=True, text=True, timeout=5)
+            return (found.stdout.strip() or None) if found.returncode == 0 else None
+    except (OSError, ValueError, IndexError, AttributeError, subprocess.SubprocessError):
+        return None
+    return None
+
+
 def stop(process, grace=10):
     if hasattr(process, 'stop_request'):
         return process.stop_request(grace=grace)
@@ -237,6 +268,42 @@ def termination_handler(handler):
             cancelled = True
             handler(signum, frame)
     return {name: signal.signal(name, once) for name in names}
+
+
+# Windows console control events (SetConsoleCtrlHandler); Python turns each of them into SIGBREAK.
+CONSOLE_EVENTS = {0: 'Ctrl+C', 1: 'Ctrl+Break', 2: 'console closed', 5: 'Windows sign-out', 6: 'Windows shutdown or restart'}
+
+
+def interruption_message(signum, event=None):
+    """What setup raises when a stop signal ends it; the Windows console event, when one came, tells a sign-out or a
+    shutdown apart (failure_details.setup_stopped reads it)."""
+    return 'Setup interrupted by signal %s%s' % (
+        signum, '' if event is None else '; Windows console event %d (%s)' % (event, CONSOLE_EVENTS.get(event, 'other')))
+
+
+def console_event_recorder():
+    """(last, remove): last() is the Windows console control event this process received last, or None; remove() stops
+    recording. The handler only records and lets the next handler (Python's own, which raises SIGBREAK) run; elsewhere
+    nothing is recorded."""
+    if not windows():
+        return (lambda: None), (lambda: None)
+    import ctypes
+    from ctypes import wintypes
+    seen = []
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.DWORD)
+    def record(kind):
+        seen.append(int(kind))
+        return False
+    kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel32.SetConsoleCtrlHandler.argtypes = [ctypes.c_void_p, wintypes.BOOL]
+    kernel32.SetConsoleCtrlHandler.restype = wintypes.BOOL
+    added = bool(kernel32.SetConsoleCtrlHandler(ctypes.cast(record, ctypes.c_void_p), True))
+
+    def remove():
+        if added:
+            kernel32.SetConsoleCtrlHandler(ctypes.cast(record, ctypes.c_void_p), False)
+    remove.handler = record  # the callback must outlive the registration
+    return (lambda: seen[-1] if seen else None), remove
 
 
 def restore_handlers(previous):

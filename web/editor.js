@@ -10,7 +10,7 @@ import {openSetup} from './setup.js';
 import {feedbackButton, guideButton} from './feedback.js';
 import {issueButton} from './issue_button.js';
 import * as model from './editor_model.js';
-import {discardEmptyEdit, hiddenEmptyEdit, deleteEditText} from './editor_lifecycle.js';
+import {discardEmptyEdit, hiddenEmptyEdit, deleteEditText, stemsHeldText} from './editor_lifecycle.js';
 import {createEditorState} from './editor_state.js';
 import {createEditorStore, sourceKey, mediaURL, isReportableSaveFailure} from './editor_store.js';
 import {createPicturePoster} from './editor_poster.js';
@@ -245,7 +245,9 @@ const correctableGeneration = code => PARTS_LIMIT_CODES.includes(code) || ['time
 // bar's width; 760 px and less is the panel's phone layout.
 // Generate is sized by its idle words in this language (sizeKey below: 140 to 200 px, two lines past that), so they never
 // run under its arrow or out of the key. Returns what undoes it.
-const KEY_W = 140, KEY_MAX = 200, SPARE = 8;
+// Stacked: where Generate beside the description would leave it less than PROMPT_MIN px (a 320 px phone: a word or two a
+// line), the description takes the bar's whole width, the chips go under it and Generate under them, as in the creation panel.
+const KEY_W = 140, KEY_MAX = 200, SPARE = 8, PROMPT_MIN = 180;
 function fitLentBar(host, t) {
     const con = host.querySelector('.fvs-console'), row = con?.querySelector(':scope>.fvs-chips');
     if (!con || !row) return () => {};
@@ -300,14 +302,25 @@ function fitLentBar(host, t) {
         if (!phone?.matches) sizeKey(); else host.style.removeProperty('--fv-ed-key-w');
         const next = rails?.matches || row.dataset.fold || chipsWidth() + SPARE > wideRow() ? 'narrow' : 'wide';
         if (host.dataset.lentRow !== next) host.dataset.lentRow = next;
+        // The key's column is measured while it stands beside the description and kept while stacked, where it has the
+        // whole width: the measure does not change with the layout, so it never switches back and forth.
+        let stack = false;
+        if (next === 'narrow') {
+            const style = getComputedStyle(con), runbar = con.querySelector(':scope>.fv-runbar');
+            if (host.dataset.lentStack !== 'true' && runbar?.offsetParent) keyColumn = runbar.getBoundingClientRect().width;
+            const inner = con.clientWidth - (parseFloat(style.paddingLeft) || 0) - (parseFloat(style.paddingRight) || 0);
+            stack = keyColumn > 0 && inner - keyColumn - (parseFloat(style.columnGap) || 0) < PROMPT_MIN;
+        }
+        if ((host.dataset.lentStack === 'true') !== stack) { if (stack) host.dataset.lentStack = 'true'; else delete host.dataset.lentStack; }
     };
+    let keyColumn = 0;
     const watch = typeof ResizeObserver === 'function' ? new ResizeObserver(decide) : null;
     watch?.observe(con); watch?.observe(row);
     const changes = new MutationObserver(decide);
     changes.observe(row, {attributes: true, attributeFilter: ['data-fold'], childList: true, subtree: true, characterData: true});
     rails?.addEventListener?.('change', decide); phone?.addEventListener?.('change', decide);
     decide();
-    return () => { watch?.disconnect(); changes.disconnect(); rails?.removeEventListener?.('change', decide); phone?.removeEventListener?.('change', decide); delete host.dataset.lentRow; host.style.removeProperty('--fv-ed-key-w'); };
+    return () => { watch?.disconnect(); changes.disconnect(); rails?.removeEventListener?.('change', decide); phone?.removeEventListener?.('change', decide); delete host.dataset.lentRow; delete host.dataset.lentStack; host.style.removeProperty('--fv-ed-key-w'); };
 }
 
 // `components` replaces the optional progress module (see loadEditorComponents); tests also pass their generation stand-in here.
@@ -405,8 +418,20 @@ export function openEditor({api, app, from = null, panel = {}, components: given
     headerActions.append(phoneAccess.element, guideButton(t), feedbackButton(t), settingsButton);
     top.append(brand, navigation, headerActions);
     const projectRow = el('div', 'fv-ed-project-row');
-    const saveState = button('', () => { if (queue.dirty) void retrySave(); }, 'fv-ed-save-state'); saveState.setAttribute('role', 'status');
+    const saveState = button('', () => { if (queue.dirty) void retrySave(); }, 'fv-ed-save-state'); saveState.setAttribute('role', 'status'); saveState.dataset.fvTipSide = 'below';
     projectRow.append(title, saveState, exportBox);
+    // A name the shown save state would cut short gets the row to itself; the state (and Export) go on the line below.
+    // Measured one-line each time, so a wider window or a shorter name brings the single row back.
+    function fitProjectRow() {
+        if (disposed) return;
+        delete projectRow.dataset.stacked; delete element.dataset.projectStacked;
+        projectRow.dataset.saveShown = saveState.dataset.shown === 'true' ? 'true' : 'false';
+        const label = title.firstElementChild;
+        if (saveState.dataset.shown !== 'true' || !label || label.scrollWidth <= label.clientWidth + 1) return;
+        projectRow.dataset.stacked = 'true'; element.dataset.projectStacked = 'true';
+    }
+    const projectRowWatch = typeof ResizeObserver === 'function' ? new ResizeObserver(() => fitProjectRow()) : null;
+    projectRowWatch?.observe(projectRow);
     // The header fit only keeps the shared entries readable now; the name has its own row.
     const headerName = el('button'); headerName.append(el('span'));
     const headerFit = fitEditorHeader(top, brand, headerName, navigation, headerActions);
@@ -552,7 +577,7 @@ export function openEditor({api, app, from = null, panel = {}, components: given
     const noticeTimers = new Set();
     // `report: false` keeps a problem's 20 s and its name but leaves out "Report a problem", for a cause that is not a fault.
     // `facts` (what the server said about a failed request) go with "Report a problem" into the report's details.
-    function notify(text, where = null, kind = null, action = null, {report = true, facts = null} = {}) {
+    function notify(text, where = null, kind = null, action = null, {report = true, facts = null, stay = false} = {}) {
         if (disposed) return;
         if (!text) { for (const timer of noticeTimers) clearTimeout(timer); noticeTimers.clear(); notices.replaceChildren(); return; }
         const last = notices.lastElementChild;
@@ -571,6 +596,8 @@ export function openEditor({api, app, from = null, panel = {}, components: given
         else card.append(words, close);
         notices.append(card);
         while (notices.children.length > 3) notices.firstElementChild.remove();
+        // A notice that must be read (changes that were lost) stays until it is closed.
+        if (stay) return card;
         const timer = setTimeout(() => { noticeTimers.delete(timer); card.remove(); }, where ? 20000 : 9000); noticeTimers.add(timer);
         return card;
     }
@@ -645,6 +672,8 @@ export function openEditor({api, app, from = null, panel = {}, components: given
             if (step === 'generate' && genbar && out === notify) genbar.say(text, false, null, true); else out(text);
             return {ok: false, reason: code, say: text};
         }
+        // Not a fault: the separated-sound tracks still hold parts, so Audio 2 stays (no "Report a problem").
+        if (code === 'stems_present') { const text = stemsHeldText(t); out(text); return {ok: false, reason: code, say: text}; }
         if (['busy', 'locked', 'text', 'audio_full', 'overlap', 'range', 'no_audio'].includes(code)) {
             if (['locked', 'audio_full', 'overlap', 'range'].includes(code)) tracks?.flashBlocked?.(value.displayFrame);
             const said = {busy: t('This part is generating.', '这一段正在生成。'), locked: t('This track is locked.', '这条轨道已锁定。'),
@@ -716,21 +745,38 @@ export function openEditor({api, app, from = null, panel = {}, components: given
             EDITOR_ISSUE, failureKind('save', {reason: saveReason(error)}));
     }});
     // Whether the edit is saved, beside its name only when it needs attention: a failed save (which offers to save
-    // again from there), changes left unsaved, or saving that takes longer than 2 s. A saved edit shows nothing; the
-    // place is kept, so nothing beside it moves.
+    // again from there), changes left unsaved, or saving that takes longer than 2 s. A saved edit shows nothing, and
+    // the name has that room (on a phone the name is otherwise held back to leave the state and Export theirs).
     let savingSince = 0, saveShowTimer = null;
+    // Changes the server has not taken yet and this computer could not keep either (the edit is too large for the
+    // browser's storage, or that storage is full): closing or reloading the page asks first, as the image editor does.
+    let unloadGuard = false;
+    function beforeUnload(event) { event.preventDefault(); event.returnValue = ''; }
+    function syncUnloadGuard() {
+        const exposed = !disposed && queue.dirty && !queue.locallyRetained && !discardOnSwitch;
+        if (exposed === unloadGuard) return;
+        unloadGuard = exposed;
+        window[exposed ? 'addEventListener' : 'removeEventListener']('beforeunload', beforeUnload);
+    }
     function updateSaveState() {
         if (disposed) return;
-        const now = !queue.dirty ? 'saved' : queue.failure || discardOnSwitch ? 'unsaved' : 'saving';
+        syncUnloadGuard();
+        // Changes neither saved nor kept on this computer read as not saved at once, with a warning dot, until saved.
+        const pageOnly = unloadGuard;
+        const now = !queue.dirty ? 'saved' : queue.failure || discardOnSwitch || pageOnly ? 'unsaved' : 'saving';
         savingSince = now === 'saving' ? savingSince || performance.now() : 0;
         const slow = now === 'saving' && performance.now() - savingSince >= 2000;
         clearTimeout(saveShowTimer);
         if (now === 'saving' && !slow) saveShowTimer = setTimeout(updateSaveState, 2020 - (performance.now() - savingSince));
         saveState.dataset.shown = String(now === 'unsaved' || slow);
-        if (saveState.dataset.state === now) return;
-        saveState.dataset.state = now;
+        fitProjectRow();
+        if (saveState.dataset.state === now && saveState.dataset.pageOnly === String(pageOnly)) return;
+        saveState.dataset.state = now; saveState.dataset.pageOnly = String(pageOnly);
         saveState.textContent = {saved: t('Saved', '已保存'), saving: t('Saving…', '正在保存…'), unsaved: t('Not saved', '未保存')}[now];
-        tip(saveState, {name: saveState.textContent, use: now === 'unsaved' ? t('Click to save the changes again', '点击重新保存改动')
+        tip(saveState, {name: saveState.textContent, use: pageOnly
+            ? t('These changes have not been saved and are only in this page. Keep the page open until they are saved; closing it now would lose them.',
+                '这些改动还没有保存，只在当前页面里。请保持页面打开，直到保存完成；现在关闭会丢失这些改动。')
+            : now === 'unsaved' ? t('Click to save the changes again', '点击重新保存改动')
             : t('Changes save by themselves as you edit', '改动会自动保存')});
     }
     async function retrySave() {
@@ -1048,8 +1094,10 @@ export function openEditor({api, app, from = null, panel = {}, components: given
     function updateTop() {
         updateSaveState();
         const name = state.record.name || new Date().toLocaleDateString();
-        if (title.firstElementChild?.textContent !== name) { title.replaceChildren(el('span', '', name), icon('m4 6 4 4 4-4')); headerFit.check(); }
+        if (title.firstElementChild?.textContent !== name) { title.replaceChildren(el('span', '', name), icon('m4 6 4 4 4-4')); headerFit.check(); fitProjectRow(); }
         title.title = state.record.name;
+        // The name may be cut short on a narrow window; its tip says it whole (the tip's own label is cut at 40 characters).
+        title.dataset.fvTip = 'editor.name'; title.dataset.fvTipName = name;
         exportButton.classList.toggle('fv-primary', !!model.exportFrames(state.record) && !state.selection && !jobActive() && !exportStatus);
         const running = exportPreparing || ['running', 'queued'].includes(exportStatus?.state);
         if (['running', 'queued'].includes(exportStatus?.state) && exportStatus.queued) exportButton.textContent = t('Queued', '排队中');
@@ -1394,9 +1442,11 @@ export function openEditor({api, app, from = null, panel = {}, components: given
     async function discardProject({automatic = false} = {}) {
         if (state.record.id) try { await store.deleteProject(state.record.id); }
         catch (value) {
-            // The last window to leave will remove a shared empty edit. Earlier
-            // windows must still be able to leave, quietly releasing their lease.
-            if (!automatic || value?.reason !== 'project_in_use') throw value;
+            // Closing tidies an empty edit away in the background. Held back (open in another window: the last window to
+            // leave removes it; a part still being made: it is not empty after all) the edit simply stays, without a word:
+            // the user did nothing wrong and has nothing to do. Only a real failure is told.
+            if (!automatic || !DELETE_HELD.has(value?.reason)) throw value;
+            if (value.reason === 'generation_active') return;  // keep all this window knows of it
         }
         queue.reset(); forgetProject();
     }
@@ -1405,6 +1455,11 @@ export function openEditor({api, app, from = null, panel = {}, components: given
     // the same edit is deleted after all: it no longer holds.
     const DELETE_HELD = new Set(['project_in_use', 'generation_active']);
     const deleteNotices = new Map();
+    // The notice of a delete that did not happen, the same from the delete key and from closing an empty edit.
+    function deleteFailed(value, step) {
+        const words = deleteEditText(t), held = DELETE_HELD.has(value?.reason);
+        return notify(held ? words[value.reason] : words.delete_failed, EDITOR_ISSUE, failureKind('delete', {reason: deleteReason(value, step)}), null, {report: !held});
+    }
     async function deleteCurrentProject() {
         if (switching || closing) return;
         switching = true; element.inert = true; updateTop();
@@ -1429,8 +1484,7 @@ export function openEditor({api, app, from = null, panel = {}, components: given
             step = 'open';
             await replaceProject(record); menu.hidden = true; title.setAttribute('aria-expanded', 'false'); title.focus();
         } catch (value) {
-            const words = deleteEditText(t), held = DELETE_HELD.has(value?.reason);
-            const card = notify(held ? words[value.reason] : words.delete_failed, EDITOR_ISSUE, failureKind('delete', {reason: deleteReason(value, step)}), null, {report: !held});
+            const card = deleteFailed(value, step);
             if (id && card) deleteNotices.set(id, card);
         } finally { switching = false; element.inert = false; updateTop(); }
     }
@@ -2448,7 +2502,9 @@ export function openEditor({api, app, from = null, panel = {}, components: given
     const audio = createAudioIntegration({state, player, t, error, adjust, library: libraryHost, store});
     stems = createStemsIntegration({state, api, queue, store, t, error, notify, toolbar, show: job => genbar?.update(job),
         restore: () => genbar?.update(mostRecentJob ? barJob(jobStatuses.get(mostRecentJob)) : null)});
-    const recording = createEditorRecord({state, player, t, error, notify, button: recordTool, bar: element, library: {importFiles: (files, options) => actions.importFiles(files, options)}});
+    const recording = createEditorRecord({state, player, t, error, notify, button: recordTool, bar: element, library: {importFiles: (files, options) => actions.importFiles(files, options)},
+        changed: () => tracks?.refresh()});
+    actions.recordingActive = () => recording.active;
     element.insertBefore(recording.element, tracksHost);
     registerEditorShortcuts(AUDIO_SHORTCUTS, speedShortcuts);
     adjust.register('speed', createSpeedComponent({state, t, onError: error}));
@@ -2561,6 +2617,9 @@ export function openEditor({api, app, from = null, panel = {}, components: given
         if (adjust.dismiss(event)) return true;
         if (toolbarMore.dismiss(event)) return true;
         if (genbar?.dismiss(event)) return true;
+        // The creation panel's bar, when it is lent: an open tray there is a layer too (not while its quality knob is held,
+        // whose Escape only cancels the drag).
+        if (!knobHeld() && bar?.dismiss?.()) { event.preventDefault(); event.stopPropagation(); return true; }
         if (menu.hidden) return false;
         event.preventDefault(); event.stopPropagation();
         if (!menu.hidden) { menu.hidden = true; title.setAttribute('aria-expanded', 'false'); title.focus(); }
@@ -2599,11 +2658,15 @@ export function openEditor({api, app, from = null, panel = {}, components: given
     // the editor's own key handling. One Escape does one thing: it closes a popup, or stops a drag, or deselects; the
     // first to use it marks it taken for the rest of that key press, so a drag stopped by Escape adds no undo step.
     let escapeTaken = false;
+    const knobHeld = () => !!element.querySelector('.fv-effort-rail[data-dragging]');
     const tookEscape = () => { escapeTaken = true; setTimeout(() => { escapeTaken = false; }, 0); };
     listen('cancel', event => {
         if (event.target !== element) return;
         event.preventDefault();
         if (escapeTaken || topDialog() !== element) return;
+        // The view sends this cancel before the key reaches the quality knob: while the knob is held, the Escape is the
+        // knob's own cancel of the drag, and the selection stays.
+        if (knobHeld()) return;
         // A pending "replace audio" is an inner layer too: Escape ends it and keeps the selection.
         if (dismissPopup(event) || tracks?.cancelGesture() || pictureEdit.cancelDraft() || replaceMode(state).cancel()) { tookEscape(); return; }
         if (document.fullscreenElement) { tookEscape(); document.exitFullscreen().catch(() => {}); return; }
@@ -2727,7 +2790,7 @@ export function openEditor({api, app, from = null, panel = {}, components: given
                 if (!queue.dirty && emptyEdit()) {
                     try { await discardProject({automatic: true}); }
                     catch (value) {
-                        notify(deleteEditText(t)[value?.reason] || deleteEditText(t).delete_failed, EDITOR_ISSUE, failureKind('delete', {reason: deleteReason(value)}));
+                        deleteFailed(value);
                         closing = false; element.inert = false; closePromise = null; return false;
                     }
                 }
@@ -2808,7 +2871,7 @@ export function openEditor({api, app, from = null, panel = {}, components: given
     window.addEventListener('freevideo-view', otherView); listeners.push(() => window.removeEventListener('freevideo-view', otherView));
     function teardown() {
         if (disposed) return;
-        releaseTakes(); rememberView(); disposed = true; handle.kept = false; poster.dispose(); music.dispose(); narration.dispose(); voice.dispose(); voiceInstall.dispose(); guide?.dispose(); transportControls.dispose(); toolbarMore.dispose(); player.dispose();
+        releaseTakes(); rememberView(); disposed = true; syncUnloadGuard(); projectRowWatch?.disconnect(); handle.kept = false; poster.dispose(); music.dispose(); narration.dispose(); voice.dispose(); voiceInstall.dispose(); guide?.dispose(); transportControls.dispose(); toolbarMore.dispose(); player.dispose();
         abandonPiDrafts();
         textTools.dispose(); adjust.dispose(); notes.dispose(); pictureEdit.dispose();
         audio.dispose(); stems?.dispose(); recording.dispose(); headerFit.dispose();

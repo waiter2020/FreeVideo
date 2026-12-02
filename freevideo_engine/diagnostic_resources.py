@@ -105,7 +105,8 @@ def checkpoint_change(value):
     if value.get('source') in ('path', 'handle'):
         result['source'] = value['source']
     fields = value.get('fields', ())
-    result['fields'] = [field for field in ('st_dev', 'st_ino', 'st_size', 'st_mtime_ns', 'st_ctime_ns')
+    # content_sample: only the metadata change time moved, and the shard's header or sampled blocks no longer match.
+    result['fields'] = [field for field in ('st_dev', 'st_ino', 'st_size', 'st_mtime_ns', 'st_ctime_ns', 'content_sample')
                         if field in sequence(fields)]
     return result
 
@@ -135,6 +136,37 @@ def encoder_runtime(value):
 
 PREWARM_FAILURE_KINDS = ('cuda_error', 'worker_stop_unconfirmed', 'cancelled', 'timeout', 'gpu_oom',
                          'ram_pressure', 'unknown_worker_exit', 'code_error')
+
+
+# The Quality level a request ran at; custom is any other step plan.
+CHOICE_LEVELS = ('fast', 'light', 'medium', 'high', 'max', 'custom')
+# A shown time past this is not a time the page shows.
+CHOICE_LONGEST = 7 * 24 * 3600
+
+
+def choice(value):
+    """The level of a request and the time the page showed beside Generate: fixed words and numbers only, or None.
+
+    estimate_seconds is one time; estimate_range is the low and high of a range; estimate_parts counts the parts
+    of a video made in parts, whose shown time covers all of them.
+    """
+    value = mapping(value)
+    result = {}
+    if value.get('level') in CHOICE_LEVELS:
+        result['level'] = value['level']
+
+    def seconds(number):
+        return type(number) in (int, float) and math.isfinite(number) and 0 < number <= CHOICE_LONGEST
+
+    if seconds(value.get('estimate_seconds')):
+        result['estimate_seconds'] = round(value['estimate_seconds'])
+    shown = value.get('estimate_range')
+    if (isinstance(shown, (list, tuple)) and len(shown) == 2 and all(seconds(n) for n in shown)
+            and shown[0] <= shown[1]):
+        result['estimate_range'] = [round(shown[0]), round(shown[1])]
+    if type(value.get('estimate_parts')) is int and 1 < value['estimate_parts'] <= 64:
+        result['estimate_parts'] = value['estimate_parts']
+    return result or None
 
 
 def encoder_prewarm(value):
@@ -387,6 +419,10 @@ def weight_placement(value):
         result['host_prefetch'] = value['host_prefetch']
     for key in ('host_prefetch_disabled_reason', 'host_prefetch_shared_reason'):
         if value.get(key) in ('host_headroom', 'host_allocation_refused', 'live_host_pressure'):
+            result[key] = value[key]
+    for key, names in (('host_prefetch_shared_limit', ('commit', 'physical')),
+                       ('host_pin_limit', ('commit', 'physical', 'nonlocal'))):
+        if value.get(key) in names:
             result[key] = value[key]
     return result
 

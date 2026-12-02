@@ -25,13 +25,10 @@ export const ICON = Object.freeze({
 });
 
 const WORKING = ['running', 'queued', 'waiting', 'cancelling'];
-// The words a task was made from: the engine's own prompt when it sends one (job.prompt), else the sentence that
-// asked for it. The chat's task rows do not carry a prompt yet; the request is the stand-in until they do.
-export function promptOf(job, request = '') {
-    const own = typeof job?.prompt === 'string' ? job.prompt.trim() : '';
-    if (own) return {text: own, source: 'job'};
-    const asked = typeof request === 'string' ? request.trim() : '';
-    return {text: asked, source: asked ? 'request' : null};
+// The words a task was made from: the prompt the job itself carries (job.prompt), or none. A sentence from the
+// conversation never stands in for it: the task may not have come from that sentence.
+export function promptOf(job) {
+    return typeof job?.prompt === 'string' ? job.prompt.trim() : '';
 }
 // One word for where a task is: being made, waiting its turn, stopping, finished, did not finish or stopped.
 export function statusKey(job) {
@@ -49,16 +46,26 @@ export function statusText(job, t, fraction = null) {
 }
 
 // A time of day for today, with the day before it otherwise; nothing when the time is not known. `short` drops the
-// hour from earlier days (a list where the date is enough).
-export function localTime(value, t, now = new Date(), {short = false, language = LANGUAGE} = {}) {
+// hour from earlier days (a list where the date is enough). `inSentence` is the form that stands inside a sentence
+// ("restored up to …"): each language's own words, never a capitalised "Yesterday" in mid-sentence.
+export function localTime(value, t, now = new Date(), {short = false, language = LANGUAGE, inSentence = false} = {}) {
     const at = value instanceof Date ? value : typeof value === 'number' ? new Date(value * (value < 1e12 ? 1000 : 1)) : value ? new Date(value) : null;
     if (!at || Number.isNaN(at.getTime())) return '';
     const hm = `${String(at.getHours()).padStart(2, '0')}:${String(at.getMinutes()).padStart(2, '0')}`;
     const day = d => new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
     const days = Math.round((day(now) - day(at)) / 86400000);
     if (days === 0) return hm;
-    if (days === 1) return short ? t('Yesterday', '昨天') : t('Yesterday {hm}', '昨天 {hm}', { hm });
     const thisYear = at.getFullYear() === now.getFullYear(), year = at.getFullYear(), date = at.getDate();
+    if (inSentence) {
+        if (days === 1) return t('yesterday at {time}', '昨天 {time}', { time: hm });
+        const day = language !== 'en' && language !== 'zh-Hans'
+            ? new Intl.DateTimeFormat(language, {...(thisYear ? {} : {year: 'numeric'}), month: 'short', day: 'numeric'}).format(at)
+            : t(...(thisYear ? [`${['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'][at.getMonth()]} ${date}`, `${at.getMonth() + 1}月${date}日`]
+                : [`${['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'][at.getMonth()]} ${date}, ${year}`, `${year}年${at.getMonth() + 1}月${date}日`]));
+        // i18n-no-han
+        return t('{date} at {time}', '{date} {time}', { date: day, time: hm });
+    }
+    if (days === 1) return short ? t('Yesterday', '昨天') : t('Yesterday {hm}', '昨天 {hm}', { hm });
     // A language file's page: the date as that language writes it.
     if (language !== 'en' && language !== 'zh-Hans') return new Intl.DateTimeFormat(language, {...(thisYear ? {} : {year: 'numeric'}), month: 'short',
         ...(short && !thisYear ? {} : {day: 'numeric'}), ...(short ? {} : {hour: '2-digit', minute: '2-digit', hourCycle: 'h23'})}).format(at);
@@ -255,8 +262,7 @@ export function createSideRail(t, handlers = {}) {
         dPreview.dataset.shape = job.width > 0 && job.height > 0 && job.height > job.width * 1.1 ? 'tall' : 'wide';
         dPreview.style.setProperty('--p', String((fraction || 0) * 100));
         put(dPrompt, row.prompt || ''); dPrompt.hidden = !row.prompt;
-        dPrompt.dataset.source = row.promptSource || 'request';
-        setTip(dPrompt, {name: row.promptSource === 'job' ? t('Prompt', '提示词') : t('What you asked for', '您提出的要求')});
+        setTip(dPrompt, {name: t('Prompt', '提示词')});
         dFacts.replaceChildren(...fact(t('Kind', '类型'), job.kind === 'image' ? t('Image', '图片') : job.kind === 'production' ? t('Film', '成片') : t('Video', '视频')),
             ...fact(t('Size', '尺寸'), job.width > 0 && job.height > 0 ? `${job.width} × ${job.height}` : ''),
             ...fact(t('Length', '时长'), job.seconds > 0 ? t('{seconds} s', '{seconds} 秒', { seconds: job.seconds }) : ''),
@@ -274,7 +280,7 @@ export function createSideRail(t, handlers = {}) {
     }
 
     return {element, running, search, list, detail,
-        // rows: [{job, title, prompt, promptSource, meta, shape, thumbnailURL, fraction(), order, stoppable}]; `current`
+        // rows: [{job, title, prompt, meta, shape, thumbnailURL, fraction(), order, stoppable}]; `current`
         // is picked while the reader has not picked anything, else the newest finished task.
         update(next, {current = null} = {}) {
             rows = orderTasks(next);

@@ -88,8 +88,10 @@ def package_data_files(root):
                      or p.name == 'build-version.txt' or (p.suffix == '.txt' and 'licenses' in p.parts)))
 
 
-def matching_source(bundled, installed):
-    """Compare deployed code, ignoring the per-installation ComfyUI binding.
+def compare_source(bundled, installed):
+    """Compare deployed code, ignoring the per-installation ComfyUI binding: True when it is the same, False when a
+    file differs or is missing, None when a file could not be read (another program holding it), which says nothing
+    about the code.
 
     Read source only: neither editable metadata nor an old receipt is proof
     that the running launcher and the selected engine contain the same code.
@@ -106,7 +108,12 @@ def matching_source(bundled, installed):
                 return False
         return True
     except OSError:
-        return False
+        return None
+
+
+def matching_source(bundled, installed):
+    """The same deployed code (compare_source); code that could not be read counts as different."""
+    return compare_source(bundled, installed) is True
 
 
 def source_release(source):
@@ -442,6 +449,8 @@ class Runner:
         self.logs = Path(plain(logs or launcher_root() / 'runs'))
         self.process = self.thread = None
         self.cancelled = threading.Event()
+        # Why this launcher stopped the run: 'stop' (the Stop button) or 'exit' (closing the launcher); None otherwise.
+        self.stop_reason = None
         self.lock = threading.Lock()
 
     @property
@@ -452,10 +461,13 @@ class Runner:
         if self.busy:
             raise RuntimeError('A launcher task is already running')
         self.cancelled.clear()
+        self.stop_reason = None
         self.thread = threading.Thread(target=self._run, args=(action, Path(root), list(arguments)), daemon=True)
         self.thread.start()
 
-    def cancel(self):
+    def cancel(self, reason='stop'):
+        if not self.cancelled.is_set():
+            self.stop_reason = reason
         self.cancelled.set()
         def stop():
             with self.lock:
@@ -596,6 +608,9 @@ class Runner:
             result = dict(action=action, status='cancelled' if self.cancelled.is_set() else 'complete' if code == 0 else 'failed',
                 returncode=code, error=error, wall_seconds=time.monotonic()-started, root=str(root), log=plain(run),
                 lines=lines, failed_with=failed_with, winerror=winerror)
+            if self.cancelled.is_set():
+                # This launcher stopped it: what setup printed on the way out (its interruption) is not a failure.
+                result.update(stopped_by='launcher', stop_reason=self.stop_reason or 'stop')
             try:
                 save(run / 'status.json', result)
             except OSError as failure:

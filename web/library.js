@@ -8,6 +8,7 @@ import { savedSettings } from './result_reuse.js';
 import { listenDialogKey, topDialog } from './dialog_keys.js';
 import { isNetworkTypeError, connectionLostText } from './browser_extension.js';
 import { issueButton } from './issue_button.js';
+import { downloadSavedReport, reportToken, REPORT_GONE } from './report_issue.js';
 import { fileFailureText, responseFileReason } from './file_failure.js';
 import { userMessage } from './user_message.js';
 import { applyTasks, toggledTask } from './task_groups.js';
@@ -21,7 +22,10 @@ import { hasPictureThumbnail, mediaQueue, pictureThumbnailURL, watchCards } from
 import { zoomable } from './picture_zoom.js';
 import { createUpscaleOffer, upscaleChoices, admittedFrames as admittedUpscaleFrames, upscaleTimes as readUpscaleTimes, UPSCALE_QUEUED, UPSCALE_FAILED } from './upscale_offer.js';
 import { LANGUAGE } from './i18n.js';
+import { enlarged, toggleEnlarge } from './video_enlarge.js';
 import { castAvailable, saveAsCharacter } from './cast_from_image.js';
+import { SAMPLING_EFFORTS, FAST_EFFORT, effortName } from './sampling_effort.js';
+import { IMAGE_MODELS } from './image_view_models.js';
 import { editsText, keptSummary } from './library_kept.js';
 
 const style = document.createElement('link');
@@ -77,6 +81,11 @@ const line = name => {
 let opened;
 // Leaving the room keeps it (closed, with its state, its stage and its scroll); opening again shows it as it was.
 let parked = null;
+// Why the server kept a creation: these the user can settle (other files in its folder, an edit or a continuation that
+// uses it, a run that holds it), so no report key; every other reason (no permission, not saved, edits unreadable)
+// gets one, whether one creation or several were deleted.
+const USER_SETTLES = ['foreign-files', 'editor-in-use', 'continuation-in-use', 'in-use'];
+const reportable = reason => !USER_SETTLES.includes(reason);
 const CACHE_KEY = 'freevideo.library.cache';
 // A picture's thumbnail: made once here from the picture (about 320 px wide, WebP) and kept in Cache Storage under its
 // file name (the engine never reuses a name), with the picture's own size; later openings and reloads use it at once.
@@ -288,6 +297,66 @@ export function videoTimestamp(row, t, language = LANGUAGE) {
     return value.toLocaleString('en-US', {month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', hour12: true});
 }
 
+// The levels by the names a saved video's settings use (comfy_library.run_settings, from tiers).
+const SAVED_LEVELS = Object.freeze({light: 'Light', medium: 'Medium', high: 'High', max: 'Max'});
+
+// A saved video's quality level as the level control names it; '' when its settings name none. A preview's second pass
+// that ran at another level than the one asked names the level it ran at, as coming from a preview.
+export function runLevelText(settings, t) {
+    const level = settings?.level;
+    const tier = level === 'fast' ? FAST_EFFORT : SAMPLING_EFFORTS.find(item => item.name === SAVED_LEVELS[level]);
+    if (!tier) return '';
+    const name = effortName(t, tier);
+    return settings.preview_first ? t('{level} (Preview first)', '{level}（先出预览）', {level: name}) : name;
+}
+
+// The settings a work was made with, as [label, words] lines in the order the info shows them: a picture's model (the
+// name the model picker uses), then the quality level, seed, LoRAs (name and strength) and the sampling steps, these
+// last only where they are not a level's own. What a work did not keep is left out. `facts` are a picture's own (the
+// image view keeps them with the picture); a video's come with its row (row.settings).
+export function runSettingsLines(row, t, facts = null) {
+    const lines = [];
+    if (row?.kind === 'image') {
+        const model = IMAGE_MODELS.find(item => item.id === facts?.model)?.name;
+        if (model) lines.push([t('Model', '模型'), model]);
+        const seed = Number(facts?.seed);
+        if (Number.isSafeInteger(seed) && seed >= 0) lines.push([t('Seed', '种子'), String(seed)]);
+        return lines;
+    }
+    const settings = row?.settings || {};
+    const level = runLevelText(settings, t);
+    if (level) lines.push([t('Quality level', '质量档位'), level, !!settings.preview_first]);
+    if (Number.isSafeInteger(settings.seed) && settings.seed >= 0) lines.push([t('Seed', '种子'), String(settings.seed)]);
+    const loras = (Array.isArray(settings.loras) ? settings.loras : []).filter(item => typeof item?.name === 'string' && item.name && Number.isFinite(item.strength));
+    if (loras.length) lines.push(['LoRA', loras.map(item => `${item.name} ${item.strength}`).join(t(', ', '、'))]);
+    if (Number.isInteger(settings.steps) && settings.steps > 0) lines.push([t('Sampling steps', '采样步数'), String(settings.steps)]);
+    return lines;
+}
+
+// The words in brackets at the end of a value ("Light (Preview first)") stay one piece: an inline block, placed whole on the
+// next line where the line has no room for it, and never wider than the line (max-width), so it can still wrap inside.
+export function holdNote(element) {
+    const text = element?.lastChild;
+    if (!text || text.nodeType !== 3 || !/[)）]$/.test(text.data)) return element;
+    const at = Math.max(text.data.lastIndexOf(' (') + 1, text.data.lastIndexOf('（'));
+    if (at <= 0) return element;
+    const note = document.createElement('span'); note.className = 'fv-hold-note';
+    note.style.display = 'inline-block'; note.style.maxWidth = '100%';
+    note.textContent = text.data.slice(at); text.data = text.data.slice(0, at);
+    element.append(note);
+    return element;
+}
+
+// Compare's lines under the size (runSettingsLines): the model where a picture is compared, the quality level and the
+// seed, as [label, first, second]. A side that did not keep one shows —; a line neither kept is left out.
+export function compareSettingRows(a, b, t, factsOf = () => null) {
+    const made = row => Object.fromEntries(runSettingsLines(row, t, factsOf(row)));
+    const first = made(a), second = made(b), model = t('Model', '模型');
+    return [model, t('Quality level', '质量档位'), t('Seed', '种子')]
+        .filter(name => name !== model || a.kind === 'image' || b.kind === 'image')
+        .filter(name => first[name] || second[name]).map(name => [name, first[name] || '—', second[name] || '—']);
+}
+
 export function videoDimensions(row, t = null) {
     const g = row.geometry || {}, parts = [];
     // A preview's file is its first pass; geometry names the finished size.
@@ -352,11 +421,12 @@ async function workflowBackfill(collection, t, before = null) {
 }
 
 // The details' player: the big Play in the middle while it is stopped, and the shared play bar (glass/player_bar.js) over
-// the bottom of the picture, with volume and speed.
+// the bottom of the picture, with volume, speed and the key that fills the window.
 function playerControls(video, t) {
     const big = button('', () => { video.play().catch(() => {}); }, 'fv-library-player-big'); big.append(line('play'));
     big.setAttribute('aria-label', t('Play', '播放')); tip(big, t('Play', '播放'), t('Play the video', '播放视频'), 'Space');
-    const handle = attachPlayerBar(video, document.createDocumentFragment(), {t, click: true, volume: true, speed: true});
+    const handle = attachPlayerBar(video, document.createDocumentFragment(), {t, click: true, volume: true, speed: true,
+        full: {shown: () => enlarged(video), toggle: key => toggleEnlarge(video, {t, opener: key})}});
     handle.element.classList.add('fv-library-player', 'fv-player-on-dark');
     const sync = () => { big.hidden = !(video.paused || video.ended); };
     for (const type of ['play', 'pause', 'ended']) video.addEventListener(type, sync);
@@ -611,8 +681,14 @@ export function openLibrary(t, options = {}) {
     stats.setAttribute('aria-label', t('Generation statistics', '生成统计'));
     const budget = el('div', '', 'fv-budget'), sound = el('div', '', 'fv-budget');
     const run = el('details', null, 'fv-library-run'); run.hidden = true;
-    const runSummary = el('summary', t('Run details', '运行详情')); run.append(runSummary, stats, budget, sound);
-    tip(runSummary, t('Run details', '运行详情'), t('Time and memory this generation used', '这次生成的用时和内存'));
+    // What the work was made with first (runSettingsLines), then the time and memory the run took.
+    const runSettings = el('div', null, 'fv-library-run-settings'); runSettings.hidden = true;
+    const runSummary = el('summary', t('Run details', '运行详情')); run.append(runSummary, runSettings, stats, budget, sound);
+    tip(runSummary, t('Run details', '运行详情'), t('Settings, time and memory this generation used', '这次生成的设置、用时和内存'));
+    const paintSettings = (row, facts = null) => {
+        runSettings.replaceChildren(...runSettingsLines(row, t, facts).map(([label, value, held]) => { const line = el('p', `${label}${t(': ', '：')}${value}`, 'fv-library-run-setting'); return held ? holdNote(line) : line; }));
+        runSettings.hidden = !runSettings.childElementCount;
+    };
     const links = el('div', null, 'fv-result-links');
     const notice = el('p', '', 'fv-library-message fv-library-notice'); notice.setAttribute('role', 'status');
     const promptBox = el('div', null, 'fv-library-prompt'); promptBox.hidden = true;
@@ -747,16 +823,16 @@ export function openLibrary(t, options = {}) {
     }
     function clearDetail() {
         releasePlayer(); selected = null; frame.replaceChildren(); links.replaceChildren(); tagRow.replaceChildren(); date.textContent = geometry.textContent = '';
-        stats.hidden = true; stats.replaceChildren(); budget.textContent = ''; sound.textContent = ''; run.hidden = true; detail.dataset.empty = 'true';
+        stats.hidden = true; stats.replaceChildren(); runSettings.hidden = true; runSettings.replaceChildren(); budget.textContent = ''; sound.textContent = ''; run.hidden = true; detail.dataset.empty = 'true';
     }
     function mountPlayer(row) {
         releasePlayer(); frame.replaceChildren();
         // The picture's own box, so a preview's badge sits on its corner.
         const media = el('div', null, 'fv-library-media');
-        // Where the window has no room for the stage, View large shows the video or picture over the whole screen.
-        const big = button('', () => { if (drawer.matches || narrow.matches) frame.querySelector('video, img')?.requestFullscreen?.()?.catch?.(() => {}); else openViewer(selected); }, 'fv-library-enlarge'); big.append(line('expand'));
-        big.setAttribute('aria-label', t('View large', '查看大图')); tip(big, t('View large', '查看大图'), t('Open it over the whole window', '铺满窗口查看'), 'Space');
         if (row.kind === 'image') {
+            // Where the window has no room for the stage, View large shows the picture over the whole screen.
+            const big = button('', () => { if (drawer.matches || narrow.matches) frame.querySelector('img')?.requestFullscreen?.()?.catch?.(() => {}); else openViewer(selected); }, 'fv-library-enlarge'); big.append(line('expand'));
+            big.setAttribute('aria-label', t('View large', '查看大图')); tip(big, t('View large', '查看大图'), t('Open it over the whole window', '铺满窗口查看'), 'Space');
             const picture = el('img'); picture.alt = ''; picture.decoding = 'async'; picture.src = pictureURL(row);
             mediaQueue().open(pictureURL(row), picture);
             picture.onload = () => {
@@ -773,7 +849,9 @@ export function openLibrary(t, options = {}) {
         player.src = view(row.video); mediaQueue().open(view(row.video), player);
         const g = row.geometry || {};
         if (g.width > 0 && g.height > 0) frame.style.setProperty('--fv-ratio', String(g.width / g.height));
-        media.append(player, ...playerControls(player, t), big);
+        // A video fills the window from its play bar's key; View large stays for a picture (Space, the menu and a double
+        // click still open the viewer).
+        media.append(player, ...playerControls(player, t));
         if (row.preview) media.append(previewBadge(row, t));
         frame.append(media);
         player.addEventListener('error', event => {
@@ -869,7 +947,11 @@ export function openLibrary(t, options = {}) {
             if (changed) mountPlayer(row);
             links.dataset.favorite = String(!!row.favorite);
             date.textContent = workName(row); geometry.textContent = row.kind === 'image' ? pictureDimensions(row) : dimensions(row);
+            // A work that keeps its run's report offers it here too, under the same name as in Create; one without it
+            // (imported, merged, made before reports were kept) shows no report key.
+            const report = reportToken(row.report_id);
             links.replaceChildren(row.kind === 'image' ? pictureActions(row) : resultActions(row, t, {
+                diagnostic: report ? () => downloadSavedReport(report, path => api.fetchApi(path)) : null,
                 extend: extendSaved,
                 reuse: row.preview ? null : reuseNow(),
                 secondPass: row.preview && secondPassRunner() ? () => secondPass(row) : null,
@@ -884,16 +966,18 @@ export function openLibrary(t, options = {}) {
         showPrompt(row);
         if (row.kind === 'image') {
             // A picture's time, as the image view shows it; kept only for pictures made in this browser.
-            const seconds = Number(pictureFacts.get(row.file)?.seconds);
+            const facts = pictureFacts.get(row.file), seconds = Number(facts?.seconds);
+            paintSettings(row, facts);
             stats.replaceChildren();
             if (seconds > 0) { const item = el('div', null, 'fv-stat'); item.append(el('strong', t('{seconds} s', '{seconds} 秒', { seconds })), el('span', t('Time', '用时'))); stats.append(item); }
-            stats.hidden = !stats.childElementCount; budget.textContent = ''; sound.textContent = ''; run.hidden = stats.hidden;
+            stats.hidden = !stats.childElementCount; budget.textContent = ''; sound.textContent = ''; run.hidden = stats.hidden && runSettings.hidden;
             if (reveal) dialog.dataset.detail = 'true'; return;
         }
         // These are the saved generation's measurements, including when the
         // same MP4 has since been reused. Never substitute the active request.
         const measured = value => Number.isFinite(value) && value >= 0;
         const number = (value, scale, unit) => measured(value) ? `${(value / scale).toFixed(1)} ${unit}` : '—';
+        paintSettings(row);
         stats.replaceChildren();
         for (const [label, value, scale, unit] of [
             [t('Generation', '生成用时'), row.sample_seconds, 1, t('s', '秒')],
@@ -911,7 +995,7 @@ export function openLibrary(t, options = {}) {
         // Sound that could not be kept as it was: what it is stored as, and that the original stays.
         const stored = row.original_audio?.stored_as;
         sound.textContent = typeof stored === 'string' && stored ? `${t('Sound', '声音')} ${stored} · ${t('original kept', '原声已保留')}` : '';
-        run.hidden = stats.hidden && !budget.textContent && !sound.textContent;
+        run.hidden = runSettings.hidden && stats.hidden && !budget.textContent && !sound.textContent;
         if (reveal) dialog.dataset.detail = 'true';
     }
     // Continue a video into a longer one: the editor opens on it and the room closes.
@@ -930,12 +1014,13 @@ export function openLibrary(t, options = {}) {
         }
         catch (error) { fault(notice, userMessage(error, t, t('Could not open the editor. Try again.', '无法打开剪辑，请重试。')), ['Extend video', '延长视频'], null, error); }
     }
-    // Fill the creation panel with a video's prompt, size, length and seed, then go back to it.
+    // Fill the creation panel with a video's prompt, media, size, length and seed, then go back to it.
     async function reuseSaved(row) {
         const saved = await savedSettings(api, row);
         if (disposed) return;
         if (!saved) { say(t('This video kept no prompt to reuse.', '这条视频没有保存可复用的提示词。'), true); return; }
-        try { reuseNow().apply(saved); if (reuse) closeDialog(dialog); } catch { say(t('Could not fill in the settings. Try again.', '未能填入设置，请重试。'), true); }
+        // The library closes first: the panel's receipt (with its Undo) shows in the panel, not in this closing dialog.
+        try { const target = reuseNow(); if (reuse) closeDialog(dialog); (target.fill ?? target.apply)(saved); } catch { say(t('Could not fill in the settings. Try again.', '未能填入设置，请重试。'), true); }
     }
     // A cover with other videos folded under it is named "N results" by the fold (task_groups.js); names loading later keep that.
     const foldedCover = card => card.classList.contains('fv-task-head') && card.hasAttribute('aria-expanded');
@@ -1001,7 +1086,7 @@ export function openLibrary(t, options = {}) {
         if (result.removed.has(key)) { notice.textContent = ''; return; }
         const skipped = result.skipped.find(item => item.id === row.id);
         throw Object.assign(new Error(skipped ? refusal(skipped.reason, skipped.kept || []) : result.why || t('Could not delete this creation.', '无法删除这条作品。')), {
-            reportable: skipped ? !['foreign-files', 'editor-in-use', 'continuation-in-use', 'in-use'].includes(skipped.reason) : !result.why,
+            reportable: skipped ? reportable(skipped.reason) : !result.why,
         });
     }
     // --- Selecting several creations ---
@@ -1710,7 +1795,14 @@ export function openLibrary(t, options = {}) {
         const zips = payloads.length > 1 ? t(' in {count} zip files', '，分成 {count} 个压缩包', { count: payloads.length }) : '';
         const missing = left > 0 ? t(', {left} could not be read', '，其中 {left} 个无法读取', { left }) : '';
         say((count === 1 ? t('Downloading 1 creation', '正在下载 1 个作品') : t('Downloading {count} creations', '正在下载 {count} 个作品', { count })) + zips + missing, left > 0);
-        try { await postZips(api, payloads, {alive: () => !disposed}); }
+        // An answer that is not the file lands in the form's hidden frame; it is said here, not lost there.
+        const onFailure = code => {
+            if (disposed) return;
+            if (code === 'page_session_required' && globalThis.__freevideoProofExpired) globalThis.__freevideoProofExpired();
+            else say(code === 'request_too_large' ? t('Too many creations for one download. Download them in smaller groups.', '一次下载的作品太多，请分几次下载。')
+                : t('Could not start the download. Try again.', '无法开始下载，请重试。'), true);
+        };
+        try { await postZips(api, payloads, {alive: () => !disposed, onFailure}); }
         catch { say(t('Could not start the download. Try again.', '无法开始下载，请重试。'), true); }
     }
     async function favoritePicked() {
@@ -1760,6 +1852,12 @@ export function openLibrary(t, options = {}) {
             notes.splice(1, 0, open);
         }
         if (undoFailure) notes.push(issueButton(t, () => ({where: ['Delete or restore creations', '删除或恢复作品'], message: undoFailure})));
+        else if (undoNote && keptReport?.text === undoNote) {
+            const {text, reasons} = keptReport;
+            // The reasons travel as fixed codes in the report's summary: one per creation kept for a reason the user
+            // cannot settle (those kept because they are in use are not reported).
+            notes.push(issueButton(t, () => ({where: ['Delete or restore creations', '删除或恢复作品'], message: text, facts: {kept_reasons: reasons.join(',')}})));
+        }
         const settle = () => { if (undoRows().length || pictureBin.list().length) { showUndo(); return; } undoNote = null; undoFailure = ''; undoBar.replaceChildren(); undoBar.classList.remove(NOTED); undoBar.hidden = true; };
         // A line that can run to a second line (why some were kept) gets the selection bar's corners (library.css).
         undoBar.replaceChildren(); undoBar.classList.toggle(NOTED, notes.some(node => node.classList?.contains('fv-library-skipped'))); undoBar.hidden = !deletedCount && !notes.length;
@@ -1858,10 +1956,17 @@ export function openLibrary(t, options = {}) {
     // What a delete kept: one creation asked for alone says why in full (and which edit uses it, with Open edit);
     // several say how many stayed and why (the line already says how many went), and those stay selected.
     let keptOpen = null;
+    // The reasons, in the note keptNote last wrote, that the user cannot settle (a report key follows that note).
+    let keptReport = null;
     const stamp = value => videoTimestamp({created_at: value}, t);
     function keptNote(asked, skipped) {
-        keptOpen = null;
+        keptOpen = null; keptReport = null;
         if (!skipped.length) return null;
+        const note = keptText(asked, skipped), reasons = skipped.map(row => row.reason).filter(reportable);
+        if (note && reasons.length) keptReport = {text: note, reasons};
+        return note;
+    }
+    function keptText(asked, skipped) {
         if (asked === 1) {
             const row = skipped[0], said = row.reason === 'editor-in-use' ? editsText(t, row.edits, stamp) : null;
             if (said) { keptOpen = said; return said.text; }
@@ -2248,7 +2353,24 @@ export function openLibrary(t, options = {}) {
             ? viewerAction(t('Run second pass', '继续二采'), t('Finish the full-resolution video', '从预览继续生成全分辨率视频'), icon('reuse'), () => { closeViewer(); secondPass(row); })
             : viewerAction(t('Reuse settings', '复用设置'), row.preview ? t('A first-pass preview: finish it first', '这是一采预览，先继续二采') : t('Fill the creation panel with these settings', '把这次的设置填回创作面板'), icon('reuse'), () => { closeViewer(); reuseSaved(row); });
         if (row.preview && !secondPassRunner()) again.disabled = true;
-        foot.append(download, extendButton, again, more);
+        foot.append(download);
+        // The work's own report, written out after Download as in the details and in Create, when the work kept one.
+        const kept = reportToken(row.report_id);
+        if (kept) {
+            const label = t('Download report', '下载报告');
+            const report = viewerAction(label, t('Hardware, settings and timings, to send us', '硬件、设置和耗时，可发给我们'), icon('report'), async () => {
+                const text = report.lastElementChild;
+                report.disabled = true; text.textContent = t('Preparing…', '正在整理…');
+                let gone = false;
+                // As the details' key says it: a report the service no longer keeps stays off; any other failure can be retried.
+                try { await downloadSavedReport(kept, path => api.fetchApi(path)); text.textContent = label; }
+                catch (error) { gone = Boolean(error?.gone); text.textContent = gone ? t(...REPORT_GONE) : t('Report unavailable · retry', '报告暂不可用 · 重试'); }
+                finally { report.disabled = gone; }
+            });
+            report.classList.add('fv-library-viewer-report');
+            foot.append(report);
+        }
+        foot.append(extendButton, again, more);
         return foot;
     }
     function viewerMenu(row, key, anchorNode) {
@@ -2438,12 +2560,29 @@ export function openLibrary(t, options = {}) {
         const label = el('div', null, 'fv-library-viewer-label'); label.append(el('strong', t('Compare', '对比')));
         top.append(modes, swap, playBoth, label, close);
         const facts = el('table', null, 'fv-library-compare-facts');
+        // Its roles are written out: on a phone the rows are laid out as grids (library.css), which would otherwise drop them.
+        facts.setAttribute('role', 'table');
+        const settingRows = compareSettingRows(a, b, t, row => row.kind === 'image' ? pictureFacts.get(row.file) : null);
         const rowsOf = [
             [t('Size', '尺寸'), a.kind === 'image' ? pictureDimensions(a) : dimensions(a), b.kind === 'image' ? pictureDimensions(b) : dimensions(b)],
+            ...settingRows,
             [t('Prompt', '提示词'), snippet(prompts.get(a.id)) || '—', snippet(prompts.get(b.id)) || '—']];
         for (const [name, x, y] of rowsOf) {
             const tr = el('tr'); if (x !== y) tr.dataset.differs = 'true';
-            tr.append(el('th', name), el('td', x), el('td', y)); facts.append(tr);
+            // A level from a preview keeps its words in brackets together (holdNote).
+            // A seed stays one number on one line; the size keeps each piece ("1024 × 576", "2.3 s") whole and may break
+            // only after a "·". The width they need is taken from the labels, which take more lines.
+            const cell = text => {
+                if (name === t('Quality level', '质量档位')) return holdNote(el('td', text));
+                if (name === t('Seed', '种子')) return el('td', text, 'fv-library-compare-whole');
+                if (name !== t('Size', '尺寸')) return el('td', text);
+                const td = el('td'), pieces = String(text).split(' · ');
+                pieces.forEach((piece, index) => { if (index) td.append(' '); td.append(el('span', piece + (index < pieces.length - 1 ? ' ·' : ''), 'fv-library-compare-whole')); });
+                return td;
+            };
+            const head = el('th', name); head.scope = 'row'; head.setAttribute('role', 'rowheader'); tr.setAttribute('role', 'row');
+            const first = cell(x), second = cell(y); for (const td of [first, second]) td.setAttribute('role', 'cell');
+            tr.append(head, first, second); facts.append(tr);
         }
         stage.onclick = event => { if (event.target === stage) closeViewer(); };
         viewer.append(stage, facts, top); viewer.hidden = false; dialog.dataset.viewing = 'true';

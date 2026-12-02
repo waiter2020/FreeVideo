@@ -313,6 +313,14 @@ def create_ui(session, *, show=True, instance=None):
         def useDisk(self, folder):
             self.invoke(session.use_disk, folder)
 
+        @Slot(str)
+        def skipModelFolder(self, folder):
+            self.invoke(session.skip_model_folder, folder)
+
+        @Slot(str)
+        def manageModelFolder(self, folder):
+            self.invoke(session.manage_model_folder, folder)
+
         @Slot(bool)
         def cleanupDownloads(self, remove=False):
             self.invoke(session.cleanup_downloads, remove)
@@ -480,14 +488,14 @@ def create_ui(session, *, show=True, instance=None):
 
         def openReport(self, error, title):
             from . import __version__
-            from .launcher_issue import adapter_line, environment_line, issue_url, machine_hardware, product_version, update_report_lines
+            from .launcher_issue import adapter_line, cuda_lines, environment_line, issue_url, machine_hardware, product_version, update_report_lines
             from .windows_ux import open_browser
             # The release (0.4.x) is named, not the build number; only fields that carry no path or user name travel.
             version = session.installed_product_version() or product_version(__version__)
             engine = session.installation_engine()
             url = issue_url(error, version, title, zh=session.chinese(),
                             environment=environment_line(version, machine_hardware(engine) if engine else {}),
-                            diagnostics=[adapter_line()] + update_report_lines(title))
+                            diagnostics=[adapter_line(), *cuda_lines(error)] + update_report_lines(title))
             self.invoke(open_browser, url)
 
         @Slot()
@@ -662,12 +670,13 @@ def create_ui(session, *, show=True, instance=None):
             if window.property('closePending') or window.property('closeChoice'):
                 self.show_window()
 
-    from .model_guidance import cloud_models
+    from .model_guidance import cloud_models, runtime_links
     engine = QQmlApplicationEngine()
     bridge = Bridge()
     engine.rootContext().setContextProperty('backend', bridge)
     engine.rootContext().setContextProperty('initialState', bridge.value)
     engine.rootContext().setContextProperty('cloudLinks', cloud_models())
+    engine.rootContext().setContextProperty('runtimeLinks', runtime_links())
     engine.rootContext().setContextProperty('theme', theme())
     engine.rootContext().setContextProperty('multimedia', multimedia_available())
     engine.load(QUrl.fromLocalFile(str(Path(__file__).parent / 'launcher/Main.qml')))
@@ -766,6 +775,9 @@ def smoke_test(app, engine, window, bridge, destination):
         build = current_build()
         if getattr(sys, 'frozen', False) and build is None:
             raise ValueError('Packaged launcher update identity is missing')
+        if getattr(sys, 'frozen', False) and os.name == 'nt':
+            from .frozen_checks import self_start
+            payload['self_start'] = self_start()
         events = queue.Queue()
         runner = LauncherRunner(session.source, events, destination / 'help')
         runner.start('help', destination / 'engine', ['--help'])
