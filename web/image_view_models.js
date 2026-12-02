@@ -11,7 +11,30 @@ export const IMAGE_MODELS = Object.freeze([
     {id: 'qwen-image-2.1-turbo', name: 'Qwen-Image 2.1', short: 'Qwen-Image 2.1'},
     {id: 'moss-image-sft', name: 'MOSS-Image', short: 'MOSS-Image'},
 ]);
+export const CLOUD_IMAGE_MODELS = Object.freeze([
+    {id: 'grok-oauth', name: 'Grok Imagine', short: 'Grok', cloud: true},
+    {id: 'xai-api', name: 'Grok Imagine 2.0 · xAI API', short: 'xAI API', cloud: true},
+]);
+export const KNOWN_IMAGE_MODELS = Object.freeze([...IMAGE_MODELS, ...CLOUD_IMAGE_MODELS]);
+export const CLOUD_IMAGE_SETTINGS_ID = 'fv-cloud-image-settings';
 export const IMAGE_MODEL_CHANGED = 'freevideo-image-model-changed';
+
+export function cloudImageRows(info) {
+    const entries = Array.isArray(info?.cloud_models) ? info.cloud_models : [];
+    return CLOUD_IMAGE_MODELS.flatMap(model => {
+        return entries.some(entry => entry.id === model.id) ? [{...model, group: t('Cloud', '云端')}] : [];
+    });
+}
+
+export function cloudImageStatus(row) {
+    switch (row?.auth_state) {
+    case 'ready': return row.id === 'xai-api' ? t('Key set for this session', '已为本次会话设置密钥') : t('Connected', '已连接');
+    case 'signing_in': return t('Waiting for Grok sign-in…', '正在等待 Grok 登录…');
+    case 'login_required': return t('Sign in to Grok', '请登录 Grok');
+    default: return row?.ready ? t('Connected', '已连接') : row?.id === 'xai-api'
+        ? t('An API key is required', '需要 API 密钥') : t('Check the Grok connection', '请检查 Grok 连接');
+    }
+}
 
 export function imagePackageRows(info) {
     const entries = Array.isArray(info?.image_packages) ? info.image_packages : [];
@@ -25,6 +48,10 @@ export function imagePackageRows(info) {
 }
 
 export function imagePackageState(info, id, entry) {
+    if (entry?.cloud) {
+        const row = info?.cloud_models?.find(item => item.id === id) || {id};
+        return {state: row?.ready ? 'ready' : 'configure', cloud: true, row};
+    }
     const family = modelState(info, id);
     if (!entry?.packageId || family.state === 'checking' || family.state === 'unavailable') return family;
     const row = info.image_packages?.find(item => item.id === entry.packageId && item.family === id);
@@ -85,6 +112,7 @@ export function downloadText(state) {
     return t('Download needed · {total} GB', '需下载 · {total} GB', { total: gb(state.total) });
 }
 export function statusLine(state) {
+    if (state.cloud) return cloudImageStatus(state.row);
     switch (state.state) {
     case 'ready': return t('Installed', '已安装');
     case 'downloading': return state.paused ? t('Paused', '已暂停') : state.verifying ? verifyText(state) : `${Math.floor(state.fraction * 100)}%`;
@@ -99,6 +127,10 @@ const ICON_OF = {ready: 'check', failed: 'warn', downloading: 'down', unavailabl
 const gbOf = state => state.total ? (state.total / 1e9).toFixed(1) : '';
 const displayName = (model, state) => model?.packageId ? model.name : (state.row?.profile?.label || model.name);
 function useOf(model, state) {
+    if (model.cloud) {
+        if (!state.row?.ready) return cloudImageStatus(state.row);
+        return model.id === 'grok-oauth' ? t('Uses your Grok plan', '使用你的 Grok 套餐额度') : t('Billed to your xAI API account', '按 xAI API 账户计费');
+    }
     const shared = model.id !== 'moss-image-sft';
     const size = state.total ? shared ? t('about {size} GB, files shared with video are not downloaded again', '约 {size} GB，和视频共用的文件不重复下载', { size: gbOf(state) })
         : t('about {size} GB', '约 {size} GB', { size: gbOf(state) }) : '';
@@ -115,7 +147,7 @@ function useOf(model, state) {
         checking: t('Asking the engine', '正在询问引擎'),
     }[state.state];
 }
-const actionOf = state => state.locked ? '' : state.state === 'missing' ? (state.resume ? t('Resume', '继续') : t('Install', '安装')) : state.state === 'failed' ? t('Retry', '重试') : state.state === 'downloading' && state.paused ? t('Continue download', '继续下载') : state.state === 'downloading' && !state.verifying ? t('Pause', '暂停') : '';
+const actionOf = state => state.state === 'configure' ? t('Set up', '去设置') : state.locked ? '' : state.state === 'missing' ? (state.resume ? t('Resume', '继续') : t('Install', '安装')) : state.state === 'failed' ? t('Retry', '重试') : state.state === 'downloading' && state.paused ? t('Continue download', '继续下载') : state.state === 'downloading' && !state.verifying ? t('Pause', '暂停') : '';
 
 // The picker: one row for the chosen model; the list opens below it (above when there is no room), takes the
 // arrow keys, Home, End, Enter and Escape, and scrolls when there are more models than fit.
@@ -196,7 +228,7 @@ export function modelPicker({host, onPick, onInstall, onPause, models = IMAGE_MO
         status.hidden = state.state === 'ready' || state.state === 'checking';
         tip(trigger, t('Model', '模型'), t('{name}: {state}. You can also choose another model.', '{name}：{state}。也可以换用其他模型。', { name: label, state: describe(model, state) }));
         const act = actionLabel(state); action.hidden = !act; action.replaceChildren(el('span', 'fv-iv-btn-label', act));
-        if (act) tip(action, state.paused ? t('Continue download', '继续下载') : state.state === 'downloading' ? t('Pause download', '暂停下载') : state.state === 'failed' ? t('Retry download', '重新下载') : t('Install {short}', '安装 {short}', { short: model.short }),
+        if (act) tip(action, state.cloud ? act : state.paused ? t('Continue download', '继续下载') : state.state === 'downloading' ? t('Pause download', '暂停下载') : state.state === 'failed' ? t('Retry download', '重新下载') : t('Install {short}', '安装 {short}', { short: model.short }),
             state.paused ? continueUse() : describe(model, state));
         bar.hidden = state.state !== 'downloading'; bar.style.setProperty('--p', String(state.fraction || 0));
         if (!list.hidden) {

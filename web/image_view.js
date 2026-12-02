@@ -27,7 +27,7 @@ import { createPreviewScene } from './preview_scene.js?v=20261115-still';
 import { jobs, ACTIVE, IMAGE_BUSY } from './task_store.js';
 import { confirmStop, startJobSources } from './task_float.js';
 import { el, icon, t, cn, tip, button, section, readStore, writeStore, mod } from './image_view_ui.js';
-import { IMAGE_MODELS, IMAGE_MODEL_CHANGED, imagePackageRows, imagePackageState, modelPicker, modelState,
+import { KNOWN_IMAGE_MODELS, IMAGE_MODELS, IMAGE_MODEL_CHANGED, cloudImageRows, cloudImageStatus, imagePackageRows, imagePackageState, modelPicker, modelState,
     preferredImagePackage, verifyText, pausedText } from './image_view_models.js';
 import { RANGES, RATIOS, areaRange, estimateSeconds, machineLimit, presetAt, ratioValue, sizePicker, sizeFor, sizeText, megapixels } from './image_view_size.js';
 import { createMetaStore, createTrash, filterCounts, filterRows, groupRows, historyPanel, sessionPrompts } from './image_view_history.js';
@@ -48,12 +48,14 @@ import { fieldNote } from './field_note.js';
 import { createPanelShell } from './panel_shell.js';
 import { copyText } from './clipboard_text.js';
 import { pageLang } from './i18n_tables.js';
+import { skinSelect } from './fv_select.js';
 
 export { IMAGE_MODELS, RATIOS };
 for (const name of ['./image_view.css']) {
     const css = document.createElement('link'); css.rel = 'stylesheet'; css.href = new URL(name, import.meta.url).href; document.head.append(css);
 }
-const MODEL_KEY = 'freevideo.imageModel', PACKAGE_KEY = 'freevideo.imagePackage', SIZE_KEY = 'freevideo.imageView.size', FIT_KEY = 'freevideo.imageView.fitted', PANEL_KEY = 'freevideo.imageView.panels';
+const MODEL_KEY = 'freevideo.imageModel', PACKAGE_KEY = 'freevideo.imagePackage', CLOUD_MODEL_KEY = 'freevideo.imageView.cloudModel',
+    CLOUD_SIZE_KEY = 'freevideo.imageView.cloudSize', SIZE_KEY = 'freevideo.imageView.size', FIT_KEY = 'freevideo.imageView.fitted', PANEL_KEY = 'freevideo.imageView.panels';
 const remembered = () => { try { return localStorage.getItem(MODEL_KEY); } catch { return null; } };
 const remember = id => { try { localStorage.setItem(MODEL_KEY, id); } catch { /* the choice is only not kept */ } };
 const rememberedPackage = () => { try { return localStorage.getItem(PACKAGE_KEY); } catch { return null; } };
@@ -141,7 +143,8 @@ const SAMPLE_PROMPTS = {
     "fox": "A cute 3D clay-style illustration of a small orange fox wearing a knitted green scarf, reading a tiny book while sitting on a mossy tree stump in a miniature forest, little mushrooms and fallen autumn leaves around it, soft studio lighting, visible fingerprint texture in the clay, pastel background with gentle bokeh, playful and warm, an original character, no text."
 };
 const STAGE_WORDS = {load: ['Loading the model', '加载模型'], text: ['Reading the prompt', '读取提示词'], encode: ['Reading the references', '读取参考图'],
-    upload: ['Reading the references', '读取参考图'], sample: ['Generating', '正在生成'], decode: ['Generating', '正在生成']};
+    upload: ['Reading the references', '读取参考图'], sample: ['Generating', '正在生成'], decode: ['Generating', '正在生成'],
+    cloud: ['Generating in the cloud', '正在云端生成']};
 
 // What each finished picture was made with, kept in this browser for the works column (prompt, model, size,
 // time) and for the prompt history. The store files the picture even when this page is closed, so this listens
@@ -151,7 +154,8 @@ if (typeof window !== 'undefined') window.addEventListener('freevideo-job-done',
     const row = event.detail?.job;
     if (row?.kind !== 'image' || row.status !== 'done' || !row.result?.file) return;
     // The store keeps no text once a job has ended; the done event carries it this once (an empty one is no text).
-    const text = row.meta?.text || row.prompt || '', made = row.meta?.fitted?.width ? row.meta.fitted : {width: row.meta?.width, height: row.meta?.height};
+    const text = row.meta?.text || row.prompt || '';
+    const made = row.result.width ? row.result : row.meta?.fitted?.width ? row.meta.fitted : {width: row.meta?.width, height: row.meta?.height};
     const seconds = Math.max(1, Math.round(((row.finished_at || Date.now()) - (row.started_at || row.created_at || Date.now())) / 1000));
     // A picture made from another one (an AI edit in the picture editor) keeps where it came from, so its facts can lead back.
     const source = row.meta?.source ? {source: row.meta.source, edit: row.meta.edit || 'edit'} : {};
@@ -213,6 +217,7 @@ export function openImageView(node, {studio = null, client: given = null, poll =
     // The engine's last answer stands in until the new one arrives, so the model row never changes its words on the way in.
     let info = viewCache?.info || null, model = IMAGE_MODELS.find(m => m.id === remembered()) || IMAGE_MODELS[0];
     let localPackage = rememberedPackage(), pickerModels = imagePackageRows(info);
+    let cloudModel = readStore(CLOUD_MODEL_KEY, ''), cloudSizes = readStore(CLOUD_SIZE_KEY, {}) || {};
     // A model the engine's list (even the cached one) does not offer is never the starting point: H3 Image on a Mac.
     const offers = m => !!info?.models?.some(r => r.id === m.id && r.available !== false);
     if (info?.models && !offers(model)) model = IMAGE_MODELS.find(offers) || model;
@@ -220,6 +225,9 @@ export function openImageView(node, {studio = null, client: given = null, poll =
     if (model.packageId && !pickerModels.some(item => item.packageId === model.packageId)) pickerModels.push(model);
     if (!pickerModels.length) pickerModels = IMAGE_MODELS;
     let ratio = sizes.ratio || '1:1', area = sizes[model.id] || RANGES[model.id].presets.standard, locked = sizes.locked !== false, tier = 'standard';
+    const cachedCloud = cloudImageRows(info);
+    pickerModels = [...pickerModels, ...cachedCloud];
+    model = cachedCloud.find(item => item.id === cloudModel) || model;
     const promptOf = {};
     // The boxes a MOSS picture was made with, while this page is open (as its prompt is).
     const layoutOf = {};
@@ -248,7 +256,7 @@ export function openImageView(node, {studio = null, client: given = null, poll =
     else shownFile = rows[0]?.file || '';
     const warmer = createWarmer({getToken: async () => info?.token || ''});
     const stateOf = (item = model) => imagePackageState(info, item.id, item);
-    function warmUp(level, beside = false) { if (alive && !running && stateOf().state === 'ready') warmer.warm(model.id, level, {beside, packageId: model.packageId || ''}); }
+    function warmUp(level, beside = false) { if (alive && !running && !model.cloud && stateOf().state === 'ready') warmer.warm(model.id, level, {beside, packageId: model.packageId || ''}); }
 
     // ───── Layout ─────
     const body = el('div', 'fv-image-body fv-iv');
@@ -268,7 +276,8 @@ export function openImageView(node, {studio = null, client: given = null, poll =
     const modelBox = el('section', 'fv-iv-sec fv-iv-sec-model'); modelBox.dataset.section = 'model'; modelBox.dataset.open = 'true';
     const modelGroup = {element: modelBox, body: modelBox, meta: el('span'), open() {}, isOpen: () => true};
     const cards = modelPicker({host: dialog, models: pickerModels, readState: imagePackageState,
-        onPick: m => { chooseModel(m); }, onInstall: m => { chooseModel(m); void install(); }, onPause: m => { void pauseInstall(m.id); }});
+        onPick: m => { chooseModel(m); }, onInstall: m => { chooseModel(m); if (m.cloud) void openCloudSettings(); else void install(); },
+        onPause: m => { void pauseInstall(m.id); }});
     modelBox.append(cards.element);
 
     // Prompt: the enhancer wraps the box, as on the video page.
@@ -292,6 +301,7 @@ export function openImageView(node, {studio = null, client: given = null, poll =
     };
     const enhancer = createPromptEnhancer({node: enhancerNode, input: prompt, api, t, context: enhanceScene,
         setText: () => { render(); paintMentions(); }, issueButton, busyReason: imageWhy, discardStale: true, releaseMedia: releaseRewriteMedia,
+        canPrestart: () => !model.cloud,
         resolve: async ({references: ids, ...scene}, checkCurrent) => {
             const files = ids.map(id => references.find(r => pictureId(r.file) === id)?.file);
             if (files.some(file => !file)) throw new Error('stale');
@@ -317,7 +327,7 @@ export function openImageView(node, {studio = null, client: given = null, poll =
     let enhancerReady = false;
     // A MOSS layout is sent as boxes the engine writes into the prompt: a rewrite would rewrite them as prose and drop
     // them (the official template keeps its rewrite off with boxes), so with boxes the words go as written.
-    const enhancerOff = () => layoutActive();
+    const enhancerOff = () => model.cloud || layoutActive();
     enhancer.element.classList.add('fv-image-enhance');
     // Expand: the same quiet reading and editing panel as the studio and the editing view; it writes back live.
     const expand = createExpandButton({t, textarea: prompt, onGenerate: () => go.click(),
@@ -369,6 +379,7 @@ export function openImageView(node, {studio = null, client: given = null, poll =
 
     // Frame and size.
     const sizeGroup = section('size', {title: t('Frame & size', '画幅与尺寸'), iconName: 'size', fixed: true});
+    const sizeHeading = sizeGroup.element.querySelector('h3');
 
     // Seed: the video panel's own field and wording; empty draws a new seed for each picture, a number keeps it.
     const advGroup = section('advanced', {title: t('Advanced', '高级选项'), iconName: 'sliders', fixed: true});
@@ -392,7 +403,7 @@ export function openImageView(node, {studio = null, client: given = null, poll =
     const libGroup = section('library', {title: t('History and presets', '提示词与预设'), iconName: 'history', fixed: true});
     const library = promptLibrary({onUsePrompt: text => { enhancer.replaceDraft(text); promptGroup.open(true); prompt.focus(); },
         onApplyPreset: preset => applyPreset(preset), currentSettings: () => ({model: model.id, ratio, area, seed: seedInput.value || '', prompt: prompt.value}),
-        describe: p => [IMAGE_MODELS.find(m => m.id === p.model)?.short, p.ratio && p.ratio !== 'same' && RATIOS.includes(p.ratio) ? p.ratio : p.ratio && p.ratio !== 'same' ? t('Custom', '自定') : '', p.area ? `${megapixels(p.area)} MP` : '', p.prompt ? t('with prompt', '含提示词') : ''].filter(Boolean).join(' · ')});
+        describe: p => [KNOWN_IMAGE_MODELS.find(m => m.id === p.model)?.short, p.ratio && p.ratio !== 'same' && RATIOS.includes(p.ratio) ? p.ratio : p.ratio && p.ratio !== 'same' ? t('Custom', '自定') : '', p.area ? `${megapixels(p.area)} MP` : '', p.prompt ? t('with prompt', '含提示词') : ''].filter(Boolean).join(' · ')});
     libGroup.body.append(library.element);
 
     inputs.append(modelGroup.element, promptGroup.element, sizeGroup.element, advGroup.element, libGroup.element);
@@ -524,7 +535,7 @@ export function openImageView(node, {studio = null, client: given = null, poll =
         const row = (k, v) => { const r = el('div', 'fv-iv-info-row'); r.append(el('span', 'fv-iv-info-k', k), el('span', 'fv-iv-info-v fv-copyable', v)); return r; };
         const parts = [];
         if (text) parts.push(el('p', 'fv-iv-info-prompt fv-copyable', text));
-        const model_ = IMAGE_MODELS.find(x => x.id === m.model)?.name;
+        const model_ = KNOWN_IMAGE_MODELS.find(x => x.id === (m.model || rows.find(r => r.file === shownFile)?.model))?.name;
         if (model_) parts.push(row(t('Model', '模型'), model_));
         const w = picture.dataset.file === shownFile && picture.naturalWidth ? picture.naturalWidth : m.width, h = picture.dataset.file === shownFile && picture.naturalHeight ? picture.naturalHeight : m.height;
         if (w) parts.push(row(t('Size', '尺寸'), `${w} × ${h} · ${megapixels(w * h)} MP`));
@@ -572,7 +583,20 @@ export function openImageView(node, {studio = null, client: given = null, poll =
         if ((running && !browsing) || compare) return;
         draftPreview = frame?.width ? {width: frame.width, height: frame.height} : null; drawStage();
     }});
-    sizeGroup.body.append(sizer.element);
+    const cloudSizer = el('div', 'fv-iv-cloud-size');
+    const cloudSelect = (label, values, field) => {
+        const box = el('label'), select = el('select'); select.setAttribute('aria-label', label);
+        for (const [value, words] of values) { const option = el('option', '', words); option.value = value; select.append(option); }
+        select.addEventListener('change', () => {
+            cloudSizes = {...cloudSizes, [field]: select.value}; writeStore(CLOUD_SIZE_KEY, cloudSizes);
+            startDraft(); render();
+        });
+        box.append(el('span', '', label), skinSelect(select)); cloudSizer.append(box);
+        return {box, select};
+    };
+    const cloudFrame = cloudSelect(t('Aspect ratio', '画幅比例'), [['auto', t('Auto', '自动')], ...RATIOS.map(value => [value, value])], 'aspect');
+    const cloudPixels = cloudSelect(t('Resolution', '分辨率'), [['1k', '1K'], ['2k', '2K']], 'resolution');
+    sizeGroup.body.append(sizer.element, cloudSizer);
     // Opening "Custom size" is the user opening this group: the first-screen fit never folds it away under them.
     sizer.element.addEventListener('click', event => { if (event.target.closest?.('.fvp-custom-item')) { sizeGroup.element.dataset.pinned = 'true'; fitSoon(); } }, true);
     // The floating window keeps inside the stage here: the four corners of the window belong to the panels.
@@ -786,8 +810,12 @@ export function openImageView(node, {studio = null, client: given = null, poll =
     // Each model row says how many pictures it takes; the strip holds as many as the most generous one.
     // Until the engine answers, each model's usual reference count, so the strip has its final height from the first frame.
     const USUAL_CAPS = {'minimax-h3-image': 16, 'qwen-image-2.1-turbo': 4, 'moss-image-sft': 0};
-    function cap_(m) { if (!info?.models) return USUAL_CAPS[m.id] || 0; const n = Number(info.models.find(r => r.id === m.id)?.max_images); return Number.isInteger(n) && n > 0 ? n : 0; }
-    const most = () => Math.max(0, ...IMAGE_MODELS.map(cap_));
+    function cap_(m) {
+        if (!m.cloud && !info?.models) return USUAL_CAPS[m.id] || 0;
+        const n = Number((m.cloud ? info?.cloud_models : info?.models)?.find(row => row.id === m.id)?.max_images);
+        return Number.isInteger(n) && n > 0 ? n : 0;
+    }
+    const most = () => Math.max(0, ...pickerModels.map(cap_));
     const over = () => Math.max(0, references.length - cap_(model));
     function addFiles(files, card) {
         if (cap_(model) === 0) return;
@@ -1004,8 +1032,20 @@ export function openImageView(node, {studio = null, client: given = null, poll =
     // ───── Size ─────
     const firstRef = () => references[0]?.width ? references[0] : null;
     const shapeOf = () => ratio === 'same' ? (firstRef() || '1:1') : ratio;
-    function size() { return sizeFor(model.id, ratioValue(shapeOf()), area); }
+    const cloudAspect = () => RATIOS.includes(cloudSizes.aspect) ? cloudSizes.aspect : 'auto';
+    const cloudResolution = () => {
+        const resolutions = stateOf().row?.resolutions;
+        return resolutions?.includes(cloudSizes.resolution) ? cloudSizes.resolution : resolutions?.[0];
+    };
+    function size() {
+        if (!model.cloud) return sizeFor(model.id, ratioValue(shapeOf()), area);
+        const aspect = cloudAspect();
+        const frame = aspect === 'auto' ? firstRef() || '1:1' : aspect;
+        const side = cloudResolution() === '2k' ? 2048 : 1024;
+        return sizeFor(model.id, ratioValue(frame), side ** 2);
+    }
     function keepSize() {
+        if (model.cloud) return;
         sizes[model.id] = area; if (ratioChosen && ratio !== 'same') sizes.ratio = ratio; sizes.locked = locked;
         if (ratio !== 'same' && !RATIOS.includes(ratio)) sizes.custom = ratio;
         writeStore(SIZE_KEY, sizes);
@@ -1029,6 +1069,7 @@ export function openImageView(node, {studio = null, client: given = null, poll =
     }
     // Another model keeps the shape; a quick point stays the same quick point, any other size is kept inside the new range.
     function resolvePackage(item) {
+        if (item.cloud) return pickerModels.find(row => row.id === item.id && row.cloud) || item;
         if (item.packageId) return pickerModels.find(row => row.packageId === item.packageId) || item;
         if (item.id === model.id && stateOf().state !== 'unavailable') return model;
         const offered = pickerModels.filter(row => row.id === item.id && stateOf(row).state !== 'unavailable');
@@ -1038,6 +1079,10 @@ export function openImageView(node, {studio = null, client: given = null, poll =
         const next = resolvePackage(m);
         const unchanged = next.id === model.id && next.packageId === model.packageId;
         if (m.packageId || !unchanged) {
+            cloudModel = next.cloud ? next.id : '';
+            writeStore(CLOUD_MODEL_KEY, cloudModel);
+        }
+        if (!next.cloud && (m.packageId || !unchanged)) {
             localPackage = next.packageId || null;
             remember(next.id);
             rememberPackage(localPackage);
@@ -1045,18 +1090,20 @@ export function openImageView(node, {studio = null, client: given = null, poll =
         if (unchanged) return;
         const beforeId = model.id, at = presetAt(beforeId, area);
         const familyChanged = next.id !== beforeId;
+        if (!model.cloud && next.cloud && !running) warmer.cancel(beforeId);
         model = next;
-        if (familyChanged) {
+        if (familyChanged && !model.cloud) {
             const limits = areaRange(model.id, ratioValue(shapeOf()));
             area = at ? RANGES[model.id].presets[at] : sizes[model.id] || RANGES[model.id].presets.standard;
             area = Math.min(limits.max, Math.max(limits.min, area));
-            enhancer.invalidateDraft({showOriginal: true});
         }
+        if (familyChanged) enhancer.invalidateDraft({showOriginal: true});
         pendingGenerate = false;
         keepSize(); render(); warmUp('full');
     }
     function applyPreset(preset) {
-        const m = IMAGE_MODELS.find(x => x.id === preset.model); if (m) chooseModel(m);
+        const m = IMAGE_MODELS.find(x => x.id === preset.model) || pickerModels.find(x => x.cloud && x.id === preset.model);
+        if (m) chooseModel(m);
         if (preset.ratio) { ratio = preset.ratio; ratioChosen = true; }
         if (preset.area) area = preset.area;
         if (preset.ratio || preset.area) startDraft();
@@ -1064,10 +1111,11 @@ export function openImageView(node, {studio = null, client: given = null, poll =
         if (preset.prompt) enhancer.replaceDraft(preset.prompt);
         keepSize(); render();
     }
+    function openCloudSettings() { return openSetup({section: 'models', focusCloud: true}); }
 
     // ───── Drawing ─────
     const visible = () => filterRows(rows.filter(r => !isGone(r.file)), {filter, query, sort}, meta);
-    const labelOf = file => { const m = meta.get(file); return [IMAGE_MODELS.find(x => x.id === m?.model)?.short, m?.width ? `${m.width} × ${m.height}` : '', m?.seconds ? t('{seconds} s', '{seconds} 秒', { seconds: m.seconds }) : ''].filter(Boolean).join(' · ') || t('Image', '图片'); };
+    const labelOf = file => { const m = meta.get(file); return [KNOWN_IMAGE_MODELS.find(x => x.id === (m?.model || rows.find(r => r.file === file)?.model))?.short, m?.width ? `${m.width} × ${m.height}` : '', m?.seconds ? t('{seconds} s', '{seconds} 秒', { seconds: m.seconds }) : ''].filter(Boolean).join(' · ') || t('Image', '图片'); };
     const runRow = () => running?.id ? jobs.get(running.id) : null;
 
     function paintSlot() {
@@ -1083,7 +1131,9 @@ export function openImageView(node, {studio = null, client: given = null, poll =
         else if (brokenMentions(prompt.value, references.length)) {
             kind = 'warn'; parts = [icon('warn'), el('span', 'fv-iv-slot-tx', t('An image named in the prompt was removed; choose it again with @', '提示词里引用的参考图已移除，请用 @ 重新选择'))];
         }
-        else if (s.state === 'unavailable' && s.reason) {
+        else if (s.state === 'configure') {
+            kind = 'info'; parts = [icon('cloud'), el('span', 'fv-iv-slot-tx', cloudImageStatus(s.row))];
+        } else if (s.state === 'unavailable' && s.reason) {
             kind = 'warn'; parts = [icon('warn'), el('span', 'fv-iv-slot-tx', s.reason)];
         } else if (s.state === 'failed') {
             // Said whole (the line grows to hold it), with the button the sentence names.
@@ -1112,6 +1162,7 @@ export function openImageView(node, {studio = null, client: given = null, poll =
 
     // A size above what this computer has shown it can make: said before Generate, with the size it will fall back to.
     function sizeWarning() {
+        if (model.cloud) return '';
         const limit = machineLimit(model.id, info, fittedAreas[model.id]), now = size();
         if (!Number.isFinite(limit.area) || now.width * now.height <= limit.area * 1.02) return '';
         const smaller = sizeFor(model.id, ratioValue(shapeOf()), limit.area);
@@ -1155,7 +1206,7 @@ export function openImageView(node, {studio = null, client: given = null, poll =
     fitWatch?.observe(scroll); fitWatch?.observe(inputs);
 
     function paintGo() {
-        const s = stateOf(), busy = !!running, now = size(), est = estimateSeconds(meta.samples(), model.id, now.width * now.height);
+        const s = stateOf(), busy = !!running, now = size(), est = model.cloud ? null : estimateSeconds(meta.samples(), model.id, now.width * now.height);
         go.className = 'fv-image-go fv-iv-go ' + (failure ? 'fv-image-go-quiet' : 'fv-primary');
         go.disabled = !!enhancer.reversing || (!busy && s.state === 'unavailable' && Boolean(s.reason));
         go.dataset.state = busy ? 'running' : s.state === 'downloading' ? 'downloading' : (s.state === 'missing' || s.state === 'failed') ? 'install' : s.state;
@@ -1164,6 +1215,9 @@ export function openImageView(node, {studio = null, client: given = null, poll =
         if (busy) {
             goLabel.textContent = t('Stop', '停止'); goSub.textContent = '';
             tip(go, t('Stop', '停止'), t('Cancel this image; asks first', '取消这一张，会先确认'));
+        } else if (s.state === 'configure') {
+            goLabel.textContent = t('Set up cloud model', '设置云端模型'); goSub.textContent = '';
+            tip(go, goLabel.textContent, cloudImageStatus(s.row));
         } else if (s.state === 'downloading') {
             goLabel.textContent = s.verifying ? verifyText(s) : s.paused ? t('Paused {percent}%', '已暂停 {percent}%', { percent: Math.floor(s.fraction * 100) })
                 : t('Installing {percent}%', '正在安装 {percent}%', { percent: Math.floor(s.fraction * 100) });
@@ -1175,7 +1229,9 @@ export function openImageView(node, {studio = null, client: given = null, poll =
         } else {
             // The size is said once, on its own chip; Generate says only how long it may take.
             goLabel.textContent = t('Generate', '生成'); goSub.textContent = est ? t('about {est} s', '约 {est} 秒', { est }) : '';
-            tip(go, t('Generate', '生成'), t('Makes a {size} image', '生成一张 {size} 的图片', { size: sizeText(now) }), `${mod}+Enter`);
+            const use = model.cloud ? t('Makes an image with {model}', '使用 {model} 生成图片', {model: model.short})
+                : t('Makes a {size} image', '生成一张 {size} 的图片', {size: sizeText(now)});
+            tip(go, t('Generate', '生成'), use, `${mod}+Enter`);
             if (!hasWords()) go.dataset.fvTipWhy = t('Describe the image first', '先写一句描述');
             if (s.state === 'unavailable' && s.reason) go.dataset.fvTipWhy = s.reason;
             if (enhancer.reversing) go.dataset.fvTipWhy = t('Writing the prompt', '正在生成提示词');
@@ -1211,6 +1267,7 @@ export function openImageView(node, {studio = null, client: given = null, poll =
         paintReverse();
         cards.paint(info, model.packageId || model.id, pendingGenerate);
         loraRow.paint(model.id);
+        advGroup.element.hidden = Boolean(model.cloud);
         drawReferences();
         // MOSS takes neither references nor a sketch: Layout takes their place in the row.
         const moss = isMoss(); refAdd.hidden = sketchAdd.hidden = moss; layoutAdd.hidden = !moss;
@@ -1234,11 +1291,19 @@ export function openImageView(node, {studio = null, client: given = null, poll =
         if (!tooMany && notice.dataset.keep !== 'true') notice.textContent = '';
         if (ratio === 'same' && !references.length) ratio = sizes.ratio && sizes.ratio !== 'same' ? sizes.ratio : '1:1';
         if (!ratioChosen && references.length && firstRef()) ratio = 'same';
-        const sent = size();
-        const limit = machineLimit(model.id, info, fittedAreas[model.id]);
-        const custom = ratio !== 'same' && !RATIOS.includes(ratio) ? ratio : sizes.custom || null;
-        sizer.paint({model: model.id, ratio, ref: references.length && firstRef() ? {url: references[0].url, ratio: ratioValue(firstRef())} : null, custom,
-            area, size: sent, locked, limit, ratioValue: ratioValue(shapeOf())});
+        sizer.element.hidden = Boolean(model.cloud);
+        cloudSizer.hidden = !model.cloud;
+        sizeHeading.textContent = model.cloud && !cloudResolution() ? t('Frame', '画幅') : t('Frame & size', '画幅与尺寸');
+        if (model.cloud) {
+            cloudFrame.select.value = cloudAspect();
+            cloudPixels.box.hidden = !cloudResolution();
+            cloudPixels.select.value = cloudResolution() || '1k';
+        } else {
+            const limit = machineLimit(model.id, info, fittedAreas[model.id]);
+            const custom = ratio !== 'same' && !RATIOS.includes(ratio) ? ratio : sizes.custom || null;
+            sizer.paint({model: model.id, ratio, ref: references.length && firstRef() ? {url: references[0].url, ratio: ratioValue(firstRef())} : null, custom,
+                area, size: size(), locked, limit, ratioValue: ratioValue(shapeOf())});
+        }
         seedInput.disabled = busy;
         advGroup.meta.textContent = seedInput.value ? t('Seed {value}', '种子 {value}', { value: seedInput.value }) : '';
         paintGo(); paintSlot();
@@ -1321,7 +1386,7 @@ export function openImageView(node, {studio = null, client: given = null, poll =
             const known = promptFor(shownFile) || layoutOf[shownFile]; usePromptItem.hidden = useInline.hidden = !known; copyInline.hidden = !promptFor(shownFile);
             // The line under the picture is about the picture shown: the model that made it, its size, its shape and the time it took.
             const width = picture.naturalWidth && picture.dataset.file === shownFile ? picture.naturalWidth : shown?.width || 0, height = picture.naturalWidth && picture.dataset.file === shownFile ? picture.naturalHeight : shown?.height || 0;
-            const madeBy = IMAGE_MODELS.find(m => m.id === (shown?.model || rows.find(r => r.file === shownFile)?.model))?.name;
+            const madeBy = KNOWN_IMAGE_MODELS.find(m => m.id === (shown?.model || rows.find(r => r.file === shownFile)?.model))?.name;
             infoText.textContent = [madeBy, width ? `${width} × ${height}` : '', width ? pictureShape(width, height) : '',
                 shown?.seconds ? t('{seconds} s', '{seconds} 秒', { seconds: shown.seconds }) : started ? t('{started} s', '{started} 秒', { started }) : ''].filter(Boolean).join(' · ');
         }
@@ -1335,7 +1400,7 @@ export function openImageView(node, {studio = null, client: given = null, poll =
         // Its real shape is kept, so the next time this picture opens its frame is the right size from the first frame.
         picture.dataset.loaded = 'true'; frame.dataset.loading = 'false';
         const file = picture.dataset.file, known = meta.get(file);
-        if (file && picture.naturalWidth && (!known?.width || known.width * picture.naturalHeight !== known.height * picture.naturalWidth))
+        if (file && picture.naturalWidth && (known?.width !== picture.naturalWidth || known?.height !== picture.naturalHeight))
             meta.set(file, {width: picture.naturalWidth, height: picture.naturalHeight});
         markReady('picture'); if (!alive) return; drawStage();
     };
@@ -1386,7 +1451,9 @@ export function openImageView(node, {studio = null, client: given = null, poll =
         markReady('history');
     }
     function rememberView() { keepView({shownFile, rows: rows.slice(0, 120), scroll: works.element.querySelector('.fv-iv-works-body')?.scrollTop || 0,
-        info: info?.models ? {models: info.models, sizes: info.sizes, max_images: info.max_images, ...(info.unified_memory ? {unified_memory: true} : {})} : viewCache?.info || null}); }
+        info: info?.models ? {models: info.models, sizes: info.sizes, max_images: info.max_images,
+            cloud_models: info.cloud_models?.map(({id, ready, auth_state, max_images, resolutions}) => ({id, ready, auth_state, max_images, resolutions})),
+            ...(info.unified_memory ? {unified_memory: true} : {})} : viewCache?.info || null}); }
     // Delete goes to recently deleted: gone from the works at once, with nothing said; it is put back from recently deleted
     // (or with Ctrl+Z while it is still held there).
     function deleteFiles(files) {
@@ -1439,18 +1506,23 @@ export function openImageView(node, {studio = null, client: given = null, poll =
     // ── run: tasks owns this block (job store) ──
     // Uploads and the prompt step stay with the page; once the worker has the job, the store follows it.
     async function generate() {
+        const cloud = Boolean(model.cloud);
+        if (cloud && stateOf().state !== 'ready') { void openCloudSettings(); return; }
         if (over()) { blockOver(); return; }
-        if (seedInput.value !== '' && !seedNote.settle()) { advanced.open = true; return; }
-        if (!seedInput.checkValidity()) { advanced.open = true; seedNote.say(t('Enter a whole number, or leave it empty', '请输入整数，或留空')); seedInput.focus(); return; }
-        const seed = seedInput.value === '' ? undefined : Number(seedInput.value);
+        if (!cloud && seedInput.value !== '' && !seedNote.settle()) { advanced.open = true; return; }
+        if (!cloud && !seedInput.checkValidity()) { advanced.open = true; seedNote.say(t('Enter a whole number, or leave it empty', '请输入整数，或留空')); seedInput.focus(); return; }
+        const seed = cloud || seedInput.value === '' ? undefined : Number(seedInput.value);
         const boxes = layoutActive() ? layout.request() : [], drawn = boxes.length ? layout.snapshot().filter(item => item.line.trim()) : null;
         const caption = boxes.length ? layout.caption() : '';
         const modelId = model.id, packageId = model.packageId, sent = size(), tierNow = tier, loras = loraRow.value(modelId);
+        const cloudParameters = cloud ? {backend: modelId, aspect: cloudAspect(), resolution: cloudResolution()} : null;
         const images = references.slice(0, cap_(model)).map(({file, sketch, pose}) => ({file, sketch, pose: pose ? structuredClone(pose) : null}));
         const context = {seed: seed ?? Math.floor(Math.random() * 1e9), images, modelId};
-        const inputsKey = () => JSON.stringify([enhanceScene(), size(), tier, seedInput.value, loraRow.value(model.id), layoutActive() ? layout.request() : [], model.packageId || '']);
+        const inputsKey = () => JSON.stringify(model.cloud ? [enhanceScene(), cloudAspect(), cloudResolution()] :
+            [enhanceScene(), size(), tier, seedInput.value, loraRow.value(model.id), layoutActive() ? layout.request() : [], model.packageId || '']);
         const revision = enhancer.draftRevision, scene = inputsKey();
-        const sentWords = text => boxes.length && !text.trim() ? caption : engineText(text, context);
+        const sentWords = text => cloud ? mentionsToEngine(text, images.length).replace(/<Picture (\d+)>/g, (_, number) => `[reference image ${number}]`)
+            : boxes.length && !text.trim() ? caption : engineText(text, context);
         const lengthOf = words => words.trim() ? [...words].length : 0;
         const fits = words => lengthOf(words) > 0 && lengthOf(words) <= 2000;
         layoutOn = false;
@@ -1469,12 +1541,12 @@ export function openImageView(node, {studio = null, client: given = null, poll =
         // Where a failure without a reason of its own was caught (an upload that never left the page would say "unreported").
         let reached = 'prepare';
         try {
-            if (!boxes.length && (await enhancer.beforeGenerate({isCurrent}) === false || !isCurrent())) {
+            if (!cloud && !boxes.length && (await enhancer.beforeGenerate({isCurrent}) === false || !isCurrent())) {
                 stopPreparation(isCurrent() ? '' : changedMessage());
                 return;
             }
             let text = prompt.value, words = sentWords(text);
-            if (!fits(words) && !boxes.length && enhancer.fallbackToOriginal(original => fits(sentWords(original)),
+            if (!cloud && !fits(words) && !boxes.length && enhancer.fallbackToOriginal(original => fits(sentWords(original)),
                 t('Using the original prompt because the enhanced prompt cannot be submitted.', '改写稿超出可提交的范围，本次使用原文。'))) {
                 text = prompt.value; words = sentWords(text);
             }
@@ -1494,11 +1566,13 @@ export function openImageView(node, {studio = null, client: given = null, poll =
             if (!isCurrent()) { stopPreparation(changedMessage()); return; }
             startJobSources();
             const display = text.trim(), historyPrompt = display && display !== words.trim() && [...display].length <= 2000 ? display : '';
-            const request = {prompt: words, ...sent, model: modelId, remember: true, images: names, retry_busy: true,
+            const request = cloud ? {prompt: words, ...cloudParameters, images: names, retry_busy: true,
+                ...(historyPrompt ? {history_prompt: historyPrompt} : {})} : {prompt: words, ...sent, model: modelId, remember: true, images: names, retry_busy: true,
                 ...(packageId ? {package: packageId} : {}),
                 ...(historyPrompt ? {history_prompt: historyPrompt} : {}),
                 ...(seed === undefined ? {} : {seed}), ...(loras.length ? {loras} : {}), ...(boxes.length ? {layout: boxes} : {})};
-            const meta = {text, withImages: images.length > 0, tier: tierNow, width: sent.width, height: sent.height, ...(drawn ? {layout: drawn} : {})};
+            const meta = {text, withImages: images.length > 0,
+                ...(!cloud ? {tier: tierNow, width: sent.width, height: sent.height} : {}), ...(drawn ? {layout: drawn} : {})};
             let id;
             reached = 'submit';
             // The engine makes one picture at a time: a second request waits its turn here and starts by itself; Stop cancels the wait.
@@ -1546,7 +1620,8 @@ export function openImageView(node, {studio = null, client: given = null, poll =
         if (ACTIVE.has(row.status)) {
             const percent = Number.isFinite(row.percent) ? row.percent : 0;
             const words = row.status === 'cancelling' ? t('Stopping', '正在停止') : row.status === 'queued' || row.status === 'submitting' ? t('Waiting', '等待开始') : t(...(STAGE_WORDS[row.phase] || STAGE_WORDS.sample));
-            progressLine.textContent = row.status === 'running' ? [words, `${Math.floor(percent * 100)}%`].join(' · ') : words;
+            const determinate = row.status === 'running' && row.phase !== 'cloud';
+            progressLine.textContent = determinate ? [words, `${Math.floor(percent * 100)}%`].join(' · ') : words;
             // The second line changes with every report, so the page never looks stuck; elapsed counts from the job's own start.
             const begun = row.started_at || row.created_at || Date.now();
             const waiting = Boolean(row.meta?.reconnecting);
@@ -1554,7 +1629,7 @@ export function openImageView(node, {studio = null, client: given = null, poll =
             progressSub.textContent = [`${t('Elapsed', '已用时')} ${duration((Date.now() - begun) / 1000)}`, waiting ? '' : imageRemainingText(row.eta_seconds, t)].filter(Boolean).join(' · ');
             if (waiting) progressLine.textContent = t(...WAITING_TEXT.status);
             stopWaiting.hidden = !waiting; stopWaiting.textContent = t(...WAITING_TEXT.stop);
-            level.hidden = false; level.dataset.counted = row.status === 'running' ? 'true' : 'false'; level.style.setProperty('--fv-progress', String(percent * 100));
+            level.hidden = false; level.dataset.counted = String(determinate); level.style.setProperty('--fv-progress', String(percent * 100));
             if (row.meta?.preview) showStep(row.meta.preview);
             const reportId = row.meta?.report_id;
             if (reportId && runReport.dataset.id !== reportId) {
@@ -1588,9 +1663,10 @@ export function openImageView(node, {studio = null, client: given = null, poll =
         failure.sent = asked;
         // A model this computer does not run: the way on is the other model, one press.
         const other = failure.error === 'model_unavailable' ? IMAGE_MODELS.find(m => m.id !== model.id && offers(m)) : null;
+        const configure = ['cloud_auth', 'grok_login_required'].includes(failure.error);
         renderImageFailure(failHost, {...failure, info}, t, {retry: other ? {
             label: ['Use {model}', '改用 {model}', { model: other.name }],
-            onClick: () => { chooseModel(other); void generate(); }} : {
+            onClick: () => { chooseModel(other); void generate(); }} : configure ? {label: ['Open Settings', '打开设置'], onClick: openCloudSettings} : {
             label: failure.retryStandard ? ['Retry at Standard', '改用标准并重试'] : ['Retry', '重试'],
             onClick: () => { if (failure.noList) { failure = null; render(); go.onclick(); return; } if (failure.retryStandard) { area = RANGES[model.id].presets.standard; keepSize(); } void generate(); }}});
         const head = el('div', 'fv-iv-fail-head'), mark = el('i', 'fv-iv-fail-icon'); mark.append(icon('warn'));
@@ -1599,7 +1675,7 @@ export function openImageView(node, {studio = null, client: given = null, poll =
         failHost.prepend(head);
         const stage_ = STAGE_WORDS[failure.stage];
         // No request was made when the list could not be fetched: there is no model or size to name.
-        if (!failure.noList) failHost.append(el('p', 'fv-iv-fail-facts', [model.short, sizeText(asked), stage_ ? t('stopped at: {stage}', '停在：{stage}', { stage: t(...[stage_[0].toLowerCase(), stage_[1]]) }) : ''].filter(Boolean).join(' · ')));
+        if (!failure.noList) failHost.append(el('p', 'fv-iv-fail-facts', [model.short, model.cloud ? '' : sizeText(asked), stage_ ? t('stopped at: {stage}', '停在：{stage}', { stage: t(...[stage_[0].toLowerCase(), stage_[1]]) }) : ''].filter(Boolean).join(' · ')));
     }
     // ── run: tasks owns this block (job store) ──
     // Stop asks first; closing the page or switching views never stops the job.
@@ -1614,7 +1690,11 @@ export function openImageView(node, {studio = null, client: given = null, poll =
         }
     // ── end run ──
         // The engine has not said which models this computer offers yet: ask first, so a request never names a model that is not here.
-        else if (!info?.models) {
+        else if (model.cloud) {
+            if (stateOf().state !== 'ready') void openCloudSettings();
+            else if (!hasWords()) prompt.focus();
+            else void generate();
+        } else if (!info?.models) {
             if (asking) return;
             // Another press while it waits is ignored; the bar shows the press was taken.
             asking = true; level.hidden = false; level.dataset.counted = 'false'; level.style.setProperty('--fv-progress', '0');
@@ -1866,6 +1946,7 @@ export function openImageView(node, {studio = null, client: given = null, poll =
     function settleModel(value, keepChosen = false, fallbackId = model.id) {
         info = value; const before = model;
         const packages = imagePackageRows(value);
+        const cloud = cloudImageRows(value);
         const preferred = preferredImagePackage(value, packages, localPackage, before);
         if (preferred) {
             model = preferred;
@@ -1877,10 +1958,14 @@ export function openImageView(node, {studio = null, client: given = null, poll =
             model = offered.find(item => item.id === fallbackId) || offered[0] || IMAGE_MODELS[0];
             if (!keepChosen && !remembered() && value.models) model = offered.find(item => modelState(value, item.id).state === 'ready') || model;
         }
+        const selectedCloud = cloud.find(item => item.id === cloudModel) || (before.cloud && before.id === cloudModel ? before : null);
+        if (selectedCloud && !cloud.includes(selectedCloud)) cloud.push(selectedCloud);
+        if (selectedCloud) model = selectedCloud;
+        pickerModels = [...pickerModels, ...cloud];
         cards.setModels(pickerModels);
         if (model.id !== before.id || model.packageId !== before.packageId) pendingGenerate = false;
         // A press that waited for this list keeps the size the user already chose, unless the family changed.
-        if (keepChosen && model.id === before.id) return;
+        if (model.cloud || keepChosen && model.id === before.id) return;
         const limits = areaRange(model.id, ratioValue(shapeOf()));
         area = Math.min(limits.max, Math.max(limits.min, sizes[model.id] || RANGES[model.id].presets.standard));
         if (model.id !== before.id) enhancer.invalidateDraft({showOriginal: true});

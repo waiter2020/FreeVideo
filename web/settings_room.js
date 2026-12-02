@@ -27,6 +27,7 @@ import { IMAGE_MODELS, IMAGE_MODEL_CHANGED, imagePackageRows, imagePackageState,
 import { hfModelSettings } from './settings_video_models.js';
 import { createModelManagement } from './model_management.js';
 import { createModelPackages } from './model_packages.js';
+import { cloudImageSettings } from './settings_image_cloud.js';
 import { createSettingsPiVideoPacks } from './settings_pi_video_packs.js';
 import { MODEL_PACKAGES_CHANGED, VIDEO_MODEL_CHANGED } from './video_model.js';
 import { swapLoraFailureText } from './swap_lora.js';
@@ -85,7 +86,8 @@ function watchLateFailures(room) {
 export async function openSetup(options) {
     // A click passes its event here; only a plain object can name a section to show.
     const section = options?.constructor === Object ? options.section : null;
-    if (current?.open) { current.dispatchEvent(new CustomEvent('fv-setup-section', {detail: section || 'focus'})); return current; }
+    let focusCloud = options?.focusCloud === true;
+    if (current?.open) { current.dispatchEvent(new CustomEvent('fv-setup-section', {detail: focusCloud ? 'cloud-images' : section || 'focus'})); return current; }
     const returnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const dialog = el('dialog', 'fv-set'); current = dialog;
     dialog.setAttribute('aria-label', t('FreeVideo settings', 'FreeVideo 设置'));
@@ -325,7 +327,10 @@ export async function openSetup(options) {
     addCard.append(swapRow.element, samplingRow.element);
     // The first-use download is said on hover only, not as a standing line.
     const addHead = tip(groupHead(t('Add-on models', '附加模型')), t('Add-on models', '附加模型'), t('Also downloaded the first time they are used', '第一次用到时也会自动下载'));
-    models.append(imageHead, imageCard, ...imageModels.elements, addHead, addCard);
+    const imageClient = createImageGenClient((path, options) => api.fetchApi(path, options));
+    const cloudImages = cloudImageSettings({client: imageClient, t, active: () => dialog.open && shown === 'models'});
+    models.append(imageHead, imageCard, ...imageModels.elements, cloudImages.element, addHead, addCard);
+    later(cloudImages.dispose);
 
     // Folders: set once and rarely again, folded away.
     const folders = fold({iconName: 'folder', title: t('Advanced: installation and model folders', '高级：安装位置与模型文件夹'), sub: ''});
@@ -851,7 +856,6 @@ export async function openSetup(options) {
         monitorTimer = setTimeout(readMachine, 3000);
     };
 
-    const imageClient = createImageGenClient((path, options) => api.fetchApi(path, options));
     let imageInfo = null, imageTimer = 0, imageBusy = false, swapTimer = 0;
     // ── Assemble ──
     dialog.append(header, left, main, right);
@@ -871,7 +875,7 @@ export async function openSetup(options) {
             void next.offsetWidth; next.classList.add('is-in');
             main.scrollTop = 0;
             shown = id; dialog.dataset.section = id;
-            if (id === 'models') pollImages();
+            if (id === 'models') void pollImages({refreshCloud: true});
             if (id === 'lora' && !loraLoaded) loadLoras();
         }
         if (focus) panes.get(id).querySelector('h1')?.focus({preventScroll: true});
@@ -966,6 +970,7 @@ export async function openSetup(options) {
     dialog.addEventListener('fv-setup-section', event => {
         const name = event.detail;
         if (name === 'repair') spotlight();
+        else if (name === 'cloud-images') { focusCloud = true; show('models'); landCloud(); }
         else if (name && name !== 'focus') show(name, {focus: true});
         else (dialog.querySelector('.st-ni[aria-current=page]') || closeButton).focus();
     });
@@ -988,6 +993,13 @@ export async function openSetup(options) {
         target.focus({preventScroll: true, focusVisible: true});  // a mouse click on Open settings still gets the ring
         target.classList.add('is-spot'); setTimeout(() => target.classList.remove('is-spot'), 2400);
         return true;
+    }
+    function landCloud() {
+        const target = cloudImages.element;
+        if (!focusCloud || target.hidden || !dialog.open || shown !== 'models') return;
+        focusCloud = false;
+        target.scrollIntoView({block: 'center'});
+        target.focus({preventScroll: true});
     }
     for (const type of ['keydown', 'pointerdown']) dialog.addEventListener(type, () => { clearTimeout(spotWait); spotWait = 0; }, true);
 
@@ -1245,12 +1257,17 @@ export async function openSetup(options) {
         catch { /* The next reading shows the state. */ }
         imageBusy = false; paintImages(); pollImages();
     }
-    async function pollImages() {
+    async function pollImages({refreshCloud = false} = {}) {
         clearTimeout(imageTimer);
         if (!dialog.open) return;
         const readyModels = value => (value?.models || []).filter(model => model.ready).map(model => model.id).join(',');
         const readyBefore = readyModels(imageInfo);
-        try { imageInfo = await imageClient.info(); } catch { imageInfo ??= {models: []}; }
+        try {
+            imageInfo = await imageClient.info();
+            cloudImages.update(imageInfo.cloud_models || []);
+            landCloud();
+            if (refreshCloud) void cloudImages.refresh();
+        } catch { imageInfo ??= {models: []}; }
         paintImages();
         if (token && readyModels(imageInfo) !== readyBefore) void poll();
         const updating = IMAGE_MODELS.some(m => modelState(imageInfo, m.id).state === 'downloading'

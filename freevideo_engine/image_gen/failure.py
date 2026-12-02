@@ -17,11 +17,26 @@ from ..failure_details import KERNEL_CHECKS_FAILED, Redactor
 from .loras import ERRORS as LORA_ERRORS, MESSAGES as LORA_MESSAGES
 
 
+CLOUD_ERRORS = {
+    'grok_login_required': ('Sign in to Grok in Settings.', '请在设置中登录 Grok。'),
+    'grok_login_failed': ('Grok sign-in did not complete. Open Settings to try again.', 'Grok 登录未完成，请在设置中重试。'),
+    'grok_entitlement': ('This Grok account cannot use Imagine through this sign-in.', '此 Grok 账号无法通过登录使用 Imagine。'),
+    'cloud_local_only': ('Open FreeVideo on this computer to use Grok Imagine.', '请在运行 FreeVideo 的这台电脑上使用 Grok Imagine。'),
+    'cloud_auth': ('Check the xAI API key in Settings.', '请在设置中检查 xAI API 密钥。'),
+    'cloud_forbidden': ('xAI denied access to Grok Imagine for this credential.', 'xAI 拒绝了该凭据访问 Grok Imagine。'),
+    'cloud_quota': ('The xAI account has insufficient credits or has reached its spending limit.', 'xAI 账户额度不足或已达到支出上限。'),
+    'cloud_rate_limit': ('Grok Imagine is rate limited. Wait a moment before trying again.', 'Grok Imagine 请求已达限额，请稍后重试。'),
+    'cloud_timeout': ('Grok Imagine timed out. The request may still count toward your usage.', 'Grok Imagine 请求超时，本次请求仍可能计入用量。'),
+    'cloud_rejected': ('Grok Imagine rejected the request. Check the prompt and reference images.', 'Grok Imagine 拒绝了请求，请检查提示词和参考图。'),
+    'cloud_bad_image': ('Grok Imagine returned an unreadable image.', 'Grok Imagine 返回了无法读取的图片。'),
+    'cloud_failed': ('The Grok Imagine request failed. Try again if needed.', 'Grok Imagine 请求失败，可按需重试。'),
+}
+
 ERRORS = frozenset(('no_memory', 'small_memory', 'busy_video', 'busy', 'pack_missing', 'model_unavailable', 'model_unreadable',
                     'model_component_unavailable', 'device_unavailable', 'gpu_kernels_failed',
                     'worker_exit', 'timeout', 'cancelled', 'disk_full',
                     'invalid_request', 'invalid_prompt', 'invalid_dimensions', 'invalid_seed', 'too_many_images', 'output_unwritable',
-                    'invalid_media', 'invalid_points', 'segment_not_installed', 'generation_failed')) | LORA_ERRORS
+                    'invalid_media', 'invalid_points', 'segment_not_installed', 'generation_failed')) | LORA_ERRORS | frozenset(CLOUD_ERRORS)
 NO_REPORT = frozenset(('small_memory', 'busy', 'invalid_request', 'invalid_prompt', 'invalid_dimensions', 'invalid_seed',
                        'too_many_images', 'output_unwritable', 'invalid_media', 'invalid_points', 'segment_not_installed', 'cancelled',
                        'disk_full', 'invalid_layout', 'too_many_boxes', 'layout_too_long')) | LORA_ERRORS
@@ -31,6 +46,7 @@ KINDS = ('generate', 'edit', 'cast', 'compose', 'download', 'install')
 # codes both have equal); these reach API and agent callers as message_en and message_zh.
 MESSAGES = {
     **LORA_MESSAGES,
+    **CLOUD_ERRORS,
     'no_memory': ('Not enough GPU memory, even at the smallest size. Close other apps using the GPU, then try again.',
                  '显存不足，最小尺寸也无法生成。请关闭其他占用显卡的程序后重试。'),
     'small_memory': ('This Mac has less than 16 GB of memory and cannot generate images.',

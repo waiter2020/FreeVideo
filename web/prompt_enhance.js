@@ -139,7 +139,7 @@ export function imageBusyWhy(t, size, line = false) {
 // into what the box shows; the restored rewrite is kept for the request (see prompt_sections.js).
 export function createPromptEnhancer({node, input, editor, api, context, setText, t, starter = '', prepare = text => text,
     resolve = async scene => scene, restore = text => text, display = text => text, onReport = () => {}, onChange = () => {},
-    issueButton = null, busyReason = () => '', discardStale = false, releaseMedia}) {
+    issueButton = null, busyReason = () => '', discardStale = false, releaseMedia, canPrestart = () => true}) {
     const saved = node.properties?.freevideo_prompt_versions;
     // Drafts saved before the starter became a placeholder hold it as the original.
     const versions = new PromptVersions(starter && saved?.original === starter ? {...saved, original: ''} : saved, input.value);
@@ -238,7 +238,7 @@ export function createPromptEnhancer({node, input, editor, api, context, setText
         })().catch(error => { publishModel({info: null}); throw error; }).finally(() => { modelReading = null; });
         return modelReading;
     }
-    const prestart = promptPrestart(api, node.id, () => versions.value.enabled, () => !disposed && !input.disabled,
+    const prestart = promptPrestart(api, node.id, () => versions.value.enabled, () => !disposed && !input.disabled && canPrestart(),
         state => { if (state?.phase && !disposed) publishModel({prestart: state.phase}); });
     // The time beside Generate counts a rewrite only from what the server says it takes here: read it once now.
     if (versions.value.enabled) void readModel().catch(() => {});

@@ -20,7 +20,7 @@ import threading
 import time
 import uuid
 
-from . import image_model, image_pack, keep, progress_model
+from . import cloud, image_model, image_pack, keep, progress_model
 from .. import model_repair, server_mode
 from .loras import ERRORS as LORA_ERRORS, resolve_selection
 from ..disk_space import ran_out
@@ -505,6 +505,9 @@ class Service:
         # once for as long as it looks the same, so it stays a while and then goes.
         self.segment_inputs = OrderedDict()
         self.trash_mutex = threading.RLock()
+        self.cloud = cloud.CloudImages(self, prompt_limit=PROMPT_LIMIT, page_upload=PAGE_UPLOAD, purposes=PURPOSE_ORIGIN)
+        # A dispatched GPU worker claims its history name before it writes the file.
+        self.active_output = None
         self.on_works_deleted = None
         # names -> {name: [card names]} for pictures a character card keeps; the server sets it.
         self.works_in_use = None
@@ -989,7 +992,8 @@ class Service:
         stamp = time.strftime('image-%Y%m%d-%H%M%S')
         for number in range(1, 100):
             base = '%s-%02d' % (stamp, number)
-            if not any(os.path.lexists(output / (base + other)) for other in ('.jpg', '.png')):
+            if not (self._busy and self.active_output == base) and not any(
+                    os.path.lexists(output / (base + other)) for other in ('.jpg', '.png')):
                 return str(output / (base + suffix))
         raise ValueError('invalid_media')
 
@@ -1146,15 +1150,16 @@ class Service:
                     image.load()
                     clear = image.convert('RGBA') if image.mode in ('RGBA', 'LA', 'PA') or 'transparency' in image.info else None
                     transparent = clear is not None and clear.getchannel('A').getextrema()[0] < 255
-                    target = Path(self.output_path(named=True, suffix='.png' if transparent else '.jpg'))
-                    temporary = target.with_name('.%s.%s.partial' % (target.name, uuid.uuid4().hex[:8]))
+                    temporary = self.output_directory() / ('.%s.partial' % uuid.uuid4().hex)
                     try:
                         if transparent:
                             clear.save(temporary, 'PNG')
                         else:
                             image.convert('RGB').save(temporary, 'JPEG', quality=95)
                         from ..file_ops import publish
-                        publish(temporary, target)
+                        with self.mutex:
+                            target = Path(self.output_path(named=True, suffix='.png' if transparent else '.jpg'))
+                            publish(temporary, target)
                     finally:
                         temporary.unlink(missing_ok=True)
             except (OSError, Image.DecompressionBombError, SyntaxError) as error:
@@ -1226,20 +1231,22 @@ class Service:
             return {}
         if not isinstance(rows, dict):
             return {}
-        return {name: model for name, model in rows.items() if isinstance(model, str) and model in image_model.MODELS}
+        return {name: model for name, model in rows.items()
+                if isinstance(model, str) and (model in image_model.MODELS or model in cloud.PROVIDERS)}
 
     def note_model(self, path, model):
         """Record the model that made a picture, and drop the records of pictures that are gone. A failed write only loses the label."""
-        if model not in image_model.MODELS:
+        if model not in image_model.MODELS and model not in cloud.PROVIDERS:
             return
-        try:
-            output = self.output_directory()
-            rows = self.made_by(output)
-            rows[Path(path).name] = model
-            present = {entry.name for entry in output.iterdir()}
-            save(output / MODELS_FILE, {name: value for name, value in rows.items() if name in present})
-        except (OSError, ValueError):
-            pass
+        with self.trash_mutex:
+            try:
+                output = self.output_directory()
+                rows = self.made_by(output)
+                rows[Path(path).name] = model
+                present = {entry.name for entry in output.iterdir()}
+                save(output / MODELS_FILE, {name: value for name, value in rows.items() if name in present})
+            except (OSError, ValueError):
+                pass
 
     def history_path(self, name):
         """The picture a history name stands for; ValueError when it is none of ours, missing when it is already gone."""
@@ -1295,11 +1302,11 @@ class Service:
         self.forget_copies(names)
         try:
             output = self.output_directory()
-            rows = self.made_by(output)
             gone = {name.rpartition('/')[2] for name in names}
-            if gone & set(rows):
-                save(output / MODELS_FILE, {name: model for name, model in rows.items() if name not in gone})
             with self.trash_mutex:
+                rows = self.made_by(output)
+                if gone & set(rows):
+                    save(output / MODELS_FILE, {name: model for name, model in rows.items() if name not in gone})
                 records = self.records(output)
                 if gone & set(records):
                     kept = {name: row for name, row in records.items() if name not in gone}
@@ -1531,6 +1538,7 @@ class Service:
         from .. import private_store
         with self.mutex:
             names = [name for kept in self.uploads.values() for name in kept] + list(self.segment_inputs)
+            names.extend(self.cloud.references())
         return {found for found in map(private_store.classify, names) if found}
 
     def note_segment_input(self, name, now=None):
@@ -1544,7 +1552,7 @@ class Service:
             while self.segment_inputs and (len(self.segment_inputs) > SEGMENT_INPUTS
                                            or now - next(iter(self.segment_inputs.values())) > SEGMENT_KEEP):
                 stale.append(self.segment_inputs.popitem(last=False)[0])
-            held = {held for kept in self.uploads.values() for held in kept}
+            held = {held for kept in self.uploads.values() for held in kept} | self.cloud.references()
         self.remove_uploads([old for old in stale if old not in held and old != name])
 
     def clean_page_uploads(self, *, older=PAGE_UPLOAD_KEEP, now=None):
@@ -1566,7 +1574,7 @@ class Service:
             except OSError:
                 continue
         with self.mutex:
-            held = {name for kept in self.uploads.values() for name in kept} | set(self.segment_inputs)
+            held = {name for kept in self.uploads.values() for name in kept} | set(self.segment_inputs) | self.cloud.references()
         removed = 0
         for name in names:
             try:
@@ -1772,6 +1780,10 @@ class Service:
 
     def start(self, action, value):
         try:
+            if isinstance(value, dict) and 'backend' in value:
+                if action != 'generate':
+                    raise ValueError('invalid_request')
+                return self.cloud.start(value)
             return self.admit(action, value)
         except BaseException as error:
             if (action == 'generate' and isinstance(value, dict) and value.get('retry_busy') is True
@@ -1781,7 +1793,10 @@ class Service:
             # A request turned away at the door leaves no job to clean up after it.
             images = value.get('images') if isinstance(value, dict) else None
             if isinstance(images, list):
-                self.remove_uploads([*images[:REPORT_LIMIT], value.get('mask')])
+                with self.mutex:
+                    held = self.cloud.references()
+                    self.remove_uploads([name for name in [*images[:REPORT_LIMIT], value.get('mask')]
+                                         if isinstance(name, str) and name not in held])
             raise
 
     def admit(self, action, value):
@@ -2139,6 +2154,7 @@ class Service:
         if self.key is not None:
             self.remember(self.key, self.state)
         self.key = key
+        self.active_output = Path(value['path']).stem
         self.started_at = time.time()
         self.stop.clear()
         self.state = dict(phase='starting', stage='start')
@@ -2461,6 +2477,8 @@ class Service:
 
     def status(self, key):
         with self.mutex:
+            if (cloud_status := self.cloud.status(key)) is not None:
+                return cloud_status
             if isinstance(key, str):
                 def matches(candidate):
                     return candidate is not None and secrets.compare_digest(key.encode('utf-8'), candidate.encode('utf-8'))
@@ -2485,7 +2503,8 @@ class Service:
 
     def drop_uploads(self, key):
         """Remove the reference pictures and mask the page uploaded for a finished job; nothing else is touched."""
-        self.remove_uploads(self.uploads.pop(key, []))
+        held = self.cloud.references()
+        self.remove_uploads([name for name in self.uploads.pop(key, []) if name not in held])
 
     def discard_uploads(self, names):
         """Remove page uploads that never became a job: the page turned the request away or was stopped before
@@ -2493,7 +2512,7 @@ class Service:
         if not isinstance(names, list) or len(names) > H3_MAX_IMAGES + 1:
             raise ValueError('invalid_request')
         with self.mutex:
-            held = {name for kept in self.uploads.values() for name in kept}
+            held = {name for kept in self.uploads.values() for name in kept} | self.cloud.references()
             self.remove_uploads([name for name in names if name not in held])
             drafts = [name for name in names if isinstance(name, str) and DRAFT_NAME.fullmatch(name) and name not in held]
         from .. import private_store
@@ -2513,6 +2532,8 @@ class Service:
 
     def cancel(self, key):
         with self.mutex:
+            if (cloud_status := self.cloud.cancel(key)) is not None:
+                return cloud_status
             row = self.status(key)
             if row['phase'] == 'queued':
                 mine = next(w for w in self.pending if secrets.compare_digest(key.encode('utf-8'), w['key'].encode('utf-8')))
@@ -2614,6 +2635,7 @@ class Service:
     def close(self):
         with self.mutex:
             self.closed = True
+            self.cloud.close()
             while self.pending:
                 self.discard_queued(dict(phase='cancelled'))
             queue_thread = self.queue_thread
@@ -3243,6 +3265,8 @@ def register():
     from server import PromptServer
     import folder_paths
     from ..comfy_bridge import installation
+    from ..agent import access
+    from ..agent.jobs import JobError
     server = PromptServer.instance
     if server is None or getattr(server, '_freevideo_image_gen', None) is not None:
         return
@@ -3330,10 +3354,20 @@ def register():
             logging.info('[FreeVideo] Loading the models at start: %s', server_mode.warm_at_start())
         threading.Thread(target=load_at_start, name='freevideo-server-start', daemon=True).start()
 
+    def local_cloud_access(request):
+        try:
+            access.check(request, local=True)
+        except JobError:
+            return False
+        return True
+
     @server.routes.get('/freevideo/image-gen')
     async def info(request):
         try:
-            return web.json_response(dict(service.info(), token=token))
+            result = dict(service.info(), token=token)
+            if local_cloud_access(request):
+                result['cloud_models'] = await asyncio.to_thread(service.cloud.models)
+            return web.json_response(result, headers={'Cache-Control': 'no-store'})
         except (OSError, ValueError):
             return web.json_response(dict(error='setup_required'), status=400)
         except image_pack.PackError as error:
@@ -3400,6 +3434,11 @@ def register():
             if not isinstance(value, dict):
                 raise ValueError('invalid_request')
             name = request.match_info['action']
+            if (name == 'cloud-config' or 'backend' in value) and not local_cloud_access(request):
+                return web.json_response(dict(error='cloud_local_only', **messages('cloud_local_only')), status=403)
+            if name == 'cloud-config':
+                result = await asyncio.to_thread(service.cloud.config, value)
+                return web.json_response(result, headers={'Cache-Control': 'no-store'})
             if name == 'cast-views':
                 from .cast_views import page_views
                 result = page_views(value.get('description'), value.get('kind', 'character'))

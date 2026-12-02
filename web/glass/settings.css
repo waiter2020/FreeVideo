@@ -306,6 +306,9 @@ dialog.fv-set .st-ha{display:flex;align-items:center;gap:var(--fv-sp-8)}
 dialog.fv-set .st-hero-body{min-height:0;overflow:auto;display:flex;flex-direction:column;justify-content:center;gap:var(--fv-sp-4);padding:var(--fv-sp-12) var(--fv-sp-16);border-radius:var(--fv-rad-ctl);background:var(--fv-ctl-bg);scrollbar-width:thin}
 dialog.fv-set .st-state{margin:0;font-size:var(--fv-fs-2);line-height:var(--fv-lh-2);color:var(--fv-fg2);white-space:pre-line;overflow-wrap:anywhere}
 dialog.fv-set .st-state.is-fail{color:var(--fv-warn)}
+dialog.fv-set .st-image-cloud .st-gh{margin-top:var(--fv-sp-20)}
+dialog.fv-set .st-cloud-key .st-re{flex-wrap:wrap}
+dialog.fv-set .st-cloud-key .st-field{flex:1;min-width:10em}
 dialog.fv-set .st-state.fv-ready{color:var(--fv-fg2)}
 dialog.fv-set .st-state .fv-issue-button{margin-left:var(--fv-sp-8);vertical-align:middle}
 dialog.fv-set .st-hero[data-state=busy] .st-state{font-size:var(--fv-fs-1);line-height:var(--fv-lh-1)}

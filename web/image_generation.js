@@ -110,10 +110,13 @@ export function createImageGenClient(fetchImpl = globalThis.fetch.bind(globalThi
     }
     return {
         info, offers,
+        cloudConfig: (action, value = {}) => post('cloud-config', {action, ...value}),
         // purpose: what the picture is for (for example 'cast-draft'), passed through as given.
-        async generate({prompt, width, height, images = [], mask, seed, loras, cast_view, model, remember, purpose, layout,
-            history_prompt, retry_busy}) {
-            const value = await post('generate', {...(model ? {model} : {}), [p.prompt]: prompt, [p.width]: width, [p.height]: height,
+        async generate({prompt, width, height, images = [], mask, seed, loras, cast_view, model, package: packageId, remember, purpose, layout,
+            history_prompt, retry_busy, backend, aspect, resolution}) {
+            if (backend) return post('generate', {backend, prompt, images, aspect, ...(resolution ? {resolution} : {}),
+                ...(history_prompt === undefined ? {} : {history_prompt}), ...(purpose ? {purpose} : {}), ...(retry_busy === true ? {retry_busy} : {})});
+            const value = await post('generate', {...(model ? {model} : {}), ...(packageId ? {package: packageId} : {}), [p.prompt]: prompt, [p.width]: width, [p.height]: height,
                 [p.images]: images, ...(mask ? {[p.mask]: mask} : {}), ...(seed === undefined ? {} : {[p.seed]: seed}),
                 ...(loras === undefined ? {} : {[p.loras]: loras}), ...(cast_view === 'back' ? {cast_view} : {}), ...(remember === true ? {remember} : {}),
                 ...(typeof purpose === 'string' && purpose ? {purpose} : {}), ...(Array.isArray(layout) && layout.length ? {layout} : {}),
@@ -306,6 +309,18 @@ export function imageGenError(code, info, t) {
         engine_error: ['The image engine returned an unreadable answer. Try again; if it keeps failing, download the report and report the problem.', '图像引擎返回了无法读取的结果。请重试；仍然失败请下载报告并提交问题。'],
         connection_lost: ['Lost the connection to FreeVideo. Try again once it is back.', '与 FreeVideo 的连接已断开，恢复后请重试。'],
         generation_failed: ['Image generation ran into an error. Try again.', '图像生成时出错，请重试。'],
+        grok_login_required: ['Sign in to Grok in Settings to use this model.', '请在设置中登录 Grok 后再使用此模型。'],
+        grok_login_failed: ['Grok sign-in did not finish. Start a new sign-in in Settings.', 'Grok 登录未完成。请在设置中重新登录。'],
+        grok_entitlement: ['The signed-in Grok plan does not include this image request.', '当前登录的 Grok 套餐无法使用这项图像服务。'],
+        cloud_timeout: ['The cloud image request took too long. Check your account before retrying.', '云端图片请求超时。请检查账户使用情况后再试。'],
+        cloud_failed: ['The cloud service did not return a usable image.', '云端服务未返回可用的图片。'],
+        cloud_bad_image: ['The returned cloud image could not be read.', '无法读取云端返回的图片。'],
+        cloud_auth: ['Check the cloud image account or API key in Settings.', '请在设置中检查云端出图账户或 API 密钥。'],
+        cloud_forbidden: ['This account does not have access to the cloud image service.', '当前账户无权使用这项云端图像服务。'],
+        cloud_quota: ['Check the available cloud image quota for this account.', '请检查该账户的云端出图额度。'],
+        cloud_rate_limit: ['The cloud service is limiting requests. Wait and try again.', '云端服务暂时限流，请稍后再试。'],
+        cloud_rejected: ['The cloud service declined this image request.', '云端服务拒绝了这次图片请求。'],
+        cloud_local_only: ['Open FreeVideo on this computer to use cloud image models.', '请在运行 FreeVideo 的电脑上使用云端图像模型。'],
         small_memory: ['This Mac has less than 16 GB of memory and cannot generate images.',
             '这台 Mac 的内存不足 16 GB，无法生成图片。'],
     };

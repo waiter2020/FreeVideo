@@ -53,14 +53,14 @@ export function stampOf(row, meta = null) {
 }
 const dayStart = ms => { const d = new Date(ms); d.setHours(0, 0, 0, 0); return d.getTime(); };
 
-export const FILTERS = Object.freeze(['all', 'fav', 'minimax-h3-image', 'qwen-image-2.1-turbo', 'moss-image-sft']);
+export const FILTERS = Object.freeze(['all', 'fav', 'minimax-h3-image', 'qwen-image-2.1-turbo', 'moss-image-sft', 'grok-oauth', 'xai-api']);
 export function filterRows(rows, {filter = 'all', query = '', sort = 'new'} = {}, meta, now = Date.now()) {
     const q = query.trim().toLowerCase(), today = dayStart(now);
     const kept = rows.filter(row => {
         const m = meta.get(row.file);
         if (filter === 'fav' && !meta.isFav(row.file)) return false;
         if (filter === 'today' && stampOf(row, m) < today) return false;
-        if (filter.includes('-') && filter !== 'all' && m?.model !== filter) return false;
+        if (filter.includes('-') && (m?.model || row.model) !== filter) return false;
         if (q && !promptOfRow(row).toLowerCase().includes(q) && !String(row.name || row.file).toLowerCase().includes(q)) return false;
         return true;
     });
@@ -153,7 +153,8 @@ export function createTrash({client, holdMs = 10000, now = () => Date.now(), set
     return trash;
 }
 
-const FILTER_WORDS = {all: ['All', '全部'], fav: ['Favorites', '收藏'], today: ['Today', '今天'], 'minimax-h3-image': ['H3', 'H3'], 'qwen-image-2.1-turbo': ['Qwen', 'Qwen'], 'moss-image-sft': ['MOSS', 'MOSS']};
+const FILTER_WORDS = {all: ['All', '全部'], fav: ['Favorites', '收藏'], today: ['Today', '今天'], 'minimax-h3-image': ['H3', 'H3'],
+    'qwen-image-2.1-turbo': ['Qwen', 'Qwen'], 'moss-image-sft': ['MOSS', 'MOSS'], 'grok-oauth': ['Grok', 'Grok'], 'xai-api': ['xAI API', 'xAI API']};
 const SORT_WORDS = {new: ['Newest first', '最新在前'], old: ['Oldest first', '最早在前'], fav: ['Favorites first', '收藏在前']};
 
 // The column itself. `paint(state)` redraws; tiles are kept by file so pictures never reload on a redraw.
@@ -279,7 +280,9 @@ export function historyPanel({pictureURL, thumbURL = pictureURL, queue = null, o
             b.hidden = (f.includes('-') && !n && state.filter !== f);
             tip(b, t(...FILTER_WORDS[f]), {all: t('Show every image', '显示全部图片'), fav: t('Only the starred ones', '只看收藏的图片'), today: t('Only images made today', '只看今天生成的'),
                 'minimax-h3-image': t('Only images made with H3 Image', '只看 H3 Image 生成的'), 'qwen-image-2.1-turbo': t('Only images made with Qwen-Image', '只看 Qwen-Image 生成的'),
-                'moss-image-sft': t('Only images made with MOSS-Image', '只看 MOSS-Image 生成的')}[f]);
+                'moss-image-sft': t('Only images made with MOSS-Image', '只看 MOSS-Image 生成的'),
+                'grok-oauth': t('Only images made with a Grok account', '只看使用 Grok 账户生成的图片'),
+                'xai-api': t('Only images made through xAI API', '只看通过 xAI API 生成的图片')}[f]);
         }
         for (const item of sortItems) item.setAttribute('aria-checked', String(item.dataset.sort === state.sort));
         tip(sortBtn, t('Sort', '排序'), t('Now: {order}', '当前：{order}', { order: t(...SORT_WORDS[state.sort]) }));

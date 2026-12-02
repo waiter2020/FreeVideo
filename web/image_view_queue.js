@@ -23,7 +23,8 @@ export function queuePanel({jobs, confirmStop, pictureURL, onOpen}) {
         const tx = el('span', 'fv-iv-qtx');
         const title = (row.meta?.text || row.prompt || '').trim() || (row.kind === 'image' ? t('Image', '图片') : t('Video', '视频'));
         const rewrite = queuedRewriteWords(row, t);
-        const status = rewrite || t(...(STATUS_WORDS[row.status] || STATUS_WORDS.running)) + (row.status === 'running' && Number.isFinite(row.percent) ? ` ${Math.floor(row.percent * 100)}%` : '');
+        const determinate = row.status === 'running' && row.phase !== 'cloud';
+        const status = rewrite || t(...(STATUS_WORDS[row.status] || STATUS_WORDS.running)) + (determinate && Number.isFinite(row.percent) ? ` ${Math.floor(row.percent * 100)}%` : '');
         tx.append(el('b', '', title), el('small', '', [t(...(VIEW_WORDS[row.view] || VIEW_WORDS.studio)), status].join(' · ')));
         open.append(th, tx);
         // A rewritten waiting prompt shows the new prompt on hover.
@@ -31,7 +32,7 @@ export function queuePanel({jobs, confirmStop, pictureURL, onOpen}) {
         tip(open, title.length > 40 ? title.slice(0, 40) + '…' : title, rewritten || (ACTIVE.has(row.status) ? t('Back to its generation screen', '回到它的生成画面') : t('Open the result', '打开结果')));
         open.addEventListener('click', () => onOpen(row));
         item.append(open);
-        if (row.status === 'running') { const bar = el('i', 'fv-iv-qbar'); bar.style.setProperty('--p', String(row.percent || 0)); item.append(bar); }
+        if (determinate) { const bar = el('i', 'fv-iv-qbar'); bar.style.setProperty('--p', String(row.percent || 0)); item.append(bar); }
         if (ACTIVE.has(row.status) && row.status !== 'cancelling') {
             const x = button('fv-iv-icon-btn fv-iv-qstop', {iconName: row.status === 'running' ? 'stop' : 'x',
                 name: row.status === 'running' ? t('Stop', '停止') : t('Cancel', '取消排队'), use: row.status === 'running' ? t('Stop this one; asks first', '停止这一个，会先确认') : t('Take it out of the queue', '移出队列')});

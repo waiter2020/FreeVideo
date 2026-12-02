@@ -112,6 +112,8 @@ dialog.fv-studio.fv-image:not([open]){display:none!important}
 :is(.fv-iv,.fv-work-column,.fv-sc-col) .fv-iv-sec-body{display:grid;grid-template-rows:1fr;transition:grid-template-rows var(--iv-dur) var(--iv-ease)}
 :is(.fv-iv,.fv-work-column,.fv-sc-col) .fv-iv-sec[data-open=false] .fv-iv-sec-body{grid-template-rows:0fr}
 :is(.fv-iv,.fv-work-column,.fv-sc-col) .fv-iv-sec-inner{min-width:0;min-height:0;overflow:clip;padding:4px;margin:-4px}
+.fv-iv .fv-iv-cloud-size{display:flex;flex-wrap:wrap;gap:var(--fv-sp-12,12px)}
+.fv-iv .fv-iv-cloud-size label{display:grid;gap:var(--fv-sp-4,4px);flex:1;min-width:100px;color:var(--fv-fg2);font-size:var(--fv-fs-1,12px)}
 :is(.fv-iv,.fv-work-column,.fv-sc-col) .fv-iv-sec[data-open=false] .fv-iv-sec-inner{visibility:hidden;transition:visibility 0s var(--iv-dur)}
 .fv-iv .fv-iv-note{margin:8px 0 0;font-size:var(--fv-fs-1,12px);color:var(--fv-fg3)}
 

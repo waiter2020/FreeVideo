@@ -178,6 +178,7 @@ const clock = seconds => { const s = Math.max(0, Math.floor(seconds)); return `$
 const etaText = seconds => !Number.isFinite(seconds) ? '' : seconds >= 60 ? t('About {minutes} min left', '还需约 {minutes} 分钟', { minutes: Math.ceil(seconds / 60) }) : t('Under 1 min left', '不到 1 分钟');
 const elapsedText = row => `${t('Elapsed', '已用时')} ${clock((Date.now() - (row.started_at || row.created_at || Date.now())) / 1000)}`;
 const percentOf = row => Math.floor(100 * (Number.isFinite(row.percent) ? row.percent : 0));
+const runningStatus = row => row.phase === 'cloud' ? t('Generating in the cloud', '正在云端生成') : `${percentOf(row)}%`;
 const part = row => row.meta?.parts > 1 && row.meta?.part ? t(' · part {part}/{parts}', ' · 第 {part}/{parts} 段', { part: row.meta.part, parts: row.meta.parts }) : '';
 function stateWord(row) {
     if (row.status === 'running') return null;
@@ -576,7 +577,7 @@ export function installTaskFloat() {
         // The label may shorten with an ellipsis; the percentage never does.
         const l1 = $('.sgf-l1'), label = el('span', 'sgf-k'); label.textContent = row.status === 'running' ? kindText(row) : word;
         l1.replaceChildren(label);
-        if (row.status === 'running') { const p = el('span', 'sgf-p'); p.textContent = `${percentOf(row)}%`; l1.append(p); }
+        if (row.status === 'running' && row.phase !== 'cloud') { const p = el('span', 'sgf-p'); p.textContent = `${percentOf(row)}%`; l1.append(p); }
         $('.sgf-l2').textContent = stopError && row.id === ask ? stopError : line2(row) + (row.status === 'running' ? part(row) : '');
         more.hidden = list.length < 2;
         more.innerHTML = `<span>${list.length}</span>${open ? ICON.down : ICON.up}`; more.setAttribute('aria-expanded', String(open));
@@ -608,12 +609,12 @@ export function installTaskFloat() {
     }
     let sheetKey = '';
     function drawSheet(list = visible()) {
-        const key = JSON.stringify([ask, failCard, open && list.length > 1 ? list.map(r => [r.id, r.status, Boolean(r.meta?.preview || r.meta?.frames)]) : null, stopError]);
+        const key = JSON.stringify([ask, failCard, open && list.length > 1 ? list.map(r => [r.id, r.status, r.phase === 'cloud', Boolean(r.meta?.preview || r.meta?.frames)]) : null, stopError]);
         if (key === sheetKey) {
             for (const line of sheet.querySelectorAll('.sgf-row')) {
                 const row = list.find(r => r.id === line.dataset.id); if (!row) continue;
                 const fill = line.querySelector('.sgf-rbar b'); if (fill) fill.style.width = `${percentOf(row)}%`;
-                const sub = line.querySelector('.sgf-rtx span'); if (sub) sub.textContent = `${t(...(VIEW_NAMES[viewFor(row)] || VIEW_NAMES.studio))} · ${row.status === 'running' ? `${percentOf(row)}%` : stateWord(row)}`;
+                const sub = line.querySelector('.sgf-rtx span'); if (sub) sub.textContent = `${t(...(VIEW_NAMES[viewFor(row)] || VIEW_NAMES.studio))} · ${row.status === 'running' ? runningStatus(row) : stateWord(row)}`;
             }
             return;
         }
@@ -662,9 +663,10 @@ export function installTaskFloat() {
                 const tx = el('span', 'sgf-rtx'), name = el('b'), sub = el('span');
                 // A row's title is its kind, never its prompt (a prompt belongs to the work only).
                 name.textContent = row.kind === 'image' ? t('Image', '图片任务') : viewFor(row) === 'editor' ? t('Edit', '剪辑任务') : t('Video', '视频任务');
-                sub.textContent = `${t(...(VIEW_NAMES[viewFor(row)] || VIEW_NAMES.studio))} · ${row.status === 'running' ? `${percentOf(row)}%` : stateWord(row)}`;
+                const determinate = row.status === 'running' && row.phase !== 'cloud';
+                sub.textContent = `${t(...(VIEW_NAMES[viewFor(row)] || VIEW_NAMES.studio))} · ${row.status === 'running' ? runningStatus(row) : stateWord(row)}`;
                 tx.append(name, sub); line.append(th, tx);
-                if (row.status === 'running') { const bar = el('i', 'sgf-rbar'), fill = el('b'); fill.style.width = `${percentOf(row)}%`; bar.append(fill); line.append(bar); }
+                if (determinate) { const bar = el('i', 'sgf-rbar'), fill = el('b'); fill.style.width = `${percentOf(row)}%`; bar.append(fill); line.append(bar); }
                 tip(line, name.textContent, FINAL.has(row.status) ? t('Open it', '打开它') : t('Return to this generation', '回到这项生成'));
                 sheet.append(line);
             }

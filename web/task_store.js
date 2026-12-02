@@ -246,7 +246,7 @@ export function imageSource(store, {client, storage = null, poll = 500, now = st
                 if (lostSince !== null) { lostSince = null; store.upsert({id, meta: {reconnecting: null}}); }
                 misses = []; missed.delete(id);
                 const state = status.state === 'error' ? (status.error === 'cancelled' ? 'cancelled' : 'failed') : IMAGE_STATES[status.state] || 'running';
-                const percent = state === 'done' ? 1 : progress(status.stage, status.fraction, entry.withImages, status.overall);
+                const percent = state === 'done' ? 1 : status.stage === 'cloud' ? null : progress(status.stage, status.fraction, entry.withImages, status.overall);
                 const patch = {id, status: status.phase === 'cancelling' ? 'cancelling' : state, phase: status.stage || (state === 'queued' ? 'waiting' : ''),
                     percent, eta_seconds: finite(status.remaining_seconds) ? status.remaining_seconds : undefined,
                     position: state === 'queued' ? 1 : 0, meta: {report_id: status.report_id || row.meta?.report_id || null}};
@@ -256,7 +256,9 @@ export function imageSource(store, {client, storage = null, poll = 500, now = st
                     const blob = await clientOf(id).previewImage(entry.job).catch(() => null);
                     if (blob) { const url = objectURL(blob); if (preview) revokeURL(preview); preview = url; patch.meta.preview = url; }
                 }
-                if (state === 'done') patch.result = {file: status.file};
+                if (state === 'done') patch.result = {file: status.file,
+                    ...(status.backend && {backend: status.backend}),
+                    ...(Number.isInteger(status.width) && Number.isInteger(status.height) ? {width: status.width, height: status.height} : {})};
                 // The size the engine fell back to (too little memory), and what a queued picture waits for (image | video).
                 if (status.fitted) patch.meta.fitted = status.fitted;
                 if (state === 'queued' && status.waiting) patch.meta.waiting = status.waiting;
@@ -273,9 +275,9 @@ export function imageSource(store, {client, storage = null, poll = 500, now = st
         // request: what client.generate takes; options.meta.withImages says whether reference pictures went along.
         // A refusal because the worker is full drops the row and rejects with that code; the page says so in place.
         async submit(request, {view = 'image', meta = {}, client: own = null} = {}) {
-            const id = newId(), mine = own || client;
+            const id = newId(), mine = own || client, model = request.backend || request.model || null;
             if (own && own !== client) clients.set(id, own);
-            store.upsert({id, kind: 'image', source: 'image', status: 'submitting', prompt: meta.text ?? request.prompt ?? '', model: request.model || null,
+            store.upsert({id, kind: 'image', source: 'image', status: 'submitting', prompt: meta.text ?? request.prompt ?? '', model,
                 view, meta: {...meta, ...(own?.standIn === true ? {standIn: true} : {})}, percent: 0});
             // A refusal that carries only the catch-all code, with no stage or report, names the submit step; any other keeps its own.
             const stepped = (value, code) => {
@@ -292,7 +294,7 @@ export function imageSource(store, {client, storage = null, poll = 500, now = st
             try { reply = await mine.generate(request); }
             catch (error) { throw refuse(error?.code || 'generation_failed', stepped(error, error?.code)); }
             if (!reply?.job) throw refuse(reply?.error || 'generation_failed', stepped(reply, reply?.error));
-            keys[id] = {job: reply.job, model: request.model || null, withImages: Boolean(meta.withImages), created_at: store.get(id)?.created_at || now(), view};
+            keys[id] = {job: reply.job, model, withImages: Boolean(meta.withImages), created_at: store.get(id)?.created_at || now(), view};
             save();
             // Stopped while the request was on its way: the engine gets the cancel now that the job has a key.
             if (store.get(id)?.status === 'cancelling') { await source.cancel(store.get(id)).catch(() => {}); }
