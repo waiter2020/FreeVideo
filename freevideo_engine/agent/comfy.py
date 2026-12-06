@@ -367,9 +367,10 @@ class ComfyPort:
             return image_model.QWEN
         return image_model.choose(info, prefer)
 
-    def image_start(self, action, value):
+    def image_start(self, action, value, *, package_snapshot=None):
         try:
-            return self.image.start(action, value)['job']
+            options = {} if package_snapshot is None else {'package_snapshot': package_snapshot}
+            return self.image.start(action, value, **options)['job']
         except ValueError as error:
             from .jobs import IMAGE_ERRORS, IMAGE_WAIT_ERRORS
             code = getattr(error, 'code', str(error))

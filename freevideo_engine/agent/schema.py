@@ -51,6 +51,7 @@ def enum(values, **kw):
 
 
 JOB = string(13, pattern=r'^j[0-9a-f]{12}$')
+CLOUD_JOB = string(26, pattern=r'^ci[0-9a-f]{24}$')
 SESSION = string(13, pattern=r'^s[0-9a-f]{12}$')
 # What an agent may say it is doing before it answers. The page owns the words for each key.
 STAGES = ('reading', 'scripting', 'storyboarding', 'prompting', 'checking', 'assembling')
@@ -200,6 +201,18 @@ def generation_media(*, local=False, enhance=False):
                                         if not enhance else 'A first or last frame request does not take a voice reference.'), allOf=rules)
 
 
+def model_selection():
+    return obj(dict(
+        mode=enum(('auto', 'explicit')),
+        id=REF,
+        revision=string(128, pattern=r'^[A-Za-z0-9._:-]{1,128}$',
+                        description='Expected model revision from discovery or a plan.')),
+        ('mode',), allOf=[
+            {'if': {'properties': {'mode': {'const': 'explicit'}}},
+             'then': {'required': ['id']}, 'else': {'properties': {'id': False}}},
+        ], description='Auto selects a ready compatible local model. Explicit uses an ID from the model catalog.')
+
+
 def generate(*, local=False):
     return obj(dict(kind={'const': 'generate', 'type': 'string', 'default': 'generate'},
         prompt={'oneOf': [string(20000), obj({'from_job': JOB}, ('from_job',))]},
@@ -209,6 +222,7 @@ def generate(*, local=False):
         megapixels=number(.1, 16, default=.98), seconds=number(1.625, 60, default=10),
         seed=dict(number(0, 2**53 - 1, integer=True), type=['integer', 'null'], default=None),
         quality=enum(QUALITY, default='light'),
+        model_selection=model_selection(),
         sampling=obj(dict(two_pass={'type': 'boolean'}, base_steps=number(1, 32, integer=True),
                           refine_steps=number(1, 31, integer=True))),
         media=nullable(generation_media(local=local)),
@@ -229,7 +243,7 @@ def generate(*, local=False):
         allOf=[{'if': {'required': ['refine_from'], 'properties': {'refine_from': {'type': 'string'}}},
                 'then': {'properties': {k: False for k in ('prompt', 'width', 'height', 'aspect', 'megapixels',
                     'seconds', 'seed', 'quality', 'sampling', 'media', 'loras', 'preview', 'continue_from',
-                    'first_frame_reference', 'part_prompts')}},
+                    'first_frame_reference', 'part_prompts', 'model_selection')}},
                 'else': {'required': ['prompt']}},
                {'if': {'anyOf': [{'required': [k]} for k in ('aspect', 'megapixels')]},
                 'then': {'not': {'anyOf': [{'required': [k]} for k in ('width', 'height')]}}},
@@ -288,7 +302,9 @@ def image(*, local=False):
         prompt=dict(type='string', minLength=1, maxLength=2000),
         width=number(256, 4096, integer=True), height=number(256, 4096, integer=True),
         aspect=enum(IMAGE_ASPECTS, description='Instead of width and height; 1:1 when all three are omitted.'),
-        model=enum(('minimax-h3-image', 'qwen-image-2.1-turbo'), description='The picture model family. Omit it to use the active image package in Settings when available.'),
+        model=enum(('minimax-h3-image', 'qwen-image-2.1-turbo', 'moss-image-sft'),
+                   description='The picture model family. Use model_selection to choose an exact package.'),
+        model_selection=model_selection(),
         tier=enum(('standard', 'high'), description='With aspect on H3 Image: standard is about 4 MP, high about 16 MP. Not used by Qwen.'),
         seed=nullable(number(-(2**53 - 1), 2**53 - 1, integer=True)),
         loras=image_loras(),
@@ -309,15 +325,33 @@ def image(*, local=False):
                    key: number(256, 2048, integer=True, multipleOf=32) for key in ('width', 'height')}}},
                {'if': {'required': ['width']}, 'then': {'required': ['height']}},
                {'if': {'required': ['height']}, 'then': {'required': ['width']}},
+               {'not': {'required': ['model', 'model_selection']}},
                {'if': {'required': ['aspect']},
                 'then': {'not': {'anyOf': [{'required': ['width']}, {'required': ['height']}]}}}],
         **{'x-job-kind': 'image'})
 
 
+def cloud_image():
+    return obj(dict(
+        backend=enum(('grok-oauth', 'xai-api')),
+        prompt=string(2000),
+        aspect=enum(('1:1', '16:9', '9:16', '4:3', '3:4', '3:2', '2:3', 'auto')),
+        resolution=enum(('1k', '2k')),
+        images=array(FILE, high=5, description='FreeVideo input files, such as files returned by freevideo_add_media.'),
+        ref=REF,
+    ), ('backend', 'prompt'), allOf=[
+        {'if': {'properties': {'backend': {'const': 'grok-oauth'}}},
+         'then': {'properties': {'images': array(FILE, high=3), 'resolution': enum(('1k',))}}},
+    ])
+
+
 def image_result():
-    return obj(dict(file=FILE, url=string(), width=number(256, 4096, integer=True),
-        height=number(256, 4096, integer=True), seed=number(-(2**53 - 1), 2**53 - 1, integer=True),
-        thumbnail=string()), ('file', 'url', 'width', 'height', 'thumbnail'))
+    return obj(dict(file=FILE, url=string(), width=number(256, 8192, integer=True),
+        height=number(256, 8192, integer=True), seed=number(-(2**53 - 1), 2**53 - 1, integer=True),
+        thumbnail=string(), package_id=REF,
+        model_used=obj(dict(id=REF, kind={'const': 'image'}, backend={'const': 'local'},
+                            family=string(64), revision=string(128)), ('id', 'kind', 'backend', 'family', 'revision'))),
+        ('file', 'url', 'width', 'height', 'thumbnail'))
 
 
 def enhance(*, local=False):
@@ -531,12 +565,20 @@ def contracts(*, local=False):
         ('GET', '/guide'): route('Read the prompt and API guide'),
         ('GET', '/schema'): route('Read job schemas'),
         ('GET', '/openapi.json'): route('Read the API contract'),
+        ('GET', '/models'): route('List local model packages and available cloud providers',
+            query=obj({'kind': enum(('video', 'image', 'cloud_image'))})),
         ('GET', '/capabilities'): route('Read device capabilities', query=obj(dict(
             aspect=dict(generate()['properties']['aspect'], default='16:9'),
             width={k: v for k, v in generate()['properties']['width'].items() if k != 'default'},
             height={k: v for k, v in generate()['properties']['height'].items() if k != 'default'}, task=enum(('t2va', 'i2va', 'l2va', 'fl2va', 'ref2va'), default='t2va'),
             adapters=number(0, 1, integer=True, default=0), references=string(16384)))),
         ('POST', '/plan'): route('Validate and plan a generation', body=job),
+        ('POST', '/cloud-images'): route('Generate a picture with an authorized cloud provider',
+            body=cloud_image(), status=201, idempotent=True, local=True),
+        ('GET', '/cloud-images/{id}'): route('Read a cloud image job',
+            path=obj({'id': CLOUD_JOB}, ('id',)), local=True),
+        ('POST', '/cloud-images/{id}/cancel'): route('Cancel a cloud image job',
+            body=EMPTY, optional_body=True, path=obj({'id': CLOUD_JOB}, ('id',)), local=True),
         ('POST', '/jobs'): route('Submit generation, prompt enhancement, visual questions or clip assembly',
             body={'oneOf': [job, batch_schema(local=local)], 'x-submission': True, 'description': 'x-submission selects diagnostics for the single job or batch branch.'}, status=201, idempotent=True),
         ('GET', '/jobs'): route('List jobs', query=obj(dict(status=string(128,
@@ -1516,6 +1558,7 @@ def request_contract(method, path, *, local=False):
     key = method, path
     if key not in definitions:
         path = re.sub(r'/jobs/j[0-9a-f]{12}/', '/jobs/{id}/', path)
+        path = re.sub(r'/cloud-images/ci[0-9a-f]{24}(?=/|$)', '/cloud-images/{id}', path)
         path = re.sub(r'/cast/c[0-9a-f]{12}(?=/|$)', '/cast/{id}', path)
     definition = definitions.get((method, path))
     return definition['body'] if definition else None
@@ -1744,8 +1787,13 @@ def openapi():
 
 TOOL_ENDPOINTS = {
     'freevideo_status': ('GET', ''), 'freevideo_capabilities': ('GET', '/capabilities'),
+    'freevideo_models': ('GET', '/models'),
+    'freevideo_generate_cloud_image': ('POST', '/cloud-images'),
+    'freevideo_cloud_image_job': ('GET', '/cloud-images/{id}'),
+    'freevideo_cancel_cloud_image': ('POST', '/cloud-images/{id}/cancel'),
     'freevideo_prompt_guide': ('GET', '/guide'), 'freevideo_schema': ('GET', '/schema'),
-    'freevideo_plan': ('POST', '/plan'), 'freevideo_submit_batch': ('POST', '/jobs'),
+    'freevideo_plan': ('POST', '/plan'), 'freevideo_plan_image': ('POST', '/plan'),
+    'freevideo_submit_batch': ('POST', '/jobs'),
     'freevideo_job': ('GET', '/jobs/{id}'), 'freevideo_wait': ('GET', '/jobs/{id}'),
     'freevideo_jobs': ('GET', '/jobs'), 'freevideo_cancel': ('POST', '/jobs/{id}/cancel'),
     'freevideo_resume': ('POST', '/jobs/{id}/resume'), 'freevideo_add_media': ('POST', '/media'),
@@ -1905,20 +1953,22 @@ def _tool_schema(name):
                     'not': {'anyOf': [{'required': ['shots']}, {'required': ['total_seconds']}]}},
                    {'properties': {'type': {'const': 'plan'}}, 'required': ['shots'],
                     'not': {'required': ['text']}}])
-    if name in TOOL_KINDS or name == 'freevideo_plan':
-        kind = TOOL_KINDS.get(name, 'generate')
+    if name in TOOL_KINDS or name in ('freevideo_plan', 'freevideo_plan_image'):
+        kind = TOOL_KINDS.get(name, 'image' if name == 'freevideo_plan_image' else 'generate')
         value = KINDS[kind](local=True)
         value['properties'].pop('kind')
         if kind == 'image':
             value.pop('allOf')  # Said in the field descriptions instead; the job is still checked when submitted.
         value['required'] = [k for k in value.get('required', []) if k != 'kind']
-        if name != 'freevideo_plan':
+        if name in TOOL_KINDS:
             value['properties']['wait'] = dict(CLIENT_WAIT, default=0 if kind == 'generate' else 25)
         return value
     if name in TOOL_ENDPOINTS:
         method, suffix = TOOL_ENDPOINTS[name]
         contract = contracts(local=True)[method, suffix]
         value = deepcopy(contract['query'] if method == 'GET' else contract['body'])
+        if name == 'freevideo_generate_cloud_image':
+            value['required'].append('ref')
         if name == 'freevideo_submit_batch':
             return batch_schema(local=True)
         if name == 'freevideo_add_media':

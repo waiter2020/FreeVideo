@@ -972,7 +972,7 @@ def installation(source=None, environ=None):
     return root, plain_data(machine)
 
 
-def require_fast_model(machine, mode, *, environ=None, package_id=None):
+def require_fast_model(machine, mode, *, environ=None, package_id=None, repair_receipts=True):
     """Check hardware and verify the requested adapter before enqueueing or starting it."""
     from . import fast_tier
     if machine.get('video_model') is False:
@@ -980,7 +980,8 @@ def require_fast_model(machine, mode, *, environ=None, package_id=None):
     env = os.environ if environ is None else environ
     fast_tier.validate_setup(fast_tier.setup_reason(machine))
     model_root = Path(env.get('FREEVIDEO_MODEL_ROOT') or machine['model_root']).expanduser()
-    return fast_tier.resolve(model_root, mode, engine_root=machine.get('root'), package_id=package_id)
+    return fast_tier.resolve(model_root, mode, engine_root=machine.get('root'), package_id=package_id,
+                            repair_receipts=repair_receipts)
 
 
 def validate_request(prompt, width, height, seconds, seed, *, continue_from=None, frames=None,

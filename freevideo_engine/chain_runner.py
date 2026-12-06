@@ -1063,6 +1063,9 @@ class ChainRunner:
                 # Receipt first: a crash after submission cannot replay this prompt.
                 self._save(record)
                 prompt = deepcopy(record['snapshot']['prompt'])
+                if (record.get('client_id') or '').startswith('agent:'):
+                    # Older Agent receipts omitted this widget. Their model is still VDN when resumed.
+                    prompt[record['node']]['inputs'].setdefault('native_h3_preset', '')
                 block_inputs = dict(block['inputs'])
                 block_inputs.update(index=block['index'], count=len(record['blocks']),
                                     original_audio=block.get('original_audio') is not None)

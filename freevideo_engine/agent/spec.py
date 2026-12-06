@@ -250,7 +250,7 @@ def saved_length(canvas, spec):
     return planned['frames'], planned['frames'] / canvas['fps']
 
 
-def normalize(value, *, port=None):
+def normalize(value, *, port=None, video_editor=False):
     # Local Python callers retain local media refs. HTTP validates its stricter
     # (content-only) schema first; the client adapts local refs before transport.
     contract.validate_job(value, local=True)
@@ -260,6 +260,7 @@ def normalize(value, *, port=None):
     value = contract.defaults(contract.KINDS[kind](local=True), value)
     result = dict(kind=kind, **_common(value))
     if kind == 'generate':
+        from . import video_models
         result['force_regenerate'] = value['force_regenerate']
         if value.get('release_gpu_after'):
             result['release_gpu_after'] = True
@@ -283,6 +284,7 @@ def normalize(value, *, port=None):
                 result['part_prompts'] = list(value['part_prompts'])
             result['loras'] = [dict(name=row, strength=1.) if isinstance(row, str) else {'strength': 1., **row}
                                for row in value['loras']]
+            video_models.bind(result, original, canvas, port, editor=video_editor)
             if port is not None:
                 result['single_max_frames'] = single_frame_limit(result, port=port)
             result['frames'], result['output_seconds'] = saved_length(canvas, result)
@@ -317,7 +319,7 @@ def normalize(value, *, port=None):
         # The size is final only when the model is: a shape without width and height is sized again for H3 Image.
         if 'width' not in value:
             result['aspect'] = value.get('aspect', '1:1')
-        result.update({k: value[k] for k in ('model', 'tier') if k in value})
+        result.update({k: value[k] for k in ('model', 'model_selection', 'tier') if k in value})
         if value.get('seed') is not None:
             result['seed'] = value['seed']
         if value.get('people'):
@@ -373,11 +375,12 @@ def upscale_factor(spec):
 def comfy_prompt(spec, node, *, prompt, assets, refine_from=''):
     """The ComfyUI API-format graph for one generate job; media are files in ComfyUI input."""
     from ..lora_triggers import apply_triggers
+    from .video_models import prompt_inputs
     prompt = apply_triggers(prompt, spec.get('loras', []))
     inputs = dict(text=prompt, width=spec['width'], height=spec['height'], seconds=spec['seconds'],
                   seed=spec['seed'], two_pass=spec['two_pass'], base_steps=spec['base_steps'],
                   refine_steps=spec['refine_steps'], force_regenerate=spec['force_regenerate'],
-                  preview=spec['preview'], refine_from=refine_from)
+                  preview=spec['preview'], refine_from=refine_from, **prompt_inputs(spec))
     if spec.get('first_frame_reference'):
         # Every part of the video carries it; the part that continues nothing ignores it.
         inputs['first_frame_reference'] = True
@@ -404,7 +407,7 @@ def upscale_prompt(node, preview_video):
     """A second pass of a finished preview; the bridge restores the preview's own request."""
     inputs = dict(text='(continues the preview request)', width=1344, height=768, seconds=10., seed=0,
                   two_pass=True, base_steps=8, refine_steps=3, force_regenerate=False, preview=False,
-                  refine_from=preview_video)
+                  refine_from=preview_video, native_h3_preset='')
     return {node: {'class_type': 'FreeVideoGenerate', 'inputs': inputs, '_meta': {'title': 'FreeVideo · Second pass'}}}
 
 

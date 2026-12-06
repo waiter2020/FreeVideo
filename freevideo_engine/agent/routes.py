@@ -340,7 +340,9 @@ def plan(port, value, jobs=None):
     canvas = geometry(spec['width'], spec['height'], seconds=spec['seconds'])
     # What the job will sample, decided as the generation decides it: a preview keeps the requested canvas and its
     # half-size first pass; a small size is rendered larger; the factor is the one the job's graph carries.
-    sampled, _ = sampling_canvas(canvas, staged=spec['preview'])
+    from .video_models import NATIVE
+    sampled = canvas if (spec.get('resolved_model') or {}).get('backend') == NATIVE else sampling_canvas(
+        canvas, staged=spec['preview'])[0]
     passes = sampling_plan(sampled, spec['two_pass'], spec['task'], base_steps=spec['base_steps'],
                            refine_steps=spec['refine_steps'], staged=spec['preview'], scale=specs.upscale_factor(spec))
     result['geometry'] = {k: canvas[k] for k in ('width', 'height', 'frames', 'seconds', 'fps', 'latent_frames')}
@@ -483,6 +485,14 @@ def register():
     thumbnails = asyncio.Semaphore(1)
     upload_decoders = asyncio.Semaphore(1)
     import_lock = asyncio.Lock()
+    cloud_jobs = None
+
+    def cloud_images():
+        nonlocal cloud_jobs
+        if cloud_jobs is None:
+            from .cloud_images import CloudImageJobs
+            cloud_jobs = CloudImageJobs(port)
+        return cloud_jobs
 
     def expected(root=None):
         from ..comfy_bridge import installation_root
@@ -657,7 +667,7 @@ def register():
                                 if suffix == '/imports' else {})
                     value.update(message='The upload must be at most %d bytes; a larger payload was received.' % limit,
                                  details=[dict(limit_bytes=limit, **location)], next='Reduce the payload to at most %d bytes and retry.' % limit)
-                if error.code == 'busy':
+                if error.code == 'busy' and not suffix.startswith('/cloud-images'):
                     entries = (await asyncio.to_thread(jobs.queue_view))['entries']
                     value = errors.build('busy', owner=entries[0]['owner'] if entries else 'ui')
                 return reply({'error': value}, getattr(error, 'status', errors.ERRORS[value['code']][0]))
@@ -1738,6 +1748,25 @@ def register():
                 details=[dict(field='/query', allowed='the same parameters as /freevideo/capabilities')]) from None
         return reply(value)
 
+    @routes.get(PREFIX + '/models')
+    @guarded
+    async def models(request):
+        from . import image_models, video_models
+        kind = request[query_key].get('kind')
+        rows = []
+        if kind in (None, 'video'):
+            rows.extend(await asyncio.to_thread(video_models.catalog, port))
+        if kind in (None, 'image'):
+            rows.extend(await asyncio.to_thread(image_models.catalog, port))
+        if kind in (None, 'cloud_image'):
+            try:
+                access.check(request, local=True)
+            except JobError:
+                pass  # Cloud accounts are local to this installation.
+            else:
+                rows.extend(dict(row, kind='cloud_image') for row in await asyncio.to_thread(cloud_images().catalog))
+        return reply(dict(models=rows))
+
     @routes.get(PREFIX + '/guide')
     @guarded
     async def guide(request):
@@ -1759,7 +1788,49 @@ def register():
     @routes.post(PREFIX + '/plan')
     @guarded
     async def plan_route(request):
-        return reply(await asyncio.to_thread(plan, port, await body(request), jobs))
+        value = await body(request)
+        if value.get('kind') == 'image':
+            from . import image_models
+            normalized = specs.normalize(value)
+            model = await asyncio.to_thread(image_models.resolve, port, normalized)
+            family = model['family'] if model else await asyncio.to_thread(
+                port.image_model, normalized.get('model'),
+                prefer='qwen-image-2.1-turbo' if normalized.get('people') else None)
+            width, height = image_models.dimensions(family, normalized)
+            return reply(dict(kind='image', width=width, height=height, model_used=model or dict(family=family)))
+        result = await asyncio.to_thread(plan, port, value, jobs)
+        if result['spec'].get('resolved_model'):
+            result['model_used'] = result['spec']['resolved_model']
+        elif result['spec']['kind'] == 'generate':
+            result['model_used'] = dict(id='vdn', backend='vdn')
+        return reply(result)
+
+    @routes.post(PREFIX + '/cloud-images')
+    @guarded
+    async def submit_cloud_image(request):
+        value = dict(await body(request))
+        header = request.headers.get('Idempotency-Key')
+        ref = value.pop('ref', None)
+        if header is not None:
+            contract.validate(contract.REF, header)
+        if ref and header and ref != header:
+            raise JobError('idempotency_conflict', 'Conflicting cloud image request keys')
+        if not (ref or header):
+            raise JobError('invalid_request', 'Supply a stable ref for the cloud image request')
+        job = await asyncio.to_thread(cloud_images().submit, value, ref=ref or header, client=request['agent_client'])
+        return reply(job, 201)
+
+    @routes.get(PREFIX + '/cloud-images/{id}')
+    @guarded
+    async def read_cloud_image(request):
+        return reply(await asyncio.to_thread(cloud_images().get, request.match_info['id'],
+                                             client=request['agent_client']))
+
+    @routes.post(PREFIX + '/cloud-images/{id}/cancel')
+    @guarded
+    async def cancel_cloud_image(request):
+        return reply(await asyncio.to_thread(cloud_images().cancel, request.match_info['id'],
+                                             client=request['agent_client']))
 
     @routes.post(PREFIX + '/jobs')
     @guarded

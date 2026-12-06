@@ -22,6 +22,7 @@ from .client import ApiError, Client, DONE
 JOB_WAIT = 45.  # freevideo_wait only; the other waits keep 25 s. Fewer empty turns, each of which carries the whole context again.
 PROTOCOLS = ('2025-06-18', '2025-03-26', '2024-11-05')
 INSTRUCTIONS = """FreeVideo generates videos (MiniMax H3) and pictures on this computer's GPU. A request for a picture alone is one freevideo_generate_image call: no video prompt guide, no plan, no video job.
+When model choice matters, read freevideo_models. Use model_selection with mode=explicit and a catalog id, or mode=auto to select a compatible local model. Pass the revision returned by a plan to detect changes. Video requests with no selection use FreeVideo VDN. Cloud pictures use freevideo_generate_cloud_image only when the provider is authorized and the task calls for cloud use. Poll freevideo_cloud_image_job with the returned id. Reuse ref for the same request, and never replay an interrupted cloud request that may already have been sent.
 Start with freevideo_status and freevideo_capabilities. Picture editing, storyboards (submit_batch), editor operations and plan are not listed in full: freevideo_tool_help {name} gives the schema, freevideo_call runs them. If a parameter is unclear, read the schema or check with freevideo_plan; do not submit a test job. Write prompts as the guide says (freevideo_prompt_guide): English sections
 integrated_multimodal_description / overall_soundscape / non_diegetic_music, [Shot N] cuts, (S1) <d>[Language] ...</d>
 dialogue. Generation uses continuous chains and takes minutes: submit, then call freevideo_wait (up to 45 seconds; it returns as soon as the job ends)
@@ -44,10 +45,15 @@ def tool_list():
     write = {'readOnlyHint': False, 'destructiveHint': False, 'openWorldHint': False}
     rows = [dict(name='freevideo_status', title='FreeVideo status', description='Readiness, limits, quality levels, aspects, installed LoRAs, local VLM and the queue.', annotations=read),
         dict(name='freevideo_capabilities', title='Device capabilities', description='Read the same capability cache as the studio. computing means retry after retry_after_seconds.', annotations=read),
+        dict(name='freevideo_models', title='List generation models', description='Discover model IDs, revisions, readiness and constraints for video, local images and authorized cloud image providers. Optional kind filters the list.', annotations=read),
+        dict(name='freevideo_generate_cloud_image', title='Generate a cloud picture', description='Send the prompt and optional input pictures to the explicit Grok OAuth or xAI API provider. That provider must be enabled for Agent use in local Settings. May incur provider charges. Supply a stable ref and read the indicated job until it ends.', annotations=dict(write, openWorldHint=True)),
+        dict(name='freevideo_cloud_image_job', title='Cloud picture status', description='Get progress, result or error for a cloud picture job.', annotations=read),
+        dict(name='freevideo_cancel_cloud_image', title='Cancel a cloud picture', description='Stop a cloud picture job. A request already sent to the provider may still be charged.', annotations=dict(write, destructiveHint=True)),
         dict(name='freevideo_asset', title='Retrieve a library asset', description='Download a saved video or thumbnail through authenticated HTTP to target. Use a library_id from a job or library.', annotations=write),
         dict(name='freevideo_prompt_guide', title='H3 prompt guide', description='How to write prompts: sections, shots and cuts, camera motion, dialogue, references, short-drama tips, and a full example.', annotations=read),
         dict(name='freevideo_schema', title='Job JSON Schemas', description='JSON Schemas of every job kind and of image edit recipes.', annotations=read),
-        dict(name='freevideo_plan', title='Plan a job', description="Validate a job without running it: actual frames/seconds, sampling passes, warnings and a time estimate from this computer's history. Same fields as freevideo_generate.", annotations=read),
+        dict(name='freevideo_plan', title='Plan a video job', description="Validate a video without running it: resolved model, actual frames/seconds, sampling passes, warnings and a time estimate when available. Same fields as freevideo_generate.", annotations=read),
+        dict(name='freevideo_plan_image', title='Plan a local image job', description='Resolve the local model package and check its supported options without sending a generation request.', annotations=read),
         dict(name='freevideo_generate', title='Generate a video', description='Generate one video from an H3 prompt, up to 60 seconds. Under 30 s defaults to one generation if the device supports this size and quality; unknown limits use 15 s. Otherwise the video is cut into as few parts as possible, each continuing part 10 s or longer where the length allows and never under 5 s, and how many parts depends on how long this computer can generate in one run; the parts continue and join automatically. Prefer a new shot with its reference pictures wherever the film can cut; continue only a take, action or sound that must stay unbroken. Use this for any single video, also after freevideo_enhance_prompt (pass its job id as prompt, {from_job: id}); the drama tools are only for a film of several separately chosen shots. Optionally from first/last frames or references (files, local paths, or frames of earlier jobs). Returns the job; with wait, its result (video path and URL).', annotations=write),
         dict(name='freevideo_generate_image', title='Generate a picture', description='Generate a picture from a prompt, on its own or as a first frame. It uses the active image package in Settings when available; model names a supported family. With aspect, H3 Image makes about 4 MP, or about 16 MP with tier high; a smaller width and height gives the same shape at 4 MP, not scaled back (the result states the real width and height; make it smaller with the picture editing tool). With images, change or combine input pictures; with people, make a first frame with them near the places you say, in the scene from scene_image or the prompt. The result is an input file to use as a first frame, as a reference, or in images again.', annotations=write),
         dict(name='freevideo_submit_batch', title='Submit a storyboard', description='Submit several jobs at once. Each row is a job object with "kind" (generate default, assemble, vlm, enhance, image) and an optional "ref"; later rows use "@ref" wherever a job id is expected (from_job, after, clips, refine_from). FreeVideo runs them in dependency order.', annotations=write),
@@ -102,7 +108,8 @@ def hidden_tools():
     """Tools whose full schemas stay out of tools/list: every client sends the whole list with every request,
     and these are the largest and the least often used. They are described by name and listed in the help tool."""
     from .schema import IMAGE_TOOLS
-    return frozenset(IMAGE_TOOLS.values()) | {'freevideo_submit_batch', 'freevideo_edit_image', 'freevideo_editor_operations', 'freevideo_plan'}
+    return frozenset(IMAGE_TOOLS.values()) | {'freevideo_submit_batch', 'freevideo_edit_image', 'freevideo_editor_operations',
+                                            'freevideo_plan', 'freevideo_plan_image'}
 
 
 def listed_tools(rows=None):
@@ -329,6 +336,14 @@ class Server:
             return c.capabilities(), []
         if name == 'freevideo_capabilities':
             return c.capability_table(**args), []
+        if name == 'freevideo_models':
+            return c.get('/models', **args), []
+        if name == 'freevideo_generate_cloud_image':
+            return c.post('/cloud-images', args), []
+        if name == 'freevideo_cloud_image_job':
+            return c.get('/cloud-images/' + args['id']), []
+        if name == 'freevideo_cancel_cloud_image':
+            return c.post('/cloud-images/' + args['id'] + '/cancel', {}), []
         if name == 'freevideo_asset':
             return dict(id=args['id'], path=str(c.asset(args['id'], args['target'],
                                                       thumbnail=args.get('thumbnail', False)))), []
@@ -338,6 +353,8 @@ class Server:
             return c.schema(), []
         if name == 'freevideo_plan':
             return c.plan(dict(args, kind='generate')), []
+        if name == 'freevideo_plan_image':
+            return c.plan(dict(args, kind='image')), []
         from .schema import TOOL_KINDS
         if name in TOOL_KINDS:
             kind = TOOL_KINDS[name]

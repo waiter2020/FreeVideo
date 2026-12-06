@@ -27,8 +27,17 @@ export function cloudImageSettings({client, t, active}) {
     key.placeholder = t('xAI API key', 'xAI API 密钥'); key.setAttribute('aria-label', key.placeholder);
     const useKey = button(t('Use key', '使用密钥'), {kind: 'fill'}), clearKey = button(t('Clear key', '清除密钥'));
     const keyRow = row({title: t('API key', 'API 密钥'), end: [field(key, {mono: true}), useKey, clearKey], cls: 'st-cloud-key'});
+    function agentAccess(backend, title) {
+        const input = el('input'); input.type = 'checkbox'; input.setAttribute('aria-label', title);
+        const control = row({title, end: [input]});
+        input.addEventListener('change', () => void run('set_agent_access', {backend, enabled: input.checked}));
+        return {input, control};
+    }
+    const grokAgent = agentAccess('grok-oauth', t('Allow Agents to use Grok account', '允许 Agent 使用 Grok 账户'));
+    const apiAgent = agentAccess('xai-api', t('Allow Agents to use xAI API', '允许 Agent 使用 xAI API'));
     const status = el('p', 'st-state'); status.setAttribute('role', 'status'); status.hidden = true;
-    element.append(groupHead(t('Cloud image models', '云端图像模型'), refresh), card(grok.element, device.element, provider.element, keyRow.element),
+    element.append(groupHead(t('Cloud image models', '云端图像模型'), refresh),
+        card(grok.element, device.element, grokAgent.control.element, provider.element, keyRow.element, apiAgent.control.element),
         groupNote(t('Grok sign-in uses your Grok plan. xAI API is billed separately. Cloud requests send your prompt and selected references to xAI.',
             '使用 Grok 账户登录会消耗 Grok 套餐额度。xAI API 单独计费。使用云端模型时，提示词和所选参考图会发送给 xAI。')), status);
 
@@ -39,6 +48,9 @@ export function cloudImageSettings({client, t, active}) {
         element.hidden = !rows.length;
         const a = grokAccount(), b = api(), signingIn = a?.auth_state === 'signing_in';
         grok.element.hidden = !a; provider.element.hidden = keyRow.element.hidden = !b;
+        grokAgent.control.element.hidden = !a; apiAgent.control.element.hidden = !b;
+        grokAgent.input.checked = a?.agent_enabled === true; apiAgent.input.checked = b?.agent_enabled === true;
+        grokAgent.input.disabled = apiAgent.input.disabled = Boolean(pending);
         grok.sub.hidden = provider.sub.hidden = false;
         grok.sub.textContent = a?.code && !a.ready ? imageGenError(a.code, null, t) : cloudImageStatus(a);
         provider.sub.textContent = cloudImageStatus(b);

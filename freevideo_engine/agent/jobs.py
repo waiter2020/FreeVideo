@@ -1038,7 +1038,7 @@ class Jobs:
         payload = dict(value, **({'takes': takes} if takes != 1 else {}))
         return self.submit_request(payload, client=client, parent=parent, editor=editor)[0]
 
-    def warm_capabilities(self, inputs):
+    def warm_capabilities(self, inputs, *, video_editor=False):
         """Before Jobs.lock: each row waits here (length.WAIT_SECONDS at most) for a size asked for the first time."""
         from .routes import substitute
         names = {}
@@ -1047,7 +1047,7 @@ class Jobs:
             if isinstance(raw.get('ref'), str):
                 names[raw['ref']] = specs.new_id()  # Stands in for the id this row gets under the lock.
             try:
-                specs.normalize(item, port=self.port)
+                specs.normalize(item, port=self.port, video_editor=video_editor)
             except Exception:
                 pass  # The locked pass reports it, in batch order.
 
@@ -1061,7 +1061,7 @@ class Jobs:
                 if replay is not None:
                     return replay, True
         inputs = value['jobs'] if batch else [value]
-        self.warm_capabilities(inputs)
+        self.warm_capabilities(inputs, video_editor=editor is not None)
         with self.lock:
             # Another submit may have committed the same key while its tables warmed.
             receipt, replay = self.idempotency('submit', value, key, client)
@@ -1079,7 +1079,7 @@ class Jobs:
                 from .routes import substitute
                 item = substitute(item, names)
                 try:
-                    normalized = specs.normalize(item, port=_Warmed(self.port))
+                    normalized = specs.normalize(item, port=_Warmed(self.port), video_editor=editor is not None)
                     self.resolve_image_cast(normalized)
                 except specs.SpecError as error:
                     problems.extend(schema.prefix_diagnostic(e, prefix) for e in error.errors)
@@ -1508,6 +1508,8 @@ class Jobs:
             result['parent'] = deepcopy(row['parent'])
         if row.get('chain_id'):
             result['chain_id'] = row['chain_id']
+        if spec.get('resolved_model'):
+            result['model_used'] = deepcopy(spec['resolved_model'])
         if row['kind'] == 'generate':
             result.update(cancel_requested=row.get('cancel_requested', False), attempt=row.get('attempt', 1))
             note = spec.get('sampling_note')
@@ -1536,6 +1538,8 @@ class Jobs:
             result['progress'] = dict(phase='complete', fraction=1.)
         if row.get('result') is not None:
             result['result'] = result_view(row['result']) if row['kind'] == 'generate' else assets.public(row['result'])
+            if row['kind'] == 'generate' and spec.get('resolved_model') and isinstance(result['result'], dict):
+                result['result']['model_used'] = deepcopy(spec['resolved_model'])
         if row.get('error') is not None:
             result['error'] = row['error'] if row['error'].get('request_id') else errors.build(
                 row['error'].get('code'), details=row['error'].get('details'), request=row.get('request_id'),
@@ -2369,9 +2373,14 @@ class Jobs:
 
     # Local image generation ----------------------------------------------------------------------------
     def resolve_image_cast(self, spec):
-        """Pin character card pictures before saving the job, including across restarts/replays."""
+        """Pin selected model packages and character card pictures before saving an image job."""
         if spec['kind'] != 'image':
             return
+        from . import image_models
+
+        selected = image_models.resolve(self.port, spec)
+        if selected is not None:
+            spec['resolved_model'] = selected
         for i, person in enumerate(spec.get('people', [])):
             identity = person.get('cast')
             if identity is None:
@@ -2405,22 +2414,23 @@ class Jobs:
         return True
 
     def start_image(self, row):
+        from . import image_models
+
         spec = row['spec']
         row['_phase'] = 'preparing images'
         value = {k: spec[k] for k in ('width', 'height', 'seed', 'loras') if k in spec}
         # People are placed by the Qwen composer when it is installed; every other request goes to the installed
         # or chosen model, and a shape without width and height is sized for it (H3 Image starts at 4 MP).
-        model = self.port.image_model(spec.get('model'), prefer='qwen-image-2.1-turbo' if spec.get('people') else None)
-        if model != 'qwen-image-2.1-turbo' or spec.get('model'):
+        selected = spec.get('resolved_model')
+        model = (selected['family'] if selected is not None else
+                 self.port.image_model(spec.get('model'), prefer='qwen-image-2.1-turbo' if spec.get('people') else None))
+        if selected is not None:
+            value['package'] = selected['id']
+        if model != 'qwen-image-2.1-turbo' or spec.get('model') or selected is not None:
             value['model'] = model
-        from ..image_gen import image_model
-        if 'aspect' in spec:
-            value.update(zip(('width', 'height'), image_model.size(model, spec['aspect'], spec.get('tier', 'standard')) or
-                             (spec['width'], spec['height'])))
-        elif model == 'qwen-image-2.1-turbo' and max(value['width'], value['height']) > 2048:
+        if 'aspect' not in spec and model == 'qwen-image-2.1-turbo' and max(value['width'], value['height']) > 2048:
             raise JobError('invalid_request', IMAGE_ERRORS['invalid_request'])
-        else:
-            value.update(zip(('width', 'height'), image_model.at_least_four_megapixels(model, value['width'], value['height'])))
+        value['width'], value['height'] = image_models.dimensions(model, spec)
         if spec.get('people'):
             # A first frame: the people's pictures at the asked places, in the scene shown or described.
             action = 'compose'
@@ -2432,12 +2442,13 @@ class Jobs:
         else:
             action = 'generate'
             value.update(prompt=spec['prompt'], images=[image_reference(self.port, name) for name in spec['images']])
-            metadata = spec.get('metadata') or {}
-            if metadata.get('cast_card') and metadata.get('cast_part') == 'back':
+            metadata = spec.get('metadata')
+            if isinstance(metadata, dict) and metadata.get('cast_card') and metadata.get('cast_part') == 'back':
                 value['cast_view'] = 'back'
         if row.get('_cancel'):
             raise JobError('cancelled', IMAGE_ERRORS['cancelled'])
-        row['_image'] = self.port.image_start(action, value)
+        options = {} if selected is None else {'package_snapshot': (selected['id'], selected['revision'])}
+        row['_image'] = self.port.image_start(action, value, **options)
         row['_phase'] = 'starting'
         row.pop('waiting_for', None)
         self.touch(row, status='running', started_at=self.clock())
@@ -2455,6 +2466,8 @@ class Jobs:
             row['_phase'] = state.get('stage') if phase == 'progress' else phase
         elif phase == 'complete':
             from PIL import Image
+            from . import image_models
+
             relative = state['file']
             with Image.open(self.port.input_path(relative)) as picture:
                 width, height = picture.size
@@ -2463,6 +2476,9 @@ class Jobs:
             seed = state.get('seed', row['spec'].get('seed'))
             if seed is not None:
                 result['seed'] = seed
+            if state.get('package_id') and state.get('package_revision'):
+                result['model_used'] = image_models.used(state['package_id'], state['model'], state['package_revision'])
+                result['package_id'] = state['package_id']
             self.finish(row, 'succeeded', result=result)
         elif phase == 'cancelled':
             self.finish(row, 'cancelled', error=dict(code='cancelled'))

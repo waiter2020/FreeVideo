@@ -192,7 +192,7 @@ def default_present(root, spec=None, *, mode=DEFAULT_MODE, names=None):
     return (names is None or len(files) == len(names)) and all(_receipted(root, row, ledger) for row in files)
 
 
-def default_files(root=None, spec=None, *, mode=DEFAULT_MODE, names=None):
+def default_files(root=None, spec=None, *, mode=DEFAULT_MODE, names=None, repair_receipts=True):
     """Map verified engine files for the selected mode to their catalog names."""
     spec = spec or catalog()
     root = io_path(root if root is not None else model_folder())
@@ -201,7 +201,7 @@ def default_files(root=None, spec=None, *, mode=DEFAULT_MODE, names=None):
     for row in _engine_rows(spec, mode, names):
         path = _target(root, row)
         there = _receipted(root, row, ledger)
-        if not there:
+        if not there and repair_receipts:
             identity = _verified_identity(path, row, lambda: None)
             if identity is not None:
                 _receive(root, spec, ledger, row, identity)

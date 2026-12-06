@@ -127,7 +127,7 @@ async def _request(endpoint, key, payload, stop):
         await asyncio.gather(task, return_exceptions=True)
 
 
-def generate(key, prompt, images, aspect, resolution, stop):
+def generate(key, prompt, images, aspect, resolution, stop, *, before_submit=None):
     """Submit one paid request from the image worker and return the decoded picture bytes."""
     if not valid_bearer(key):
         raise ProviderError('cloud_auth')
@@ -145,4 +145,6 @@ def generate(key, prompt, images, aspect, resolution, stop):
     elif references:
         payload['images'] = references
     endpoint = ENDPOINT + ('edits' if references else 'generations')
+    if before_submit is not None:
+        before_submit()
     return asyncio.run(_request(endpoint, key, payload, stop))

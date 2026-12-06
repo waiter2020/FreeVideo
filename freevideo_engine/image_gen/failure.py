@@ -18,6 +18,8 @@ from .loras import ERRORS as LORA_ERRORS, MESSAGES as LORA_MESSAGES
 
 
 CLOUD_ERRORS = {
+    'cloud_agent_disabled': ('Allow Agent access to this cloud model in Settings before using it.',
+                             '请先在设置中允许 Agent 使用此云端模型。'),
     'grok_login_required': ('Sign in to Grok in Settings.', '请在设置中登录 Grok。'),
     'grok_login_failed': ('Grok sign-in did not complete. Open Settings to try again.', 'Grok 登录未完成，请在设置中重试。'),
     'grok_entitlement': ('This Grok account cannot use Imagine through this sign-in.', '此 Grok 账号无法通过登录使用 Imagine。'),

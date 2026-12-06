@@ -57,6 +57,21 @@ def _files(profile):
     return files
 
 
+def profile_revision(profile):
+    """Fingerprint the actual checkpoint, encoder and VAEs a native preset will load."""
+    from hashlib import sha256
+    from .storage import fingerprint
+
+    files = {role: fingerprint(path) for role, path in _files(profile).items()}
+    value = (profile['id'], _variant(profile), files)
+    return sha256(json.dumps(value, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+
+
+def _check_revision(profile, revision):
+    if revision and revision != profile_revision(profile):
+        raise _problem('The selected H3 model changed. Plan or submit the job again.', '所选 H3 模型已变更，请重新规划或提交。')
+
+
 def _profile(identity, encoder_component=None):
     with _LOCK:
         profile = _SMOKE.get(identity)
@@ -159,7 +174,8 @@ def _preflight_media(variant, inputs, graph):
     _check_media(variant, anchors, references)
 
 
-def _graph(profile_id, variant, inputs, prefix, *, frames, steps, owner=None, smoke=False, encoder_component=None):
+def _graph(profile_id, variant, inputs, prefix, *, frames, steps, owner=None, smoke=False, encoder_component=None,
+           revision=None):
     nodes = {}
 
     def add(name, class_type, **values):
@@ -170,6 +186,8 @@ def _graph(profile_id, variant, inputs, prefix, *, frames, steps, owner=None, sm
     loader_inputs = {'preset': profile_id}
     if encoder_component is not None:
         loader_inputs['encoder_component'] = encoder_component
+    if revision:
+        loader_inputs['revision'] = revision
     if owner is not None:
         loader_inputs['owner'] = owner
     assets = add('models', LOADER, **loader_inputs)
@@ -251,6 +269,8 @@ def expand_prompt(payload, lookup):
                 profile = lookup(selected)
             if not isinstance(profile, dict) or profile.get('id') != selected:
                 raise _problem('The selected H3 preset is no longer installed.', '所选 H3 模型已不可用，请重新选择。')
+            revision = inputs.get('video_model_revision')
+            _check_revision(profile, revision)
             variant = _variant(profile)
             _unsupported(inputs)
             _preflight_media(variant, inputs, source)
@@ -266,7 +286,8 @@ def expand_prompt(payload, lookup):
             from .encoder_checkpoint import BUILTIN_ENCODER
             encoder_component = (profile.get('shared_encoder') or {}).get('id', BUILTIN_ENCODER)
             generated, video = _graph(selected, variant, args, f'freevideo_h3_{identity}_',
-                                      frames=frames, steps=steps, owner=identity, encoder_component=encoder_component)
+                                      frames=frames, steps=steps, owner=identity, encoder_component=encoder_component,
+                                      revision=revision)
             if any(key in nodes for key in generated):
                 raise _problem('Native H3 node IDs conflict with this workflow.', '底模节点与此工作流中的节点编号冲突。')
             for graph_node in generated.values():
@@ -392,13 +413,14 @@ def _read_windows_weights(path):
     return weights, metadata
 
 
-def _load_models(preset, encoder_component=None):
+def _load_models(preset, encoder_component=None, revision=None):
     import folder_paths
     from comfy import model_management as memory
     import comfy.sd
     import comfy.utils
 
     profile = _profile(preset, encoder_component)
+    _check_revision(profile, revision)
     files = _files(profile)
     if os.name == 'nt':
         weights, metadata = _read_windows_weights(files['model'])
@@ -571,7 +593,7 @@ def runtime_nodes():
         def define_schema(cls):
             return io.Schema(node_id=LOADER, display_name='FreeVideo H3 preset weights', category='FreeVideo',
                 inputs=[io.String.Input('preset'), io.String.Input('owner', optional=True),
-                        io.String.Input('encoder_component', optional=True)],
+                        io.String.Input('encoder_component', optional=True), io.String.Input('revision', optional=True)],
                 outputs=[io.Model.Output(), io.Clip.Output(), io.Vae.Output(), io.Vae.Output()], not_idempotent=True)
 
         @classmethod
@@ -580,7 +602,7 @@ def runtime_nodes():
             return float('nan')
 
         @classmethod
-        def execute(cls, preset, owner=None, encoder_component=None):
+        def execute(cls, preset, owner=None, encoder_component=None, revision=None):
             from .comfy_progress import publish
             from server import PromptServer
             server = PromptServer.instance
@@ -590,7 +612,7 @@ def runtime_nodes():
                     _ACTIVE.setdefault(identity, set()).add(owner)
                 publish(server, owner, {'label': 'Preparing video', 'phase': 'starting', 'new_request': True})
             _prepare(identity)
-            return io.NodeOutput(*_load_models(preset, encoder_component))
+            return io.NodeOutput(*_load_models(preset, encoder_component, revision))
 
     class Conditioning(io.ComfyNode):
         @classmethod

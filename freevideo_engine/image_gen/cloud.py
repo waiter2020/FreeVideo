@@ -1,7 +1,9 @@
 """Cloud image jobs share the image library, independently of the GPU worker."""
+from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import dataclass, field
 import io
+import json
 import os
 from pathlib import Path
 import secrets
@@ -38,6 +40,13 @@ class Job:
     state: dict = field(default_factory=lambda: dict(phase='progress', stage='cloud'))
 
 
+@dataclass(frozen=True)
+class AgentDispatch:
+    id: str
+    started: Callable[[], None]
+    finished: Callable[[dict], None]
+
+
 class CloudImages:
     def __init__(self, service, *, prompt_limit, page_upload, purposes):
         self.service = service
@@ -48,6 +57,21 @@ class CloudImages:
         self.key = None
         self._oauth = None
         self._config_lock = threading.Lock()
+
+    def _agent_settings_path(self):
+        from ..desktop_runtime import launcher_root
+        return launcher_root() / 'agent-cloud-images.json'
+
+    def _agent_settings(self):
+        try:
+            value = json.loads(self._agent_settings_path().read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            value = None
+        return {backend: isinstance(value, dict) and value.get(backend) is True for backend in PROVIDERS}
+
+    def require_agent(self, backend):
+        if not self._agent_settings().get(backend):
+            raise ValueError('cloud_agent_disabled')
 
     def oauth(self):
         with self.service.mutex:
@@ -69,11 +93,12 @@ class CloudImages:
         except (OSError, ValueError):
             oauth = dict(state='error', code='grok_login_failed')
         oauth_state = 'login_required' if oauth['state'] == 'signed_out' else oauth['state']
+        enabled = self._agent_settings()
         models = []
         for backend, (name, count, resolutions) in PROVIDERS.items():
             state = oauth_state if backend == AUTH else ('ready' if self.key else 'key_required')
             row = dict(id=backend, name=name, ready=state == 'ready', auth_state=state,
-                       max_images=count, resolutions=resolutions)
+                       max_images=count, resolutions=resolutions, agent_enabled=enabled[backend])
             if backend == AUTH:
                 row.update({field: oauth[field] for field in ('code', 'verification_uri', 'user_code', 'expires_at')
                             if field in oauth})
@@ -82,7 +107,8 @@ class CloudImages:
 
     def config(self, value):
         action = value.get('action')
-        fields = {'action', 'key'} if action == 'set_key' else {'action'}
+        fields = {'action', 'key'} if action == 'set_key' else (
+            {'action', 'backend', 'enabled'} if action == 'set_agent_access' else {'action'})
         if set(value) != fields:
             raise ValueError('invalid_request')
         try:
@@ -102,6 +128,15 @@ class CloudImages:
                 elif action == 'clear_key':
                     with self.service.mutex:
                         self.key = None
+                elif action == 'set_agent_access':
+                    backend, enabled = value['backend'], value['enabled']
+                    if not isinstance(backend, str) or backend not in PROVIDERS or type(enabled) is not bool:
+                        raise ValueError('invalid_request')
+                    from ..monitoring import save
+                    with self.service.mutex:
+                        settings = self._agent_settings()
+                        settings[backend] = enabled
+                        save(self._agent_settings_path(), settings, durable=True)
                 elif action != 'status':
                     raise ValueError('invalid_request')
         except Exception as error:
@@ -119,7 +154,7 @@ class CloudImages:
             code = str(error)
         return code if isinstance(code, str) and code in ERRORS else fallback
 
-    def start(self, value):
+    def start(self, value, *, agent=None):
         service = self.service
         if set(value) - REQUEST_FIELDS:
             raise ValueError('invalid_request')
@@ -149,6 +184,8 @@ class CloudImages:
                 raise ValueError('closed')
             if self.active:
                 raise ValueError('busy')
+            if agent is not None:
+                self.require_agent(backend)
             key = self.key if backend == KEY else None
             if backend == KEY and not key:
                 raise ValueError('cloud_auth')
@@ -156,10 +193,10 @@ class CloudImages:
                 raise ValueError('grok_login_required')
             images = [Path(service.media_path(name)) for name in names]
             output = service.output_directory()
-            job = Job(secrets.token_urlsafe(24), backend, tuple(names))
+            job = Job(agent.id if agent is not None else secrets.token_urlsafe(24), backend, tuple(names))
             self.active = job
             thread = threading.Thread(target=self.run, name='freevideo-cloud-image', daemon=True,
-                                      args=(job, key, prompt, images, aspect, resolution, record, output))
+                                      args=(job, key, prompt, images, aspect, resolution, record, output, agent))
             try:
                 thread.start()
             except RuntimeError:
@@ -218,7 +255,7 @@ class CloudImages:
                 raise
         return path, suffix, width, height
 
-    def run(self, job, key, prompt, images, aspect, resolution, record, output):
+    def run(self, job, key, prompt, images, aspect, resolution, record, output, agent=None):
         service = self.service
         temp = None
         result = self.failed('cloud_failed')
@@ -228,7 +265,17 @@ class CloudImages:
                 key = self.oauth().token(job.stop)
             if job.stop.is_set():
                 return
-            picture = xai_image.generate(key, prompt, images, aspect, resolution, job.stop)
+            def before_submit():
+                with service.mutex:
+                    if job.stop.is_set():
+                        raise ValueError('cancelled')
+                    self.require_agent(job.backend)
+                    if job.backend == KEY and key != self.key:
+                        raise ValueError('cloud_auth')
+                    agent.started()
+
+            options = {'before_submit': before_submit} if agent is not None else {}
+            picture = xai_image.generate(key, prompt, images, aspect, resolution, job.stop, **options)
             if job.stop.is_set():
                 return
             temp, suffix, width, height = self.stage(picture, output)
@@ -264,13 +311,17 @@ class CloudImages:
                     temp.unlink(missing_ok=True)
                 except OSError:
                     pass
-            with service.mutex:
-                if job.stop.is_set():
-                    result = dict(phase='cancelled')
-                local_references = {name for names in service.uploads.values() for name in names}
-                try:
-                    service.remove_uploads([name for name in job.names if name not in local_references])
-                finally:
-                    service.remember(job.id, result)
-                    self.active = None
+            try:
+                with service.mutex:
+                    if job.stop.is_set():
+                        result = dict(phase='cancelled')
+                    local_references = {name for names in service.uploads.values() for name in names}
+                    try:
+                        service.remove_uploads([name for name in job.names if name not in local_references])
+                    finally:
+                        service.remember(job.id, result)
+                        self.active = None
+            finally:
+                if agent is not None:
+                    agent.finished(result)
             job_record.image(job.id, result, started_at=job.started)

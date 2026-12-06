@@ -316,6 +316,7 @@ export function imageGenError(code, info, t) {
         cloud_failed: ['The cloud service did not return a usable image.', '云端服务未返回可用的图片。'],
         cloud_bad_image: ['The returned cloud image could not be read.', '无法读取云端返回的图片。'],
         cloud_auth: ['Check the cloud image account or API key in Settings.', '请在设置中检查云端出图账户或 API 密钥。'],
+        cloud_agent_disabled: ['Allow Agent access to this cloud model in Settings.', '请在设置中允许 Agent 使用此云端模型。'],
         cloud_forbidden: ['This account does not have access to the cloud image service.', '当前账户无权使用这项云端图像服务。'],
         cloud_quota: ['Check the available cloud image quota for this account.', '请检查该账户的云端出图额度。'],
         cloud_rate_limit: ['The cloud service is limiting requests. Wait and try again.', '云端服务暂时限流，请稍后再试。'],

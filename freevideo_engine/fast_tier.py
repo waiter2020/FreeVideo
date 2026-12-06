@@ -100,9 +100,10 @@ def checked_package_id(value):
     return value
 
 
-def resolve(model_root, mode, *, engine_root=None, package_id=None):
+def resolve(model_root, mode, *, engine_root=None, package_id=None, repair_receipts=True):
     from .model_packages import resolve_fast
-    return resolve_fast(model_root, mode, engine_root=engine_root, package_id=checked_package_id(package_id))
+    return resolve_fast(model_root, mode, engine_root=engine_root, package_id=checked_package_id(package_id),
+                        repair_receipts=repair_receipts)
 
 
 def snapshot(opened):

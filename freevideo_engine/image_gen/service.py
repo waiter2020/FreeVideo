@@ -1781,7 +1781,7 @@ class Service:
             raise ValueError('invalid_loras')
         return result
 
-    def start(self, action, value):
+    def start(self, action, value, *, package_snapshot=None):
         try:
             if isinstance(value, dict) and 'backend' in value:
                 if action != 'generate':
@@ -1790,7 +1790,7 @@ class Service:
                 from .. import first_generation
                 first_generation.mark()
                 return job
-            return self.admit(action, value)
+            return self.admit(action, value, package_snapshot=package_snapshot)
         except BaseException as error:
             if (action == 'generate' and isinstance(value, dict) and value.get('retry_busy') is True
                     and isinstance(error, ValueError) and str(error) == 'busy'):
@@ -1805,7 +1805,7 @@ class Service:
                                          if isinstance(name, str) and name not in held])
             raise
 
-    def admit(self, action, value):
+    def admit(self, action, value, *, package_snapshot=None):
         if action not in ('generate', 'compose'):
             raise ValueError('invalid_request')
         work_record = None
@@ -1831,7 +1831,8 @@ class Service:
             waiting = (video or self.busy() or bool(self.pending) or self.thread is not None
                        and self.thread.is_alive() and self.session_stop.is_set())
             raw = deepcopy(value)
-            root, machine, prepared = self.prepare(action, raw, context, waiting=waiting)
+            options = {} if package_snapshot is None else {'package_snapshot': package_snapshot}
+            root, machine, prepared = self.prepare(action, raw, context, waiting=waiting, **options)
             if raw.get('remember') is True:
                 # Only the picture page asks for this; the Agent's own choice leaves the page's menu alone.
                 image_model.remember(machine['model_root'], raw.get('model'))
@@ -3234,7 +3235,10 @@ class Service:
                                   seconds=seconds, plan=row.get('plan'), report_id=report_id)
                     if context.components:
                         result['components'] = context.components
-                    if context.package_id:
+                    if value.get('package') and value.get('package_identity'):
+                        result.update(model=value.get('model') or image_model.QWEN, package_id=value['package'],
+                                      package_revision=value['package_identity'])
+                    elif context.package_id:
                         result['package_id'] = context.package_id
                     if isinstance(row.get('attention'), dict):
                         result['attention'] = row['attention']

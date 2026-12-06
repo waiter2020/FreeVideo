@@ -641,7 +641,7 @@ def note_fast_selection(root, mode, identity):
     _change(root, apply)
 
 
-def resolve_fast(model_root, mode, *, engine_root=None, package_id=None):
+def resolve_fast(model_root, mode, *, engine_root=None, package_id=None, repair_receipts=True):
     """Verified paths and hashes from a single selected pi-H3 package."""
     from .adaln_assets import asset_path
     from . import fast_pack
@@ -660,7 +660,8 @@ def resolve_fast(model_root, mode, *, engine_root=None, package_id=None):
         bindings = package['bindings']
     pinned = (('adapter', spec['adapter'], spec['adapter_sha256']), ('constants', CONSTANTS, CONSTANTS_FILE[1]))
     names = {filename for role, filename, _ in pinned if bindings[role] == 'builtin'}
-    official = fast_pack.default_files(model_root, mode=mode, names=names) if names else {}
+    receipt_options = {} if repair_receipts else {'repair_receipts': False}
+    official = fast_pack.default_files(model_root, mode=mode, names=names, **receipt_options) if names else {}
     result = dict(package_id=package['id'] if package else None, bindings=dict(bindings), paths={})
     imported = {}
     for role, filename, checksum in pinned:

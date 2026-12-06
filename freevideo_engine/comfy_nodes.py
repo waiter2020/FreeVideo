@@ -274,6 +274,7 @@ class FreeVideoGenerate(io.ComfyNode):
                     tooltip='Uses the selected pi-H3 DWD adapter for two or four steps.'),
                 io.String.Input('video_package', default='', optional=True, advanced=True, socketless=True,
                     tooltip='pi-H3 model package. Empty uses the package saved for this fastest mode.'),
+                io.String.Input('video_model_revision', default='', optional=True, advanced=True, socketless=True),
             ],
             outputs=[io.Video.Output('video'), io.String.Output('report', display_name='Report JSON')],
             hidden=[io.Hidden.unique_id, io.Hidden.prompt, io.Hidden.extra_pnginfo],
@@ -350,7 +351,8 @@ class FreeVideoGenerate(io.ComfyNode):
                 force_regenerate=False, base_steps=8, refine_steps=3, preview=False, refine_from='',
                 continue_from='', frames=0, first_frame_reference=False, voice_reference=False, hide_tail=False,
                 step_cache='none', upscale_factor='2', allow_empty_prompt=False, upscale_from='', upscale_to='',
-                native_h3_preset='', native_h3_error='', native_h3_video=None, fast_mode='none', video_package=''):
+                native_h3_preset='', native_h3_error='', native_h3_video=None, fast_mode='none', video_package='',
+                video_model_revision=''):
         from .comfy_environment import NOT_DISPATCHED, control_process
         # Still the control process only while its multi-GPU queue runs (comfy_pool.register_pool); that queue sends
         # every generation to a card's own process, so one reaching here was not sent.
@@ -368,6 +370,9 @@ class FreeVideoGenerate(io.ComfyNode):
             if not native_h3_preset or native_h3_video is None:
                 raise ValueError('The ComfyUI H3 workflow is incomplete. Submit it again from FreeVideo.')
             return _save_comfy_h3(cls, native_h3_video, native_h3_preset, text, width, height, seconds, seed, base_steps)
+        if video_model_revision:
+            from .agent.video_models import recheck_vdn
+            recheck_vdn(video_model_revision, fast_mode_option(fast_mode).get('fast_mode'), package.get('video_package'))
         from server import PromptServer
         from .comfy_chain import block_context, block_finished, report_fields
         refine_from, continue_from = optional_text(refine_from), optional_text(continue_from)

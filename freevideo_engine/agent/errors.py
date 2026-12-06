@@ -63,6 +63,9 @@ ERRORS = {
     'continuation_unavailable': (409, False, 'This backend cannot continue video blocks.', 'Use POST /plan for a supported single block (unknown limit: seconds<=15), or enable continuation and resume.'),
     'not_resumable': (409, False, 'Only failed, interrupted or cancelled generation jobs can resume.', 'Read the job; wait for active jobs or submit a new job for a different request.'),
     'idempotency_conflict': (409, False, 'This idempotency key was already used for different request content.', 'Resend the original content with this key, or use a new ref for the changed request.'),
+    'cloud_agent_disabled': (403, False, 'This cloud image provider is not authorized for Agent use.', 'Enable the provider for Agent use in local FreeVideo Settings.'),
+    'cloud_storage': (503, True, 'The cloud image job could not be recorded.', 'Restore access to job storage, then look up or retry the same request with the same ref.'),
+    'cloud_interrupted': (409, False, 'FreeVideo could not verify the outcome of the cloud request.', 'Check the provider before submitting a new request. Do not automatically resend this job.'),
     'source_missing': (409, False, 'A completed source block is no longer available.', 'Restore the completed block before resuming, or submit a new job.'),
     'storage_unavailable': (503, True, 'The task receipt or media could not be stored.', 'Restore write access and free disk space, then retry the request.'),
     'invalid_range': (416, False, 'Range must select bytes inside this file; an invalid range was received.', 'Remove the Range header to download the complete file.'),
@@ -156,6 +159,8 @@ IMAGE_REASONS = {
                      '请先在启动器里下载“图像生成模型”。'),
     'model_unavailable': ('The chosen image model needs an NVIDIA graphics card, which this computer does not have. Use Qwen-Image 2.1 instead.',
                           '所选的图片模型需要 NVIDIA 显卡，这台电脑没有。请改用 Qwen-Image 2.1。'),
+    'model_component_unavailable': ('The selected image package changed or its files could not be verified.',
+                                    '所选图像模型包已更改，或其文件无法验证。'),
     'model_unreadable': ('The image generation model files could not be read. Repair them in the launcher and try again.',
                          '无法读取图像生成模型的文件。请在启动器里修复后再试。'),
     'device_unavailable': ('The graphics card is not available right now. Try again later.',
@@ -211,6 +216,7 @@ IMAGE_ERRORS = {
     'busy_video': 'A video is being generated; this picture is waiting for it.',
     'pack_missing': 'The image model is not installed on this computer; tell the user to install it in FreeVideo first and do not retry.',
     'model_unavailable': 'This computer cannot run the chosen picture model (H3 Image on a Mac); submit again with model qwen-image-2.1-turbo or without a model.',
+    'model_component_unavailable': IMAGE_REASONS['model_component_unavailable'][0],
     'unknown_job': 'The image service no longer has this picture job.',
     'closed': 'The image service has shut down.',
     'image_unavailable': 'The image service is not loaded on this computer.',
@@ -235,6 +241,8 @@ ERRORS['model_unavailable'] = (422, False, IMAGE_ERRORS['model_unavailable'],
                         'Submit the picture again with model qwen-image-2.1-turbo or without a model, using a new ref.')
 ERRORS['pack_missing'] = (503, False, IMAGE_ERRORS['pack_missing'],
                         'Tell the user to install the image model in FreeVideo first; do not retry.')
+ERRORS['model_component_unavailable'] = (409, False, IMAGE_ERRORS['model_component_unavailable'],
+    'Refresh the model catalog and submit a new picture job with a ready package and its current revision.')
 
 RECOVERY = {
     'generate': 'POST /freevideo/agent/v1/jobs/{id}/resume to retry unfinished generation blocks.',
@@ -267,7 +275,7 @@ SESSION_GONE = ('This conversation does not exist; the user may have deleted it.
 def recovery(code, *, kind=None, stage='request', resumable=True):
     if kind == 'session' and code == 'not_found':
         return SESSION_GONE[1]
-    if kind == 'image' and code in ('pack_missing', 'model_unavailable'):
+    if kind == 'image' and code in ('pack_missing', 'model_unavailable', 'model_component_unavailable'):
         return ERRORS[code][3]
     if kind == 'image' and code == 'disk_full':
         return 'Tell the user to free disk space, then submit the picture again with a new ref.'
