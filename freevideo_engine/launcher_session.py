@@ -157,6 +157,9 @@ class Session:
     # Windows refused to start the downloaded launcher: how many times so far, when to try again, and the file.
     update_start_failures, update_start_retry_at, update_blocked_path = 0, 0., ''
     engine_updating = engine_autoinstall = reload_expected = resume_pages = False
+    # The controller's status and address when an engine update began (its inspection replaces the state): what a
+    # wait for a running video goes back to.
+    engine_update_from = None
     browser_wait = queue_state = queue_thread = bridge = None
     # Setup that stopped for a running job and continues by itself once the queue is empty.
     setup_job_wait, setup_job_tries = False, 0
@@ -368,6 +371,10 @@ class Session:
 
     def explain_busy(self):
         self.action_notice = 'busy'
+
+    def folder_chosen(self):
+        """An installation folder has been chosen (engine_root() answers instead of asking for one)."""
+        return bool(self.form['engine'].strip() or self.form['new_comfy'] or self.form['comfy'].strip())
 
     def engine_root(self):
         if self.form['engine'].strip():
@@ -1800,7 +1807,9 @@ class Session:
         if self.report['status'] == 'running':
             return
         from .diagnostics import collect, Redactor
-        root = self.engine_root()
+        # Before an installation folder is chosen, the report holds the launcher's own logs, the error and this computer's
+        # summary: the people who cannot install yet are the ones who most need to send one.
+        root = self.engine_root() if self.folder_chosen() else None
         # Capture the failure and selected logs before another action changes
         # the screen. Collection does not need a working Python/GPU runtime.
         notes = self.diagnostic_error()
@@ -1823,7 +1832,7 @@ class Session:
                 # The count is read here, off the window's thread, when no ComfyUI start has read it.
                 from .launcher_issue import cuda_lines
                 text = notes + ''.join('\n' + line for line in cuda_lines(notes, read=True))
-                result = collect(root, root / 'machine.json', None, partial,
+                result = collect(root, root / 'machine.json' if root is not None else None, None, partial,
                                  complete=True, extra_files=logs, notes=text, progress=packed)
                 if partial != target:
                     replacing = True
@@ -2083,6 +2092,7 @@ class Session:
         if not self.engine_still_outdated():
             return
         self.engine_updating = self.engine_autoinstall = True
+        self.engine_update_from = dict(status=self.controller.state.get('status'), url=self.controller.state.get('url'))
         # Open pages reload themselves after the restart; without any, open
         # the browser as soon as ComfyUI is ready.
         self.reload_expected = (self.update_source == 'browser' or self.resume_pages
@@ -2540,8 +2550,12 @@ class Session:
             row, busy = self.controller.state, self.controller.busy
         if (self.engine_updating and not busy and row.get('status') == 'failed'
                 and str(row.get('error') or '').startswith(ENGINE_UPDATE_WAITS)):
-            # A video started after the check: keep waiting for it instead of showing a failure.
-            self.controller.state = row = dict(row, status='open', error=None, exception=None)
+            # A video started after the check: keep waiting for it instead of showing a failure, as things were before
+            # the update looked at the installation: open at its address, or ready (a ComfyUI started some other way).
+            before = self.engine_update_from
+            url = (before.get('url') if before.get('status') == 'open' else None) if before else row.get('url')
+            back = dict(status='open', url=url) if url else dict(status='ready')
+            self.controller.state = row = dict(row, **back, error=None, exception=None)
             self.engine_updating = self.engine_autoinstall = False
             self.update_intent = 'engine'
             self.queue_state = None
@@ -2615,7 +2629,8 @@ class Session:
 
     def _tick_page_check(self, row):
         """Show a page that failed to load FreeVideo, or never reported, in the failure card."""
-        if row.get('status') != 'open' or self.closing or self.smoke:
+        # An open row without an address has no page of this launcher's to check (nothing it opened itself).
+        if row.get('status') != 'open' or not row.get('url') or self.closing or self.smoke:
             self.page_check.reset()
             self.browser_opened, self.page_error = None, ''
             return

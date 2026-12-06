@@ -1,12 +1,13 @@
 // Shared by the Studio and graph view. Text only; never render exception HTML.
-import { holdNames, holdShortWordsIn, plainText } from './i18n.js';
+import { holdNames, holdShortWordsIn, pageLanguage, plainText } from './i18n.js';
 import {readOtherUsage, otherUsageText} from './other_usage.js';
 import {pageRepair, repairAction, repairButton} from './repair_hint.js';
 import {detectBrowserExtension, browserExtensionAdvice, extensionSteps, isNetworkTypeError, connectionLostText, engineNotRunning, engineNotRunningText, engineNotResponding, engineNotRespondingText, isRequestTimeout, requestTimeoutText, requestTimeoutAction} from './browser_extension.js';
 import {SAMPLING_EFFORTS, STEP_CACHES, UPSCALE_FACTORS, tableLevel} from './sampling_effort.js';
 import {failureIssue, failureStage} from './failure_issue.js';
 import {knownEngineExit, knownLoopStalls} from './engine_exit.js';
-import {focusReportTip, hideReportTip, reportIssue, showReportTip} from './report_issue.js';
+import {BUSY_TASKS, ownBusyTask} from './busy_tasks.js';
+import {focusReportTip, hideReportTip, reportIssue, showReportTip, reportFetchError, saveReport, REPORT_GONE} from './report_issue.js';
 import { skin } from './glass/library.js';
 const reports = new WeakSet();
 const captured = new WeakMap();
@@ -211,6 +212,87 @@ const WORD_CHARACTER = /^[\p{L}\p{N}_]$/u;
 // on its own, a user name in any script ("icon@2x.png" and "git@host:org/repo" are not addresses), and an
 // authorization value of any kind, quoted (also with escaped quotes) to its quote.
 const EMAIL = /(?<![\p{L}\p{N}_.+%-])(?!git@)[\p{L}\p{N}_.+%-]+@(?!\d+x\.)[\p{L}\p{N}_-]+(?:\.[\p{L}\p{N}_-]+)*\.\p{L}{2,}(?!\p{L})/gu;
+// A path runs to the end of its line or quote, spaces and brackets included, as feedback.PATH reads it: a folder
+// named "Name (Work)" or "a, b" leaves nothing of the path behind. What follows the file name in its last part
+// comes back (pathRemoved), so the sentence after a file stays.
+const PATH_REST = String.raw`[^\r\n"'<>|]+`;
+const FILE_URL = new RegExp(String.raw`(^|[^A-Za-z0-9_\/])file:(?:\/\/[^\/\s<>"']*)?(?:\/+|(?=[A-Za-z]:[\\/]))(${PATH_REST})?`, 'gi');
+const LOCAL_PATH = new RegExp(String.raw`(^|[^A-Za-z0-9_:/<]|:(?=[A-Za-z]:[\\/]|\\\\|\/[A-Za-z_]))(\.\/(?:setup\.sh|test\.sh|freevideo)(?![\w\/\\-]|\.\w)|\.{1,2}\/(?:${PATH_REST})?|(?:[A-Za-z]:[\\/]|\\\\[^\\/\s]+[\\/]|\/(?![\/\s]))${PATH_REST})`, 'gm');
+// feedback.FILE_TYPES: the file types a report names. After one of them, in one case (.mp4, .MP4), the words that
+// follow come back ("x.mp4: denied", "x.txt (it was moved).", "[C:\\x.log] ok"). Any other ".word" is part of a
+// folder name ("jonq.smith files", "my.trip to x", "Mr.Smithsonian Vacation"), and the path goes whole.
+const FILE_TYPES = [
+    'mp4', 'mov', 'mkv', 'webm', 'avi', 'm4v', 'gif', 'png', 'jpg', 'jpeg', 'webp', 'bmp', 'tif', 'tiff', 'wav',
+    'mp3', 'flac', 'ogg', 'm4a', 'aac', 'srt', 'safetensors', 'ckpt', 'pt', 'pth', 'bin', 'gguf', 'onnx', 'parquet',
+    'npz', 'npy', 'pkl', 'pickle', 'msgpack', 'sqlite', 'sqlite3', 'db', 'h5', 'txt', 'log', 'json', 'jsonl',
+    'yaml', 'yml', 'toml', 'ini', 'cfg', 'csv', 'md', 'html', 'xml', 'py', 'pyd', 'pyc', 'js', 'mjs', 'ts', 'cu',
+    'cuh', 'dll', 'so', 'dylib', 'exe', 'msi', 'sh', 'ps1', 'bat', 'cmd', 'whl', 'zip', 'tgz', 'gz', 'tar', 'xz',
+    '7z', 'part', 'tmp', 'bak', 'dmg', 'appimage',
+];
+// A shared library may carry its version (libcudart.so.12). A type in mixed case ("Clip.Mp4") is no file type: on
+// Linux a folder name may hold a colon ("Clip.Mp4: Jonq"), so the words after it would be a name.
+const AFTER_FILE_NAME = new RegExp(String.raw`\.(?:${[...FILE_TYPES, ...FILE_TYPES.map(type => type.toUpperCase()), String.raw`so(?:\.\d+)+`, String.raw`SO(?:\.\d+)+`].join('|')})(?=[\s:,;)\]])`);
+// feedback.WORDS_AFTER_FILE: the words after a file name come back only when punctuation starts them (": denied",
+// ", retry"). "x.mp4 copied" and "x.txt (it was moved)." go whole with the path, like a folder named "movie.part two"
+// or "movie.part (Jonq parts).".
+const WORDS_AFTER_FILE = /^[:,;)\]]/;
+// A Windows error code that ends the path's line ("...: Access is denied. (os error 5)"): the code stays, the system's
+// words before it go with the path.
+const WINDOWS_CODE_AT_END = /(\((?:os error|WinError) \d+\)|\[WinError \d+\])\s*$/i;
+// long_paths.USER_FOLDER_PARENTS and _SHARE_FOLDER: a last part that is a user's own folder goes whole, even when its
+// name looks like a file ("J.R Smith").
+const USER_FOLDER_PARENTS = new Set(['users', 'home', 'homes', 'documents and settings', 'profiles', 'profiles$',
+    'users$', 'home$', 'homes$']);
+const SHARE_FOLDER = /^[\\/]{2}[^\\/]+[\\/]+[^\\/]+(?:[\\/]+[^\\/]+)?$/;
+const endsAtUserFolder = path => {
+    const text = path.replace(/[\\/]+$/, '').replace(/^[\\/]{2}[?.][\\/](?:unc[\\/])?/i, found => /unc/i.test(found) ? '\\\\' : '');
+    const parts = text.split(/[\\/]+/);
+    return (parts.length >= 2 && USER_FOLDER_PARENTS.has(parts[parts.length - 2].toLowerCase())) || SHARE_FOLDER.test(text);
+};
+// The placeholder for a path, and the words after the file name in its last part (feedback._place).
+// A path that is not a Windows drive or share path (/home/..., ./x, file:///home/...): a folder name there may hold a
+// colon ("clip.mp4: Jonq"), so words after a colon do not come back. The feedback summary keeps them
+// ("libcudart.so.12: cannot open ..."): its baseline always kept them and this one always removed them, so neither
+// side leaves more than it did before.
+const WORDS_AFTER_FILE_POSIX = /^[,;)\]]/;
+// A compiler's line (and column) right after a file name on a Windows drive or share path ("x.cu(42): warning ...",
+// MSVC and nvcc): a Windows folder name holds no colon, so what follows is the reason, whatever the file type.
+const COMPILER_LINE = /\.[A-Za-z0-9]{1,12}(?=\(\d+(?:,\d+)?\):)/;
+const pathRemoved = (path, posix) => {
+    const code = path.match(WINDOWS_CODE_AT_END);
+    if (code) return '<PATH REMOVED> ' + code[1];
+    const last = path.split(/[\\/]/).pop();
+    const line = posix || endsAtUserFolder(path) ? null : last.match(COMPILER_LINE);
+    if (line) return '<PATH REMOVED>' + last.slice(line.index + line[0].length);
+    const name = endsAtUserFolder(path) ? null : last.match(AFTER_FILE_NAME);
+    const words = name ? last.slice(name.index + name[0].length) : '';
+    return '<PATH REMOVED>' + ((posix ? WORDS_AFTER_FILE_POSIX : WORDS_AFTER_FILE).test(words) ? words : '');
+};
+const windowsPath = path => /^(?:[A-Za-z]:[\\/]|\\\\)/.test(path);
+// A traceback's source file in a path: its name ends a path (keeping "<PATH>/setup.py") when a line number, a quote
+// or the end of the line follows it, and the line goes on after it. A folder such as "node.js projects" is no source.
+const SOURCE_NAME = /[\\/][A-Za-z0-9_.-]+\.(?:py|js|ts|mjs)(?=:\d|["'<>|]|$)/gm;
+// Every local path in one piece of text that holds at most one source file name, at its end.
+const removePathsIn = text => text.replace(LOCAL_PATH, (_, prefix, path, offset) => {
+    if (/^\.\/(?:setup\.sh|test\.sh|freevideo)$/.test(path)) return prefix + path;
+    // The engine may have redacted the text already: what follows its own <PATH> marker stays when it is one name,
+    // and goes when it is the rest of a path (a user name with a space, a share).
+    if (prefix === '>' && offset >= 5 && text.startsWith('<PATH>', offset - 5) && !/[\\/]/.test(path.slice(1))) return prefix + path;
+    // The piece was cut right after a source file name: the path ends with it.
+    const source = path.match(/[\\/]([A-Za-z0-9_.-]+\.(?:py|js|ts|mjs))$/);
+    return prefix + (source ? '<PATH>/' + source[1] : pathRemoved(path, !windowsPath(path)));
+});
+// Every local path in text. The text is cut after each source file name and each piece read on its own, so a second
+// path later on the line goes too ("<PATH>/a.py:12, see <PATH REMOVED>"), in one pass over the text.
+const removePaths = text => {
+    let out = '', start = 0;
+    for (const found of text.matchAll(SOURCE_NAME)) {
+        const end = found.index + found[0].length;
+        out += removePathsIn(text.slice(start, end));
+        start = end;
+    }
+    return out + removePathsIn(text.slice(start));
+};
 const AUTH_PARAM = String.raw`[\w-]+=(?:"[^"\r\n]*"|[^\s,"]*)`;
 const AUTHORIZATION = new RegExp(String.raw`(\b(?:proxy-)?authori[sz]ation(?:\\?['"][ \t]*[:=,]|[ \t]*[:=])[ \t]*)`
     + String.raw`(?:(\\?['"])(?:(?!\2)[^\r\n])+`
@@ -294,8 +376,8 @@ function reportRedactor(detail, context) {
     const redact = value => {
         let text = removeInputs(value);
         // A local file written as a URL first (file:///C:/Users/..., file:/C:/..., file:C:/..., %-escaped): to the end of
-        // the path like any path, spaces included, so no part of a user name is left after it.
-        text = text.replace(/(^|[^A-Za-z0-9_\/])file:(?:\/\/[^\/\s<>"']*)?(?:\/+|(?=[A-Za-z]:[\\/]))[^\r\n"'<>;,\)\]]*/gi, '$1<PATH REMOVED>')
+        // its line like any path, spaces included, so no part of a user name is left after it.
+        text = text.replace(FILE_URL, (_, prefix, path) => prefix + pathRemoved(path || '', !windowsPath(path || '')))
             .replace(/\b(?:https?|wss?|ftp|file):\/\/[^\s<>"']+/gi, '<URL REMOVED>')
             // Any authorization value, as long_paths.AUTHORIZATION reads it: after a known scheme only its
             // credentials (the reason after them stays), any other value to the end of its line or quote.
@@ -308,17 +390,9 @@ function reportRedactor(detail, context) {
             .replace(EMAIL, '<EMAIL REMOVED>')
             .replace(/\b(?:\d{1,3}\.){3}\d{1,3}\b/g, '<ADDRESS REMOVED>');
         // Keep traceback source basenames and line numbers, never drive names,
-        // home directories or private media filenames. Spaces in paths count.
-        // The engine may have redacted the text already: what follows its own
-        // <PATH> marker stays when it is one name, and goes when it is the rest
-        // of a path (a user name with a space, a share).
+        // home directories or private media filenames (removePaths).
         // A path right after a colon ("Error:C:\\Users\\...", "error:/home/...") counts, not a URL's "://".
-        text = text.replace(/(^|[^A-Za-z0-9_:/<]|:(?=[A-Za-z]:[\\/]|\\\\|\/[A-Za-z_]))(\.\/setup\.sh(?![\w\/\\-]|\.\w)|\.{1,2}\/[^\r\n"'<>;,\)\]]*|(?:[A-Za-z]:[\\/]|\\\\[^\\/\s]+[\\/]|\/(?![\/\s]))[^\r\n"'<>;,\)\]]+)/gm, (_, prefix, path, offset, whole) => {
-            if (path === './setup.sh') return prefix + path;
-            if (prefix === '>' && whole.slice(0, offset + 1).endsWith('<PATH>') && !/[\\/]/.test(path.slice(1))) return prefix + path;
-            const source = path.replace(/\\/g, '/').match(/\/([A-Za-z0-9_.-]+\.(?:py|js|ts|mjs))(?=[:\s]|$)/);
-            return prefix + (source ? '<PATH>/' + source[1] + path.slice(path.indexOf(source[1]) + source[1].length) : '<PATH REMOVED>');
-        });
+        text = removePaths(text);
         text = text.replace(/data:[^\s"'<>]+/gi, '<DATA REMOVED>');
         return text;
     };
@@ -495,8 +569,12 @@ export function failureAdvice(value, t, known = knownError(value)) {
     // ComfyUI and worker tracebacks carry English exceptions. Translate these
     // actionable failures through the existing signature/advice path.
     for (const {key, title, summary} of PLAIN_ERRORS) {
-        if (key === known)
-            return {...row(key, title, summary, ['', '']), plain: true};
+        if (key !== known) continue;
+        // A video this FreeVideo's own task kept waiting: the card says which task (busy_tasks.js).
+        const own = key === 'engine-busy' ? ownBusyTask(text) : null;
+        if (own) return {...row(key, title, summary, ['', '']), plain: true,
+            summary: t('FreeVideo is {task}. Try again when it finishes.', 'FreeVideo 正在{task}，请在完成后重试。', { task: t(...BUSY_TASKS[own]) })};
+        return {...row(key, title, summary, ['', '']), plain: true};
     }
     // A reference video turned into depth (depth_reference.py) failed: the cause in people's words and the
     // next step, in both languages; the engine's own sentence stays in the details below.
@@ -646,7 +724,9 @@ export function failureAdvice(value, t, known = knownError(value)) {
         return row('download', ['Download needs attention', '下载未完成'],
             ['A transfer failed or its received data did not match the expected file.', '传输中断，或收到的数据与预期文件不一致。'],
             ['Choose another download source in Settings and retry; download progress is kept.', '可在设置中切换下载源后重试，下载进度会保留。']);
-    if (/ModuleNotFoundError|No module named|DLL load failed/i.test(text))
+    // torchvision says this when its native library did not load: a missing or changed file, or a torchvision that
+    // does not match the installed PyTorch. Repair compares the versions and puts the pinned files back.
+    if (/ModuleNotFoundError|No module named|DLL load failed|operator torchvision::\w+ does not exist/i.test(text))
         return row('dependencies', ['A runtime component could not load', '运行组件无法加载'],
             ['A component needed to run FreeVideo could not load.', 'FreeVideo 所需的运行组件未能加载。'],
             ['Select "Repair" in the launcher under Settings > Environment. If it still fails, export the report and send it to us.', '可在启动器“设置 → 环境”里点“修复”。仍然失败时，请导出报告并发给我们。']);
@@ -739,6 +819,61 @@ function showFailureDialog(report, t) {
     activeDialog = dialog; dialog.showModal();
 }
 
+// A video cut off by a restart or a power loss (its line in the finished-job record carries the id of its diagnostic
+// report): there is no generation screen to go back to, so this says what happened and gives the report.
+export function showCutOffVideo(t, {report, fetchApi}) {
+    ensureFailureStyle();
+    activeDialog?.close();
+    const name = t("The video didn't finish", '这段视频未完成');
+    const dialog = document.createElement('dialog'); dialog.className = 'fv-failure-dialog'; dialog.setAttribute('aria-label', name);
+    const card = document.createElement('section'); card.className = 'fv-failure fv-failure-cut-off';
+    const head = document.createElement('div'); head.className = 'fv-failure-head';
+    const title = document.createElement('strong'); title.textContent = name; head.append(title);
+    const explanation = document.createElement('p');
+    // One video with no finished part to point to: a long video made in parts never gets here (job_record.running).
+    explanation.textContent = t('FreeVideo restarted while this video was being generated, so it was not finished. Generate it again.', 'FreeVideo 在生成过程中重新启动，这段视频未能完成，请重新生成。');
+    holdShortWordsIn(explanation);
+    // Chinese lines break between phrases, not inside a word (see the CSS).
+    card.lang = pageLanguage();
+    const status = document.createElement('p'); status.setAttribute('role', 'status'); status.hidden = true;
+    card.append(head, explanation, status);
+    const footer = document.createElement('div'); footer.className = 'fv-failure-footer';
+    const actions = document.createElement('div'); actions.className = 'fv-failure-actions fv-failure-buttons';
+    const download = document.createElement('button'); download.type = 'button'; download.textContent = t('Export report', '导出报告');
+    const github = document.createElement('button'); github.type = 'button'; github.className = 'fv-failure-github';
+    github.textContent = t('Report a problem', '提交问题');
+    const fetchReport = async () => {
+        const response = await fetchApi(`/freevideo/report/${encodeURIComponent(report)}`, {cache: 'no-store'});
+        if (!response.ok) throw reportFetchError(response);
+        return response.blob();
+    };
+    const save = async (button, then) => {
+        button.disabled = true; status.hidden = false; status.textContent = t('Preparing report…', '正在整理报告…');
+        try {
+            const blob = await fetchReport();
+            await saveReport(blob);
+            status.hidden = true; button.disabled = false;
+            if (dialog.open) then?.(blob);
+        } catch (error) {
+            status.textContent = error?.gone ? t(...REPORT_GONE) : t('The report is unavailable. Try again.', '报告暂不可用，请重试。');
+            button.disabled = Boolean(error?.gone);
+        }
+    };
+    download.onclick = () => save(download);
+    // As on a failure card: the file is saved first, and the tip opens the form it is dragged into.
+    github.onclick = () => save(github, blob => showReportTip(footer, github, t,
+        {mode: 'downloaded', submit: () => reportIssue(async () => blob, null, {save: false})}));
+    actions.append(download, github);
+    const close = document.createElement('button'); close.type = 'button'; close.className = 'fv-failure-primary';
+    close.textContent = t('Close', '关闭'); close.autofocus = true; close.onclick = () => dialog.close();
+    footer.append(actions, close);
+    dialog.append(card, footer);
+    dialog.onclose = () => { if (activeDialog === dialog) activeDialog = null; dialog.remove(); };
+    document.body.append(dialog);
+    if (typeof dialog.showModal !== 'function') { dialog.remove(); return; }
+    activeDialog = dialog; dialog.showModal();
+}
+
 // PyTorch ends its MPS out-of-memory message by suggesting a watermark setting
 // that may make the system fail; the card advises otherwise. Only the shown
 // cause drops it: the technical details and the report keep the original text.
@@ -800,7 +935,7 @@ function ensureFailureStyle() {
 .fv-failure code{display:inline-block;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:inherit;white-space:nowrap;background:var(--fv-raised);border-radius:var(--fv-r-xs,3px);padding:0 3px}
 .fv-failure-dialog{box-sizing:border-box;font-size:14px;width:min(560px,94vw);max-height:88vh;overflow:auto;padding:22px 24px;border:1px solid var(--fv-border,#45454a);border-radius:var(--fv-r-lg,16px);background:var(--fv-bg,#202126);color:var(--fv-ink,#eee);box-shadow:0 24px 80px #0008}
 .fv-failure-dialog::backdrop{background:#070a0db8;backdrop-filter:blur(6px)}.fv-failure-dialog>.fv-failure{border:0;margin:0 0 16px;padding:0}.fv-failure-dialog>button,.fv-failure-dialog .fv-failure-primary{display:block;margin-left:auto;background:var(--fv-accent,#6db8fa);border-color:var(--fv-accent,#6db8fa);color:var(--fv-bg,#111720);font-weight:var(--fv-semibold,600)}
-.fv-failure .fv-extension-steps{font-size:14px;line-height:1.6}.fv-failure-reload{order:-1}.fv-failure .fv-failure-copy{margin-top:8px}.fv-failure-footer{display:flex;flex-wrap:wrap;align-items:center;gap:8px}.fv-failure-footer>.fv-failure-actions{margin-right:auto}
+.fv-failure-cut-off:lang(zh)>p{word-break:keep-all;overflow-wrap:anywhere}.fv-failure .fv-extension-steps{font-size:14px;line-height:1.6}.fv-failure-reload{order:-1}.fv-failure .fv-failure-copy{margin-top:8px}.fv-failure-footer{display:flex;flex-wrap:wrap;align-items:center;gap:8px}.fv-failure-footer>.fv-failure-actions{margin-right:auto}
 .fv-failure-fold{border-top:1px solid var(--fv-border,#45454a);margin-top:12px;padding-top:2px}.fv-failure-fold>summary{display:flex;align-items:center;gap:8px;min-height:var(--fv-h-sm,32px);margin:0;list-style:none;cursor:pointer;color:var(--fv-muted,#bbb);font-size:13px}.fv-failure-fold>summary::-webkit-details-marker{display:none}
 .fv-failure-chevron{flex:none;width:7px;height:7px;border-right:1.5px solid currentColor;border-bottom:1.5px solid currentColor;transform:rotate(-45deg);transition:transform .2s}.fv-failure-fold[open]>summary>.fv-failure-chevron{transform:rotate(45deg)}
 .fv-failure-dialog .fv-failure-head{display:block;margin-bottom:6px}.fv-failure-dialog .fv-failure-head>strong{font-size:16px;line-height:1.5}
@@ -1012,7 +1147,8 @@ export function createErrorPanel(t, route = null) {
             explanation.textContent = t('The cause could not be identified automatically. The original error is in Technical details.', '未能自动识别原因，原始错误见“技术详情”。');
             explanation.hidden = false;
         }
-        if (generated && !action.textContent) {
+        // Another task holding the engine is not a fault: its card says what to wait for, with no "try again" sentence.
+        if (generated && !action.textContent && advice.kind !== 'engine-busy') {
             action.textContent = github.hidden ? t('Try again. If it still fails, export the report and send it to us.', '请重试。仍然失败时，请导出报告并发给我们。')
                 : t('Try again. If it still fails, choose "Report a problem" to send us the report.', '请重试。仍然失败时，请点击“提交问题”发送报告。');
             action.hidden = false;

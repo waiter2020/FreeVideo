@@ -1,5 +1,6 @@
 // One whole-video estimate and the same five rows in Studio and the node view.
 import { pageLanguage } from './i18n.js';
+import { BUSY_TASKS } from './busy_tasks.js';
 import { saveReport, reportIssue, showReportTip, focusReportTip, REPORT_GONE, reportFetchError } from './report_issue.js';
 import { issueButton } from './issue_button.js';
 import { previewStyle, loadPreviewStyle, onPreviewStyle, hintWanted, markHintSeen, sheetLayout } from './preview_style.js';
@@ -25,6 +26,8 @@ const SUBACTIVITY = {
     depth: ['Extracting depth from the reference video', '正在提取参考视频的深度'],
     lines: ['Drawing lines from the reference video', '正在把参考视频转成线稿'],
     load: ['Loading the video model', '正在载入视频模型'],
+    // A Mac second pass waiting up to a minute for memory other processes give back (macos_stages.fitting_compute).
+    memory_wait: ['Waiting for free memory before the second pass', '正在等待可用内存，随后开始二采'],
     first: ['Running the first step (it takes longer the first time a size is used or after an update)',
         '正在进行第一步（首次使用这个尺寸或更新后，第一步要多花一些时间）'],
     upscale: ['Upscaling the video', '正在放大画面'],
@@ -50,9 +53,16 @@ const SUBACTIVITY_LABELS = {
     'Loading video VAE': 'decoder', 'Loading and decoding audio': 'audio', 'Saving MP4 and audio': 'save',
     'Decoding the video': 'decode', 'Processing video colors': 'decode', 'Decoding audio': 'audio',
     'Saving decoded video': 'save', 'Saving decoded audio': 'save',
+    'Waiting for free memory before the second pass': 'memory_wait',
 };
+// A video waiting for a task of this FreeVideo that holds the GPU (comfy_bridge: locking.wait_for_own_holders).
+const OWN_WAIT = 'Waiting for another FreeVideo task';
+const ownWait = (message, t) => message.label === OWN_WAIT && Object.hasOwn(BUSY_TASKS, message.waiting_task)
+    ? t('Starts when FreeVideo finishes {task}', '{task}完成后开始', { task: t(...BUSY_TASKS[message.waiting_task]) }) : '';
 function subactivity(message, activity, t) {
     const phase = message.phase || message.timing_phase || message.stage;
+    // The wait keeps its own line, whatever the silence: it has no usual length.
+    if (ownWait(message, t)) return {key: 'own_wait', text: ownWait(message, t)};
     const label = message.label;
     let key = SUBACTIVITY_LABELS[label];
     const sampling = ['pass1', 'pass2', 'preview'].includes(activity?.key);
@@ -134,7 +144,7 @@ const LABEL_ACTIVITY = {
         'Encoding long references', 'Encoding long references in smaller blocks'],
     load: ['Loading the video model', 'Loading video model', 'Loading native MPS model', 'Loading cached video model',
         'Preparing offloaded weight storage', 'Video model ready', 'Loading LoRAs', 'Preparing two-pass upscaler',
-        'Low-memory mode for this GPU'],
+        'Low-memory mode for this GPU', 'Waiting for free memory before the second pass'],
     refine: ['Upscaling before the second pass', 'Continuing from the preview', 'Reusing the completed first pass'],
     decode: ['Loading video VAE', 'Decoding video and audio', 'Decoding the video', 'Decoding video tiles',
         'Loading and decoding audio', 'Processing video colors', 'Decoding audio',
@@ -180,6 +190,8 @@ function activityLabel(message, t, plan = {}, secondPass = false, references = f
 function baseActivityLabel(message, t, plan = {}, secondPass = false, references = false) {
     const phase = message.phase || message.timing_phase || message.stage;
     const named = key => ({key, text: t(...ACTIVITY[key])});
+    const waiting = ownWait(message, t);
+    if (waiting) return {key: 'prepare', text: waiting};
     if (phase === 'dependencies' && message.stage === 'probe') return named('prepare');
     // The queue's prompts rewritten before their videos (queued_rewrite.py), counted when there are several.
     if (phase === 'queued_rewrite') return {key: 'rewrite', text: valid(message.total) && message.total > 1
@@ -952,8 +964,12 @@ export function createGenerationProgress(t, now = () => Date.now(), {compact = f
             if (before && after && after.top - before.top >= half) cut(index);
         }
     }
+    // A wait with no usual length: for free memory before the second pass, or for another task of this FreeVideo.
+    const waitingNow = ended => !ended && ['memory_wait', 'own_wait'].includes(detail?.key);
     function drawActivity(age, ended) {
-        const paused = !ended && age > 15;
+        // Waiting for memory has no usual length: its line stands alone, with no "so far (usually about …)". The
+        // loading after it is a segment of its own, timed from its start.
+        const paused = !ended && age > 15 && !waitingNow(ended);
         const base = ended ? (overall.status === 'complete' || state.phase === 'complete' ? savedText() : t('Stopped', '已停止'))
             : paused ? detail?.text || stageText() : stageText();
         if (label.textContent !== base) renderLabel(base, base === labelText ? labelParts : null);
@@ -1097,12 +1113,15 @@ export function createGenerationProgress(t, now = () => Date.now(), {compact = f
             }
         }
         remainingAt = now();
+        // While a video waits for memory or for another task of this FreeVideo, how long that wait takes is not known
+        // and no estimate counts it: no time left is shown until the work starts again, and the estimate goes on behind.
+        const waiting = waitingNow(ended);
         // The editor's bar reads this number, so both places always show the same time.
-        eta.hidden = remainingSeconds === null;
+        eta.hidden = remainingSeconds === null || waiting;
         // Past the shown time the line says so once, instead of a number that only shrinks.
-        late.hidden = !(remainingSeconds === null && remainingRetired && !ended);
+        late.hidden = !(remainingSeconds === null && remainingRetired && !ended && !waiting);
         late.textContent = late.hidden ? '' : t('Taking longer than expected', '比预计久，仍在生成');
-        const etaText = remainingSeconds === null ? '' : remainingSeconds >= 60
+        const etaText = remainingSeconds === null || waiting ? '' : remainingSeconds >= 60
             ? t('About {minutes}\u00a0min left', '预计还需约 {minutes}\u00a0分钟', { minutes: Math.ceil(remainingSeconds / 60) })
             : t('Less than a minute left', '预计还需不到 1\u00a0分钟');
         const initial = remainingSeconds !== null && estimateSource === 'similar';
@@ -1112,7 +1131,7 @@ export function createGenerationProgress(t, now = () => Date.now(), {compact = f
         }
         // The bar takes the number behind the words on screen: while the shown minutes wait out their
         // spacing, the seconds wait with them.
-        if (remainingSeconds === null) delete eta.dataset.seconds;
+        if (remainingSeconds === null || waiting) delete eta.dataset.seconds;
         else if (eta.textContent === etaText) eta.dataset.seconds = String(Math.ceil(remainingSeconds));
         elapsed.hidden = false; times.hidden = elapsed.hidden && eta.hidden;
         drawStall(age, ended);
@@ -1298,7 +1317,7 @@ export function createGenerationProgress(t, now = () => Date.now(), {compact = f
         // displayed integer. Browser CSS transition geometry is not simulated.
         return {percent: visible ? countShown : null,
             bar: visible && element.dataset.counted === 'true' ? shownFraction : null,
-            remaining_seconds: visible ? remainingSeconds : null,
+            remaining_seconds: visible && !eta.hidden ? remainingSeconds : null,
             remaining_text: visible && !eta.hidden ? eta.textContent : null,
             label: visible ? label.textContent : '', status: visible ? status.textContent : '',
             long_stall: !stall.hidden,

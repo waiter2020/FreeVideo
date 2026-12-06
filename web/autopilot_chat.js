@@ -533,6 +533,9 @@ export function agentChat(t, api, {open, edit, shown = () => true, changed = () 
     // The line says the message is too long until the words fit.
     let tooLong = false;
     const TOO_LONG = () => t('This message is too long; shorten it or send it in two parts', '这条消息太长，请缩短或分成两条发送');
+    // Sent to a connected agent that is not waiting right now (Lane): until it takes the sentence or waits again.
+    const SENT_UNREAD = () => t('Sent. The assistant reads it the next time it connects.', '已发送，助手下次连接时会读到。');
+    let unread = false;
     function say(text, failure = false) { if (text !== TOO_LONG()) tooLong = false; quoted(notice, text); cutTip(notice, text || ''); notice.hidden = !text; noticeIssue.hidden = !text || !failure; noticeAction.hidden = true; noticeAction.run = null; }
     function receipt(text, label, key, run) {
         say(text); noticeAction.textContent = label; noticeAction.run = run; noticeAction.hidden = false; tip(noticeAction, key, t);
@@ -1255,7 +1258,7 @@ export function agentChat(t, api, {open, edit, shown = () => true, changed = () 
                 const full = entry.errorCode === 'session_full';
                 retry.textContent = full ? t('New chat', '新对话') : t('Retry', '重试');
                 retry.disabled = entry.sending || (full ? creating : !sendingAllowed());
-                tip(retry, full ? 'newChatError' : 'retry', t, {why: !retry.disabled ? '' : t(...(entry.sending ? WHY.sending : full ? WHY.creating : state.agent.connected === true ? WHY.notListening : WHY.notConnected))});
+                tip(retry, full ? 'newChatError' : 'retry', t, {why: !retry.disabled ? '' : t(...(entry.sending ? WHY.sending : full || creating ? WHY.creating : state.agent.connected === true ? WHY.loading : WHY.notConnected))});
             } else if (status) { status.remove(); status = null; }
         }};
     }
@@ -1798,6 +1801,11 @@ export function agentChat(t, api, {open, edit, shown = () => true, changed = () 
         const thinking = tail?.type !== 'job' && tail?.type !== 'confirm' && (localPending.some(entry => !entry.error) || !tail?.error && tail?.role === 'user') && state.agent.connected === true
             && (state.agent.listening !== false || tail.taken === true) && (localPending.length > 0 || !state.abandoned);
         stopMode = thinking && localPending.length === 0;
+        // The unread line goes once the agent has taken the sentence, waits again, or is gone (the connection row says so).
+        if (unread && (tail?.taken === true || state.agent.listening !== false || state.agent.connected !== true)) {
+            unread = false;
+            if (notice.textContent === SENT_UNREAD()) say('');
+        }
         // With no stage named: Sending… until the agent has taken the sentence, then the seconds since it took it.
         const sending = localPending.some(entry => !entry.error) || tail?.role === 'user' && tail.taken === false;
         const waitKey = thinking && !sending ? `${state.session}:${tail?.id ?? tail?.seq}` : null;
@@ -1817,11 +1825,9 @@ export function agentChat(t, api, {open, edit, shown = () => true, changed = () 
         side_.update(tasks, {current: state.current});
         drawStage(); drawSummary(tasks);
         tasksDot.hidden = !tasks.some(row => WORKING.includes(row.job.status));
-        const sendable = sendingAllowed();
         attachButton.disabled = builtinScene(); tip(attachButton, 'attach', t, {why: attachButton.disabled ? t(...WHY.sceneOnly) : ''});
         input.disabled = !(state.agent.connected === true || builtinScene() && !!state.session) || creating || !!selectedSession && selectedSession !== state.session;
-        input.placeholder = builtinScene() ? t(...SCENE_TEXT.describe)
-            : state.agent.connected === true && !sendable ? t('Ask the assistant to continue in its own window', '请在助手的窗口里让它继续') : t('Tell the assistant…', '对助手说…');
+        input.placeholder = builtinScene() ? t(...SCENE_TEXT.describe) : t('Tell the assistant…', '对助手说…');
         refreshSend();
         if (focusSession === state.session && focusSession && !input.disabled && active()) { focusSession = null; input.focus(); }
         if (stick) { pinned = true; scroller.scrollTop = scroller.scrollHeight; down.hidden = true; }
@@ -1898,9 +1904,7 @@ export function agentChat(t, api, {open, edit, shown = () => true, changed = () 
             if (draftSession === entry.session) renderStrip();
         }
     }
-    const waitingNotice = code => (code ? code === 'not_listening' : state.agent.connected === true)
-        ? t('Will send when the assistant is back', '等助手回来后自动发送')
-        : t('Will send when the assistant connects', '等助手连上后自动发送');
+    const waitingNotice = () => t('Will send when the assistant connects', '等助手连上后自动发送');
     async function send(text, original = null, draft = null, automatic = false, attachments = null) {
         text = String(text).trim();
         original ||= pending.find(entry => entry.session === (state.session ?? null) && entry.text === text && (entry.error || entry.sending || entry.automatic));
@@ -1938,6 +1942,10 @@ export function agentChat(t, api, {open, edit, shown = () => true, changed = () 
                     supersededWhiteboxes.add(cardKey(entry.session, card.id));
                 acknowledge(entry);
                 if (!entry.session && value.session) entry.session = value.session;
+                // The answer says how the agent stands now (newer than the last read).
+                if (value.agent && typeof value.agent === 'object' && entry.session === state.session) state = {...state, agent: {...state.agent, ...value.agent}};
+                // Kept for an agent that is connected but not waiting right now: it reads it the next time it connects.
+                if (value.agent?.listening === false && !state.active && entry.session === state.session) { unread = true; say(SENT_UNREAD()); }
                 if (!stopped) { void poll(); void readConversations(true); }
                 return true;
             }
@@ -1959,11 +1967,10 @@ export function agentChat(t, api, {open, edit, shown = () => true, changed = () 
             entry.automatic = waiting && !exhausted;
             const explanation = refused || error && !waiting ? t('Not sent: ', '没发出去：') + failureReason({error}, t)
                 : exhausted ? t('Not sent. Click "Retry".', '没有发出，请点“重试”。')
-                : waiting ? waitingNotice(error?.code) : t('The connection is unstable. Click "Retry".', '网络不稳，请点“重试”。');
+                : waiting ? waitingNotice() : t('The connection is unstable. Click "Retry".', '网络不稳，请点“重试”。');
             entry.error = waiting || /^(Not sent|没发出|没有发出)/.test(explanation) ? explanation : t('Could not send: ', '没有发送成功：') + explanation;
             if (entry.session === state.session) {
                 if (waiting && error?.code === 'not_connected') state = {...state, agent: {connected: false, name: null}};
-                if (waiting && error?.code === 'not_listening') state = {...state, agent: {...state.agent, listening: false}};
                 say(entry.errorCode === 'session_full' ? '' : explanation);  // the failed bubble carries the report button
             }
             return false;

@@ -5,7 +5,12 @@ export async function agentHeaders(api) {
     if (!pending) {
         pending = api.fetchApi('/freevideo/agent/session', {cache: 'no-store', credentials: 'same-origin'})
             .then(async response => {
-                if (!response.ok) throw new Error('Agent page session unavailable');
+                if (!response.ok) {
+                    // The refusal keeps the engine's code (local_only, origin_forbidden, not_ready) so a control can say why.
+                    const error = (await response.json().catch(() => null))?.error;
+                    throw Object.assign(new Error('Agent page session unavailable'), {status: response.status,
+                        ...(typeof error?.code === 'string' ? {code: error.code} : {}), ...(Array.isArray(error?.details) ? {details: error.details} : {})});
+                }
                 const value = await response.json();
                 return {'X-FreeVideo-CSRF': value.csrf};
             });
@@ -26,7 +31,16 @@ export async function agentGet(api, path, options = {}) {
     }
 }
 
-// A restarted FreeVideo forgets page sessions: fetch a new one once and repeat.
+// A restarted FreeVideo forgets page sessions, and one is also gone after its hours run out or when another copy
+// on this computer replaced the cookie. Routes the page may drive without the token then answer 401 unauthorized
+// (the page never sends one); the page-only routes answer 403 page_session_required.
+async function forgotten(response) {
+    if (response.status !== 401 && response.status !== 403) return false;
+    const value = await response.clone().json().catch(() => null);
+    return value?.error?.code === (response.status === 401 ? 'unauthorized' : 'page_session_required');
+}
+
+// A forgotten page session is fetched again once and the call repeated.
 export async function agentPost(api, path, body) {
     return agentSend(api, 'POST', path, body);
 }
@@ -36,9 +50,7 @@ export async function agentSend(api, method, path, body, headers = {}) {
         const response = await api.fetchApi(path, {method, credentials: 'same-origin',
             headers: {'Content-Type': 'application/json', ...headers, ...await agentHeaders(api)},
             ...(body === undefined ? {} : {body: JSON.stringify(body)})});
-        if (response.status !== 403 || attempt) return response;
-        const value = await response.clone().json().catch(() => null);
-        if (value?.error?.code !== 'page_session_required') return response;
+        if (attempt || !await forgotten(response)) return response;
         sessions.delete(api);
     }
 }
@@ -50,20 +62,19 @@ export async function agentUpload(api, path, body, signal) {
     for (let attempt = 0; ; attempt++) {
         const response = await api.fetchApi(path, {method: 'POST', credentials: 'same-origin', signal, body,
             headers: {'Content-Type': 'application/octet-stream', ...await agentHeaders(api)}});
-        if (response.status !== 403 || attempt) return response;
-        const value = await response.clone().json().catch(() => null);
-        if (value?.error?.code !== 'page_session_required') return response;
+        if (attempt || !await forgotten(response)) return response;
         sessions.delete(api);
     }
 }
 
-export async function retryAgentPost(api, path, body, {retry = async () => body, accept = () => true} = {}) {
+// `failed` hears what each attempt threw (a lost connection, a refused page session), since a null answer alone cannot say.
+export async function retryAgentPost(api, path, body, {retry = async () => body, accept = () => true, failed = () => {}} = {}) {
     for (let attempt = 0; attempt < 2; attempt++) {
         let response = null;
         try {
             response = await agentPost(api, path, body);
             if (response?.ok && await accept(response)) return response;
-        } catch { /* Retry below, including an unreadable response body. */ }
+        } catch (value) { failed(value); /* Retry below, including an unreadable response body. */ }
         if (attempt) return response?.ok ? null : response;
         body = await retry(response);
         if (!body) return response;

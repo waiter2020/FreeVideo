@@ -29,6 +29,30 @@ def control_process(environ=None):
     return not executor_device(env) and env.get(POOL_CONTROL) == '1'
 
 
+def drop_unwritable_ssl_keylog(env):
+    """Python raises PermissionError in ssl.create_default_context() when SSLKEYLOGFILE cannot be opened,
+    which stops ComfyUI's web server import. Drop the variable from the child's environment then.
+
+    Returns the dropped path, or None when it was absent or usable.
+    """
+    path = env.get('SSLKEYLOGFILE')
+    if not path:
+        return None
+    existed = os.path.exists(path)
+    try:
+        with open(path, 'ab'):
+            pass
+    except (OSError, ValueError):
+        env.pop('SSLKEYLOGFILE', None)
+        return path
+    if not existed:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+    return None
+
+
 def configure_control(command, environment):
     """Configure before Comfy imports Torch; leave the single-device launch intact."""
     from .gpu_pool import pool_enabled
@@ -37,6 +61,24 @@ def configure_control(command, environment):
     env = dict(environment, FREEVIDEO_POOL_CONTROL='1', FREEVIDEO_BACKGROUND_COMPILE='off',
                FREEVIDEO_PROMPT_PRESTART='off')
     return [*command, '--cpu'], env
+
+
+def native_allocator(env):
+    """``env`` with CUDA's native caching allocator where ComfyUI had chosen the asynchronous one.
+
+    ComfyUI turns ``backend:cudaMallocAsync`` on in its own process and every child inherits it. The video worker
+    names its allocator itself; the picture and prompt workers take this one, so their card memory is counted by the
+    allocator their placement plans were measured with."""
+    selected = env.get('PYTORCH_ALLOC_CONF', env.get('PYTORCH_CUDA_ALLOC_CONF'))
+    if not selected or 'cudaMallocAsync' not in selected:
+        return env
+    options = ['backend:native' if option.strip() == 'backend:cudaMallocAsync' else option
+               for option in selected.split(',')]
+    if 'backend:native' not in options:
+        options.insert(0, 'backend:native')
+    value = ','.join(option for option in options if 'cudaMallocAsync' not in option)
+    env.update(PYTORCH_ALLOC_CONF=value, PYTORCH_CUDA_ALLOC_CONF=value)
+    return env
 
 
 def isolated_environment(root, source, environ=None):

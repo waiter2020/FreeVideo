@@ -1709,6 +1709,8 @@ export function openStudio(node, {extendFrom = null} = {}) {
         }[kind]();
     }
     function refreshFast() { showEffortEstimate(); if (qualityChip.element.isConnected) qualityChip.place(); }
+    // An estimate without its first-time setup phrase: the time alone, for the Quality title's line (the phrase is its hover card).
+    function timeAlone(text) { const note = setupNote(t); return text && text.endsWith(note) ? text.slice(0, -note.length) : text; }  // a declaration: the Fast level path uses it while the panel opens
     function showEffortEstimate(steps = Number(baseSteps.value), twoPassPlan = twoPass.checked, cache = stepCacheNow(), factor = upscaleNow()) {
         if (comfyH3Model) return;
         if (piMode()) { effort.setEstimate(''); effort.setWarning(''); effort.setWays(); return; }
@@ -1719,7 +1721,7 @@ export function openStudio(node, {extendFrom = null} = {}) {
         if (!arguments.length && fastOn()) {
             // Its time where the planner has one; a video made in parts is sampled at Light.
             const cell = fastCell();
-            effort.setEstimate(cell?.fits ? cell.estimate : '', cell?.fits && cell.estimate ? rewriteTip(rewriteExtra()) : '');
+            effort.setEstimate(cell?.fits ? cell.estimate : '', cell?.fits && cell.estimate ? rewriteTip(rewriteExtra(), true) : '', 0, {short: timeAlone(cell?.fits ? cell.estimate : '')});
             if (cell?.fits && cell.estimate && cell.seconds > 0) show({estimate_seconds: cell.seconds});
             // In the three-column Quality section this sentence is the level's own line, under the levels (sayLevel), so the
             // levels do not move; the Quality window keeps it above them.
@@ -1737,7 +1739,7 @@ export function openStudio(node, {extendFrom = null} = {}) {
         if ((lengthControl.capabilityState === 'pending' || lengthControl.capabilityState === 'unavailable')
             && (lengthControl.needsPlan || lengthControl.plan?.count > 1)) {
             const waiting = lengthControl.estimating ? t('Estimating time…', '正在估算用时…') : '';
-            effort.setEstimate([parts, waiting].filter(Boolean).join(' · '), '', lengthControl.plan?.count > 1 ? lengthControl.plan.count : 0);
+            effort.setEstimate([parts, waiting].filter(Boolean).join(' · '), '', lengthControl.plan?.count > 1 ? lengthControl.plan.count : 0, {short: '', busy: Boolean(waiting)});
             return;
         }
         if (lengthControl.plan?.single && Number(seconds.value) > 60) { effort.setEstimate(''); return; }
@@ -1747,14 +1749,15 @@ export function openStudio(node, {extendFrom = null} = {}) {
             const seconds = steps === Number(baseSteps.value) && twoPassPlan === twoPass.checked && cache === stepCacheNow() && factor === upscaleNow()
                 ? sumPartEstimates(plan, lengthControl.estimate) : null;
             effort.setEstimate(seconds > 0 ? t('{count} parts · about {minutes} min', '分 {count} 段 · 约 {minutes} 分钟', { count: plan.count, minutes: Math.ceil(seconds / 60) })
-                : t('{count} parts', '分 {count} 段', { count: plan.count }), '', plan.count);
+                : t('{count} parts', '分 {count} 段', { count: plan.count }), '', plan.count,
+                {short: seconds > 0 ? t('About {minutes} min', '约 {minutes} 分钟', { minutes: Math.ceil(seconds / 60) }) : ''});
             show(partsShown(seconds, plan));
             return;
         }
         const rewriting = rewriteExtra();
         const rangeEstimate = capabilityView?.estimate(steps, twoPassPlan, arguments.length ? 3 : Number(refineSteps.value), cache, factor, rewriting);
         if (rangeEstimate) {
-            effort.setEstimate(rangeEstimate, rewriteTip(rewriting));
+            effort.setEstimate(rangeEstimate, rewriteTip(rewriting, true), 0, {short: timeAlone(rangeEstimate)});
             show({estimate_seconds: capabilityView.estimateSeconds(steps, twoPassPlan, arguments.length ? 3 : Number(refineSteps.value), cache, factor, rewriting)});
             effort.setWarning(capabilityView.warning(steps, twoPassPlan, arguments.length ? 3 : Number(refineSteps.value), cache, factor));
             return;
@@ -1772,7 +1775,7 @@ export function openStudio(node, {extendFrom = null} = {}) {
         const high = Math.max(low + 1, Math.ceil((estimate.high_seconds + rewriting) / scale));
         const unit = minutes ? t('min', '分钟') : t('s', '秒');
         const extra = estimate.includes_text_encoding ? '' : t(' + prompt', ' + 提示词准备');
-        effort.setEstimate(`${t('~', '约 ')}${low}–${high} ${unit}${extra}`, rewriteTip(rewriting));
+        effort.setEstimate(`${t('~', '约 ')}${low}–${high} ${unit}${extra}`, rewriteTip(rewriting, true));
         show({estimate_range: [estimate.low_seconds + rewriting, estimate.high_seconds + rewriting]});
     }
     function refreshEffortEstimate(force = false) {
@@ -2585,6 +2588,9 @@ export function openStudio(node, {extendFrom = null} = {}) {
         // Cells without a number are left out, and the rest share the width; none at all hides the strip.
         const present = shown.filter(value => value !== '—').length;
         stats.dataset.count = String(present);
+        // In two columns a lone cell, or the last of an odd number, takes the whole row instead of leaving half of it empty.
+        const visible = metrics.map(e => e.parentElement).filter(box => !box.hidden);
+        visible.forEach((box, i) => box.toggleAttribute('data-wide', present % 2 === 1 && i === visible.length - 1));
         if (!present) stats.hidden = true;
         budget.textContent = r.result_cache_hit || r.preview ? '' : unified
             ? (Number.isFinite(r.unified_reserve_bytes) ? `${t('Reserved unified memory', '预留统一内存')} ${number(r.unified_reserve_bytes, 2 ** 30, 'GiB')}` : '')
@@ -2851,7 +2857,8 @@ export function openStudio(node, {extendFrom = null} = {}) {
     liftMenu(keyMore, keyMenu);
     const syncKeyMore = () => {
         const state = passState();
-        keyMore.hidden = runMode !== 'single' || videoMissing || fixedVideoSampling() || Boolean(state.hidden.preview || extension.source);
+        // Batch and loop take the choice as well: each video they add is a preview when it is chosen.
+        keyMore.hidden = videoMissing || fixedVideoSampling() || Boolean(state.hidden.preview || extension.source);
         for (const b of keyChoices) setAttr(b, 'aria-pressed', String((b.dataset.choice === 'preview') === (state.mode === 'preview')));
         keyChoices[1].disabled = state.disabled.preview && !(state.mode === 'preview');
         keyMenuWhy.hidden = !fastOn() && !previewStepsWrong(); keyMenuWhy.textContent = fastOn() ? fastRowWords() : previewStepsWrong() ? previewNeedsSteps() : '';
@@ -2979,8 +2986,9 @@ export function openStudio(node, {extendFrom = null} = {}) {
             {stage: 'execution', node, graph: app.graph, ...(error.joining ? {progress: {phase: 'save'}} : {})});
         node.freevideoFailureReport = report; node.freevideoFailure = errorText(report);
     }
-    function lineLabel() {
+    function lineLabel(previews) {
         const n = lineTexts().length;
+        if (previews) return !n ? t('Add previews', '添加预览') : n === 1 ? t('Add 1 preview', '添加 1 个预览') : t('Add {n} previews', '添加 {n} 个预览', { n });
         return !n ? t('Add videos', '添加视频') : n === 1 ? t('Add 1 video', '添加 1 个视频') : t('Add {n} videos', '添加 {n} 个视频', { n });
     }
     function updateRunButton() {
@@ -3010,12 +3018,14 @@ export function openStudio(node, {extendFrom = null} = {}) {
         const adding = installingPi ? t('Installing pi-H3…', '正在安装 pi-H3…') : queueState?.batch ? t('Adding {current}/{total}…',
             '正在添加 {current}/{total}…', { current: Math.min(queueState.batch.done + 1, queueState.batch.total), total: queueState.batch.total })
             : capturing ? t('Planning segments…', '正在规划分段…') : t('Adding…', '正在添加…');
+        // With a preview chosen in the key's menu every mode's label names previews: a batch or loop sends the choice with each video it adds.
+        const previews = !borrowed && previewFirst.checked && !previewFirst.disabled;
         const label = submitting ? adding
-            : chainReason || (byLine() ? lineLabel()
-            : runMode === 'batch' ? t('Add {count} videos', '添加 {count} 个视频', { count: count.value || '…' })
-            : runMode === 'loop' ? (queueState?.looping ? t('Looping', '循环中') : t('Start loop', '开始循环'))
+            : chainReason || (byLine() ? lineLabel(previews)
+            : runMode === 'batch' ? (previews ? t('Add {count} previews', '添加 {count} 个预览', { count: count.value || '…' }) : t('Add {count} videos', '添加 {count} 个视频', { count: count.value || '…' }))
+            : runMode === 'loop' ? (queueState?.looping ? t('Looping', '循环中') : previews ? t('Start preview loop', '开始循环预览') : t('Start loop', '开始循环'))
             : busy ? t('Add to queue', '加入队列')
-            : !borrowed && previewFirst.checked && !previewFirst.disabled ? t('Generate preview', '生成预览') : t('Generate video', '生成视频'));
+            : previews ? t('Generate preview', '生成预览') : t('Generate video', '生成视频'));
         paintKey(borrowed?.label?.() ?? label, borrowed ? true : !submitting && !chainReason);
         syncKeyMore();
         if (borrowed) generate.disabled = borrowed.disabled?.() ?? false;

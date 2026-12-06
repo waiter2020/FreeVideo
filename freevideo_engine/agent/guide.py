@@ -75,6 +75,7 @@ GUIDE = {
         'Tags are numbered per kind in reference order: <Picture 1>, <Picture 2>, <Video 1>, <Audio 1>. '
         'For keyframes the first frame is <Picture 1> and the last frame the next picture.',
         'A reference video marked voice_only is an audio reference: its sound is <Audio N> and it has no <Video N> tag.',
+        "A reference video's own sound has no <Audio N> tag: <Audio N> counts audio references and voice_only videos only.",
         'An audio reference with use "original" (and an optional range in samples) is used as the soundtrack as it is: the video is as long as the selected audio (seconds may be left out and is ignored; part_prompts and editor parts cannot be combined with it, and shot cuts are checked against the audio length), and only one audio file can be used this way. With continue_from the selected audio is the part that is added: the range must start at least 1 second into the file, because the first second of the part overlaps the saved video, and the audio is used as it is from the range start on; at most 3 pictures may accompany it. first_frame_reference is ignored with it (plan and submit say so). Without use it is a voice reference, as before.',
         'Name subjects <Subject 1>, <Subject 2> in subject_definitions and reuse those labels in every section.',
         'Clips are cut to the generated length (at most 15 s); the job result lists any cut.',
@@ -554,7 +555,8 @@ def connection_guide(root, base, lang=None, offers=None, resumed=False):
                      '不列条目、不举例（页面上已经有例句），例如“连上了。请说明想做什么视频。”'
                      '你自己窗口里的那段介绍照常说，但它不是这一轮的结尾：说完紧接着去调等待接口。'
                      '然后守在这段对话里：再调等待接口，它最多约 50 秒返回；"again": true 表示用户还没说话，'
-                     '马上再调下一次，一次接一次，不限次数。没有消息不是结束的理由：不要结束这一轮回复，'
+                     '马上再调下一次，一次接一次，不限次数。页面只在等待接口开着、或你上一次调用后 90 秒内显示你在听；'
+                     '这期间以外用户发的话也会留着，你下一次调用的回应里 inbox 会带上。没有消息不是结束的理由：不要结束这一轮回复，'
                      '不要停下来问用户——你一停，用户在 FreeVideo 里说的话就没人听了。'
                      '用命令行调接口时，每次等待单独发一条命令（一条命令里不写循环，超时设到 60 秒以上），'
                      '返回后接着发下一条。'
@@ -572,7 +574,8 @@ def connection_guide(root, base, lang=None, offers=None, resumed=False):
                      '"Connected. Describe the video or picture you want.", in the language the user writes to you in. Give the introduction in your own window as usual, but it '
                      'does not end your turn: right after it, call the wait. Then stay in this conversation: call the wait again; it answers within about 50 seconds, and '
                      '"again": true means the user has not spoken yet, so call it again at once, time after time, with no '
-                     'limit. Nothing new is not a reason to finish: do not end your reply and do not stop to ask the '
+                     'limit. The page shows you as listening only while a wait is open or within 90 seconds of your last call; what the user '
+                     'sends at other times is kept, and the next answer you get carries it in inbox. Nothing new is not a reason to finish: do not end your reply and do not stop to ask the '
                      'user, because once you stop nobody hears what the user says in FreeVideo. From a command line, '
                      'each wait is its own command (no loop inside one command, timeout above 60 seconds); when it '
                      'returns, run the next one. '

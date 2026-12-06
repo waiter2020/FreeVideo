@@ -1,11 +1,11 @@
 import {agentGet, agentPost, retryAgentPost} from './agent_session.js';
-export const SEND_ATTEMPTS = 3, WAIT_FOR_AGENT = ['not_connected', 'not_listening'];
+export const SEND_ATTEMPTS = 3, WAIT_FOR_AGENT = ['not_connected'];
 // The engine refuses one chat event above 16 KiB of UTF-8, counted as written in JSON (a line break is two bytes, a
 // Chinese character three). The words get that size less room for the event's own fields. Anything the page lets
 // through that is still over is refused by the engine with the same sentence.
 export const MAX_MESSAGE_BYTES = 16 * 1024 - 512;
 export const messageTooLong = text => new TextEncoder().encode(JSON.stringify(String(text))).length - 2 > MAX_MESSAGE_BYTES;
-// A listening/connection race is queued; other 4xx refusals never repeat automatically.
+// A connection race is queued; other 4xx refusals never repeat automatically.
 export const sendRefused = (error, response) => error?.code === 'session_full' || error?.retryable === false
     || response?.status >= 400 && response.status < 500 && !WAIT_FOR_AGENT.includes(error?.code);
 export async function sendError(response) {
@@ -33,8 +33,9 @@ export function chatEntries(state) {
     return list.map(item => item.type === 'message' && item.role === 'user'
         ? {...item, taken: item.read === true || item.seq <= state.read || item.seq < answered} : item);
 }
-// Whether a sentence sent now reaches anyone: the agent is waiting for one, or is at work and will come back for it.
-export const canSend = state => state.agent?.connected === true && (state.agent.listening !== false || state.active > 0);
+// Whether a sentence can be sent now: an agent is connected (it has called within ten minutes). One that is not waiting
+// right now (a turn-based agent between its turns) reads it in the next answer it gets; the page says so (unread).
+export const canSend = state => state.agent?.connected === true;
 
 export function newId() {
     const bytes = crypto.getRandomValues(new Uint8Array(12));

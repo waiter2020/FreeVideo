@@ -7,7 +7,7 @@ import re
 import sys
 
 from .long_paths import io_path, plain_text
-from .locking import ENGINE_BUSY
+from .locking import ENGINE_BUSY, OWN_HOLDER, OWN_TASKS
 from .diagnostics import Redactor
 from .i18n import fill
 from .tiers import STEP_CACHES, TIERS, on_mac, table_level
@@ -23,6 +23,13 @@ ENGINE_BUSY_DETAIL = (
     'Try again when it finishes. If nothing else is running, close duplicate FreeVideo instances, then try again.',
     '请在它完成后重试。若没有其他任务在进行，请关闭重复运行的 FreeVideo 后重试。',
 )
+# What a task of this FreeVideo that holds the lock is doing (locking.OWN_TASKS; web/busy_tasks.js has the same words).
+OWN_TASK_WORDS = dict(picture=('making an image', '生成图片'), prompt=('rewriting a prompt', '改写提示词'),
+                      music=('making music', '制作配乐'), stems=('separating tracks', '分离音轨'),
+                      dubbing=('dubbing', '配音'), preload=('preloading the video model', '预加载视频模型'),
+                      compile=('preparing GPU acceleration', '准备显卡加速'),
+                      setup=('installing, updating or repairing', '安装、更新或修复'))
+OWN_BUSY_DETAIL = ('FreeVideo is {task}. Try again when it finishes.', 'FreeVideo 正在{task}，请在完成后重试。')
 
 
 IMAGE_PACK_FAILURES = {
@@ -447,6 +454,28 @@ def kernel_check_lines(rows, limit=6, width=240):
     return ''.join('\n' + line for line in lines)
 
 
+# The lines kernel_check_lines writes under the cause: one per failed check ("<backend>: <its last line>"), and the summary
+# lines around them.
+_KERNEL_CHECK_LINE = re.compile(r'(?:Required linear kernel did not pass\.|No attention backend passed\.'
+                                r'|\d+ more failed checks are in the saved details\.|[a-z][a-z0-9-]*: .*)')
+
+
+def _without_kernel_check_lines(text):
+    """The failed kernel checks' cause without the lines kernel_check_lines put under it, when matching failure guidance.
+
+    Those lines tell the reader why each check failed; one that mentions memory, a denied file or a missing package must
+    not turn the card into that failure's guidance. The complete text stays in the caller's retained and copied output.
+    """
+    kept, below_cause = [], False
+    # A traceback also quotes the raising source line, so every line holding the cause is followed.
+    for line in text.split('\n'):
+        if below_cause and _KERNEL_CHECK_LINE.fullmatch(line):
+            continue
+        below_cause = KERNEL_CHECKS_FAILED in line
+        kept.append(line)
+    return '\n'.join(kept)
+
+
 def with_kernel_check_lines(error, hardware):
     """The error of failed GPU kernel checks followed by what each failed check reported; any other error as it is."""
     if not str(error).startswith(KERNEL_CHECKS_FAILED):
@@ -784,11 +813,15 @@ def vc_runtime_failure(text, zh=False):
                 action='', kind='vc-runtime')
 
 
+# torchvision's own error when its native library did not load (a missing or changed file, or a version that does not
+# match the installed PyTorch); Repair compares the versions and puts the pinned files back.
+TORCHVISION_UNLOADED = r'operator torchvision::\w+ does not exist'
+
 # Error lines ComfyUI may end on, as a sentence for the card; any other line stays in the technical details.
 STARTUP_ERRORS = (
     (r'CUDA (?:error: )?out of memory|OutOfMemoryError', ('Not enough video memory', '显存不足')),
     (r'^MemoryError|paging file is too small|WinError 1455', ('Not enough memory', '内存不足')),
-    (r'ModuleNotFoundError|No module named|DLL load failed', ('A required component is missing', '缺少必需的组件')),
+    (r'ModuleNotFoundError|No module named|DLL load failed|' + TORCHVISION_UNLOADED, ('A required component is missing', '缺少必需的组件')),
     (r'PermissionError|Access is denied|WinError 5\b', ('Access was denied', '访问被拒绝')),
 )
 
@@ -1171,14 +1204,18 @@ def _launcher_failure(value, *, zh=False, other_disk=False, disk_name='', can_re
     """
     if not value:
         return dict(title='', detail='', action='', kind='')
-    text = _without_ready_curl_diagnostics(str(value))
+    text = _without_kernel_check_lines(_without_ready_curl_diagnostics(str(value)))
     # Match only the cause position, never an echoed input or a log line below it.
     # Holder diagnostics follow this exact cause; they are not part of its signature.
     causes = [line.strip() for line in text.splitlines() if line.strip()]
     index = 1 if causes and re.fullmatch(r'FreeVideo generation failed(?: \(exit -?\d+\))?', causes[0]) else 0
     cause = re.sub(r'^(?:[A-Za-z_][\w.]*(?:Error|Exception)):\s*', '', causes[index]) if len(causes) > index else ''
     if cause == ENGINE_BUSY:
-        return dict(title=ENGINE_BUSY_TITLE[zh], detail=ENGINE_BUSY_DETAIL[zh], action='', kind='engine-busy')
+        own = next((line.strip()[len(OWN_HOLDER):].split(',')[0].strip() for line in text.splitlines()
+                    if line.strip().startswith(OWN_HOLDER)), None)
+        detail = (OWN_BUSY_DETAIL[zh].replace('{task}', OWN_TASK_WORDS[own][zh]) if own in OWN_TASK_WORDS
+                  else ENGINE_BUSY_DETAIL[zh])
+        return dict(title=ENGINE_BUSY_TITLE[zh], detail=detail, action='', kind='engine-busy')
     # The stop note names the installation's Check & resume; a launch failure keeps its own card and Retry launch.
     stopped = '' if launch else setup_stopped(text)
     if stopped:
@@ -1574,8 +1611,8 @@ def _launcher_failure(value, *, zh=False, other_disk=False, disk_name='', can_re
          ('Click Repair to reinstall a complete copy of PyTorch. Models and videos are kept.',
           '请点“修复”，FreeVideo 会重新安装运行组件，模型和视频都会保留。')),
         # runtime_libraries.summary names packages whose files are gone (a numpy extension that cannot load).
-        (r'ModuleNotFoundError|No module named|DLL load failed|Files of these Python packages are missing or have changed',
-         'dependencies', *DEPENDENCIES),
+        (r'ModuleNotFoundError|No module named|DLL load failed|Files of these Python packages are missing or have changed|'
+         + TORCHVISION_UNLOADED, 'dependencies', *DEPENDENCIES),
         (r'CUDA (?:error: )?out of memory|torch\.OutOfMemoryError|Insufficient currently available memory|crossed its RAM budget|paging file is too small|WinError 1455|os error 1455', 'memory',
          ('Memory is unavailable for this step', '这一步可用内存不足'),
          ('Close other memory-heavy applications and retry. Copy the details if it continues.', '关闭占用内存较多的程序后重试；仍失败时可复制详情反馈。')),
@@ -2046,7 +2083,7 @@ def missing_encoder(text):
                      r"with filename ['\"][^\r\n]+?['\"] not found\.", text, re.I) is not None
 
 
-def generation_failure(run, exit_code=None, *, repair=None):
+def generation_failure(run, exit_code=None, *, repair=None, own_holders=()):
     """Surface the cause, including a child traceback, even without a report.
 
     `repair` is the sentence that says where this user repairs an installation.
@@ -2067,6 +2104,10 @@ def generation_failure(run, exit_code=None, *, repair=None):
         and all(line.startswith('Lock file open:') for line in busy_lines[1:])
     if busy:
         lines.extend(busy_lines)
+        # One of this FreeVideo's own tasks holds the lock: the card names it (OWN_TASKS keys only, never free text).
+        named = [task for task in own_holders if task in OWN_TASKS]
+        if named:
+            lines.append(OWN_HOLDER + ', '.join(named))
     # What the worker found when cuDNN refused its own files, ahead of the trace.
     explained = _runtime_explanation(report, REPAIR_MARK)
     if explained:
