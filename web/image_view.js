@@ -21,7 +21,7 @@ import { openAutopilot, viewChanged, viewSwitch } from './view_navigation.js';
 import { wordmark } from './wordmark.js';
 import { keepViewSwitchPlace } from './view_switch_place.js';
 import { openReferenceMenu, removeSavedImages } from './image_library.js';
-import { BLANK_CANVAS_AREAS, createImageGenClient, fittedNote, imageGenError, imageRemainingText, imageReportBar, originStep, errorType, renderImageFailure, WAITING_TEXT } from './image_generation.js';
+import { BLANK_CANVAS_AREAS, createImageGenClient, fittedNote, promptCutNote, imageGenError, imageRemainingText, imageReportBar, originStep, errorType, renderImageFailure, WAITING_TEXT } from './image_generation.js';
 import { duration } from './generation_progress.js';
 import { randomSeed } from './studio_queue.js';
 import { createLayout } from './image_view_layout.js';
@@ -81,15 +81,16 @@ export function imageSize(ratio, tier = 'standard', same = null, model = '') {
     const side = areas[tier] || areas.standard;
     const scale = Math.sqrt(side * side / (w * h));
     const step = model === 'moss-image-sft' ? 16 : 32;
-    const round = value => Math.max(model === 'moss-image-sft' ? 256 : 32, Math.min(model === 'moss-image-sft' ? 2048 : Infinity, Math.round(value * scale / step) * step));
-    return {width: round(w), height: round(h)};
+    const round = value => Math.max(model === 'moss-image-sft' ? 256 : 32, Math.round(value * scale / step) * step);
+    const size = {width: round(w), height: round(h)};
+    return model === 'moss-image-sft' && size.width * size.height > RANGES[model].maxArea ? sizeFor(model, w / h, RANGES[model].maxArea) : size;
 }
 
 // Stands in for the engine until it answers (tests and the first skeleton): a flat picture after a short wait.
 // references: how many pictures each model row reports it takes, as the engine does. history: rows to start with.
 // install: per model, 'missing' | 'failed' | 'downloading' to start in that state. sizes: the engine's tier list.
 export function createFakeImageClient({delay = 600, ready = {'minimax-h3-image': true, 'qwen-image-2.1-turbo': true, 'moss-image-sft': true}, fail = null, steps = 0,
-    references = {'minimax-h3-image': 0, 'qwen-image-2.1-turbo': 4, 'moss-image-sft': 0}, history = [], install = {}, sizes = ['standard', 'high'], fitted = null, bytes = 12.5e9, rate = 5e6} = {}) {
+    references = {'minimax-h3-image': 0, 'qwen-image-2.1-turbo': 4, 'moss-image-sft': 0}, history = [], install = {}, sizes = ['standard', 'high'], fitted = null, promptCut = null, bytes = 12.5e9, rate = 5e6} = {}) {
     const items = history.map(row => typeof row === 'string' ? {file: row, name: row.slice(row.lastIndexOf('/') + 1)} : row); let count = 0;
     const jobs = new Map(), state = {...ready}; const loading = new Map(), failed = new Set(Object.keys(install).filter(id => install[id] === 'failed'));
     // 'paused:<reason>' (busy_video, busy_picture, busy_engine): a download waiting for the card, until Continue.
@@ -118,7 +119,7 @@ export function createFakeImageClient({delay = 600, ready = {'minimax-h3-image':
             const preview = step ? {step, total: steps, serial: step, width: 256, height: 256} : undefined;
             if (fraction < 1) return {state: 'running', stage: fraction < .3 ? 'load' : 'sample', fraction, overall: fraction * .97, remaining_seconds: Math.max(0, (1 - fraction) * delay / 1000), report_id: 'a'.repeat(32), preview};
             const file = `freevideo-image/fake-${job}.png`; if (!items.some(i => i.file === file)) items.unshift({file, name: file.slice(15), model: row.model});
-            return {state: 'done', file, fraction: 1, report_id: 'a'.repeat(32), ...(fitted ? {fitted} : {})};
+            return {state: 'done', file, fraction: 1, report_id: 'a'.repeat(32), ...(fitted ? {fitted} : {}), ...(promptCut ? {prompt_cut: promptCut} : {})};
         },
         async previewImage(job) {
             const row = jobs.get(job); if (!steps || !row) return null;
@@ -163,10 +164,11 @@ if (typeof window !== 'undefined') window.addEventListener('freevideo-job-done',
     const source = row.meta?.source ? {source: row.meta.source, edit: row.meta.edit || 'edit'} : {};
     // The words stay in this page's memory only; the browser keeps the picture's model, size and time.
     if (text) sessionPrompts.set(row.result.file, text);
-    meta.set(row.result.file, {model: row.model || '', width: made.width, height: made.height, seconds, at: row.finished_at || Date.now(), references: row.meta?.withImages ? 1 : 0, ...source});
+    meta.set(row.result.file, {model: row.model || '', width: made.width, height: made.height, seconds, at: row.finished_at || Date.now(), references: row.meta?.withImages ? 1 : 0, ...source, ...(row.meta?.prompt_cut ? {prompt_cut: row.meta.prompt_cut} : {})});
     // An edit's words describe a change, not a picture: they stay out of the prompt history.
     if (!row.meta?.source) writeStore(HISTORY_KEY, rememberPrompt(readStore(HISTORY_KEY, []), text, {model: row.model || ''}));
-    if (row.meta?.fitted?.width && row.meta?.width && row.meta.fitted.width * row.meta.fitted.height < row.meta.width * row.meta.height) {
+    // A size made smaller for the model's own limit says nothing about what this machine can make.
+    if (row.meta?.fitted?.width && row.meta.fitted.reason !== 'model' && row.meta?.width && row.meta.fitted.width * row.meta.fitted.height < row.meta.width * row.meta.height) {
         const fitted = readStore(FIT_KEY, {}); fitted[row.model] = row.meta.fitted.width * row.meta.fitted.height; writeStore(FIT_KEY, fitted);
     }
 });
@@ -285,7 +287,7 @@ export function openImageView(node, {studio = null, client: given = null, poll =
     // Prompt: the enhancer wraps the box, as on the video page.
     // Every group is open as it is (nobody folds these); when the panel has no room it scrolls.
     const promptGroup = section('prompt', {title: t('Prompt', '提示词'), iconName: 'prompt', fixed: true});
-    const prompt = el('textarea', 'fv-image-prompt fv-iv-prompt'); prompt.rows = 3; prompt.maxLength = 2000;
+    const prompt = el('textarea', 'fv-image-prompt fv-iv-prompt'); prompt.rows = 3;
     // Prompt help (the creation panel's own: switch, original and rewritten, rewrite again, back to the original,
     // download and enable, errors) for a picture: the engine rewrites in the chosen model's own style, with the
     // reference pictures the model takes in view; they are uploaded only when a rewrite runs.
@@ -336,7 +338,6 @@ export function openImageView(node, {studio = null, client: given = null, poll =
         canGenerate: () => !running && stateOf().state === 'ready' && hasWords(), onDraft: () => render()});
     enhancer.model.read().then(value => { enhancerReady = value?.ready === true; render(); fitSoon(); }).catch(() => {});
     const promptBar = el('div', 'fv-iv-prompt-bar');
-    const promptCount = el('span', 'fv-iv-prompt-count');
     // The prompt's tool row also adds reference pictures; their strip sits under the box when there are any.
     const refAdd = button('fv-iv-text-btn fv-iv-ref-tool', {iconName: 'refs', label: t('References', '参考图')}); const refCount = el('span', 'fv-iv-ref-count'); refAdd.append(refCount);
     // Expand sits in the tool row under the box (as in the studio), not over the text.
@@ -352,10 +353,9 @@ export function openImageView(node, {studio = null, client: given = null, poll =
     // Prompt from a picture or video: a key beside Expand; while it runs the same key stops it. The file only feeds the
     // description (it is not added to the references).
     const reverseKey = button('fv-iv-icon-btn fv-iv-reverse-tool', {iconName: 'reverse', name: t('Prompt from an image or video', '从图片或视频生成提示词'), use: t("Pick an image or video; its prompt fills the box", '选一张图片或一段视频，生成的提示词填入提示词框')});
-    promptBar.append(refAdd, sketchAdd, layoutAdd, enhancer.chip, el('span', 'fv-iv-grow'), promptCount, reverseKey, expand.element);
+    promptBar.append(refAdd, sketchAdd, layoutAdd, enhancer.chip, el('span', 'fv-iv-grow'), reverseKey, expand.element);
     // The row stays on one line inside the panel, Expand at the same inset as the box: when its words do not fit (a
-    // narrow panel, longer words), its keys keep their icons only (their hover cards still name them). Measured again
-    // whenever the row's own contents change (the count near the limit), not only when the panel is resized.
+    // narrow panel, longer words), its keys keep their icons only (their hover cards still name them).
     const fitPromptBar = () => {
         if (!promptBar.isConnected) return;
         delete promptBar.dataset.compact;
@@ -402,7 +402,7 @@ export function openImageView(node, {studio = null, client: given = null, poll =
     advGroup.body.append(loraRow.element, seedField);
 
     // Prompt history and presets.
-    const libGroup = section('library', {title: t('History and presets', '提示词与预设'), iconName: 'history', fixed: true});
+    const libGroup = section('library', {title: t('Prompts and presets', '提示词与预设'), iconName: 'history', fixed: true});
     const library = promptLibrary({onUsePrompt: text => { enhancer.replaceDraft(text); promptGroup.open(true); prompt.focus(); },
         onApplyPreset: preset => applyPreset(preset), currentSettings: () => ({model: model.id, ratio, area, seed: seedInput.value || '', prompt: prompt.value}),
         describe: p => [holdNames(KNOWN_IMAGE_MODELS.find(m => m.id === p.model)?.short), p.ratio && p.ratio !== 'same' && RATIOS.includes(p.ratio) ? p.ratio : p.ratio && p.ratio !== 'same' ? t('Custom', '自定') : '', p.area ? `${megapixels(p.area)} MP` : '', p.prompt ? t('with prompt', '含提示词') : ''].filter(Boolean).join(' · ')});
@@ -560,7 +560,6 @@ export function openImageView(node, {studio = null, client: given = null, poll =
             else { go.disabled = true; tip(go, t('Source', '来源'), t('The source is no longer in the creations', '来源作品已不在作品里')); }
             line.append(el('span', 'fv-iv-info-k', t('Source', '来源')), go); parts.push(line);
         }
-        if (!text) parts.push(el('p', 'fv-iv-info-none', t('Prompts are not kept in this browser; one shows while the page that made the image is open.', '提示词不保存在浏览器里，只在生成它的页面打开期间显示。')));
         if (text || drawn) {
             const acts = el('div', 'fv-iv-info-acts');
             const copy = button('fv-iv-text-btn', {iconName: 'copy', label: t('Copy prompt', '复制提示词'), name: t('Copy prompt', '复制提示词'), use: t('Copy the words this image was made from', '复制这张图的提示词')});
@@ -888,7 +887,7 @@ export function openImageView(node, {studio = null, client: given = null, poll =
     // The sketch canvas: the current frame, its long side at most 1536; a sketch opens again with its strokes.
     function sketchTarget() { const s = size(), k = Math.min(1, 1536 / Math.max(s.width, s.height)); return {width: Math.max(256, Math.round(s.width * k / 32) * 32), height: Math.max(256, Math.round(s.height * k / 32) * 32)}; }
     async function drawSketch(record = null) {
-        if (cap_(model) === 0) { say(t('{short} does not take reference images; choose the other model', '{short} 不使用参考图，请换另一个模型', { short: model.short })); return; }
+        if (cap_(model) === 0) { say(t('{short} does not take reference images. Choose another model.', '{short} 不使用参考图，请换用其他模型。', { short: model.short })); return; }
         if (!record && references.length >= most()) { say(t('The reference slots are full; remove one', '参考图已满，先移除一张')); return; }
         let outcome;
         try {
@@ -944,7 +943,7 @@ export function openImageView(node, {studio = null, client: given = null, poll =
             const cell = el('span', 'fv-image-reference fv-iv-ref'), use = el('button', 'fv-image-reference-use'), x = el('button', 'fv-image-reference-remove');
             cell.dataset.over = String(at >= cap_(model)); cell.dataset.edited = String(!!r.original);
             use.type = x.type = 'button';
-            tip(use, t('Edit', '编辑'), r.original ? t('{name}, edited. Crop or retouch it again', '{name}（已编辑）：继续裁剪或修图', { name: label(at + 1) }) : t('Crop or retouch {name}; it stays in its place', '裁剪或修图{name}，改完放回原位', { name: label(at + 1) }));
+            tip(use, t('Edit', '编辑'), r.original ? t('{name}, edited. Crop or retouch it again', '{name}（已编辑）：继续裁剪或修图', { name: label(at + 1) }) : t('Crop or retouch {name}; it stays in its place', '裁剪或修改{name}，改完放回原位', { name: label(at + 1) }));
             tip(x, t('Remove', '移除'), cell.dataset.over === 'true' ? t('{short} takes {limit}; remove this one', '{short} 最多 {limit} 张，请移除这张', { short: model.short, limit: cap_(model) }) : t('Take this image out', '去掉这张参考图'));
             x.append(icon('x'));
             const i = el('img'); i.src = r.url; i.alt = ''; i.draggable = false; use.append(i, el('b', '', String(at + 1)));
@@ -976,7 +975,7 @@ export function openImageView(node, {studio = null, client: given = null, poll =
         refCount.textContent = cap_(model) && references.length >= cap_(model) ? t('Full', '已满') : '';
         refAdd.setAttribute('aria-disabled', String(!room));
         tip(refAdd, t('Reference images', '参考图'), room ? t('Add from creations, the library or this computer; or drop or paste', '从作品、素材库或电脑添加；也可拖入或粘贴') : '');
-        if (!room) refAdd.dataset.fvTipWhy = cap_(model) === 0 ? t('{short} does not take reference images; choose the other model', '{short} 不使用参考图，请换另一个模型', { short: model.short }) : t('The reference slots are full; remove one', '参考图已满，先移除一张'); else delete refAdd.dataset.fvTipWhy;
+        if (!room) refAdd.dataset.fvTipWhy = cap_(model) === 0 ? t('{short} does not take reference images. Choose another model.', '{short} 不使用参考图，请换用其他模型。', { short: model.short }) : t('The reference slots are full; remove one', '参考图已满，先移除一张'); else delete refAdd.dataset.fvTipWhy;
         refNote.textContent = info && cap_(model) === 0 && references.length ? t('{short} does not take reference images.', '{short} 不使用参考图。', { short: model.short }) : '';
         refNote.hidden = !refNote.textContent; holdNamesIn(refNote);
         refHeadAdd.hidden = true;
@@ -1126,6 +1125,18 @@ export function openImageView(node, {studio = null, client: given = null, poll =
     const labelOf = file => { const m = meta.get(file); return [KNOWN_IMAGE_MODELS.find(x => x.id === (m?.model || rows.find(r => r.file === file)?.model))?.short, m?.width ? `${m.width} × ${m.height}` : '', m?.seconds ? t('{seconds} s', '{seconds} 秒', { seconds: m.seconds }) : ''].filter(Boolean).join(' · ') || t('Image', '图片'); };
     const runRow = () => running?.id ? jobs.get(running.id) : null;
 
+    // The note about a shortened prompt belongs to that result: once the words, the boxes or the model are changed, it is
+    // gone. It speaks of the model that made it and says to choose another, so with another chosen there is nothing to say.
+    let cutShown = null;
+    function cutNote() {
+        const made = !running && meta.get(shownFile);
+        if (!made?.prompt_cut) return '';
+        const words = JSON.stringify([model.id, prompt.value, layout.snapshot()]);
+        if (cutShown?.file !== shownFile) cutShown = {file: shownFile, words};
+        else if (cutShown.words !== words) { meta.set(shownFile, {...made, prompt_cut: null}); return ''; }
+        return model.id === (made.prompt_cut.model || 'moss-image-sft') ? promptCutNote(made.prompt_cut, t) : '';
+    }
+
     function paintSlot() {
         // One fixed-height line above Generate: the most pressing thing there is to say.
         const s = stateOf(), tooMany = over() > 0;
@@ -1162,7 +1173,8 @@ export function openImageView(node, {studio = null, client: given = null, poll =
                 : pendingGenerate ? t('Installing {short}; it generates when done', '正在安装 {short}，完成后自动生成', { short: model.short }) : t('Installing {short}', '正在安装 {short}', { short: model.short }))];
         } else if (s.state === 'missing') {
             kind = 'info'; parts = [icon('cloud'), el('span', 'fv-iv-slot-tx', t('{short} is not installed; Generate installs it first', '{short} 未安装，点生成会先安装', { short: model.short }))];
-        } else if (sizeWarning()) { kind = 'warn'; parts = [icon('warn'), el('span', 'fv-iv-slot-tx', sizeWarning())]; }
+        } else if (cutNote()) { kind = 'info'; parts = [icon('info'), el('span', 'fv-iv-slot-tx', cutNote())]; whole = true; }
+        else if (sizeWarning()) { kind = 'warn'; parts = [icon('warn'), el('span', 'fv-iv-slot-tx', sizeWarning())]; }
         else if (fitted && fitted.file === shownFile) { kind = 'info'; parts = [icon('info'), el('span', 'fv-iv-slot-tx', fittedNote(fitted, t, !!info?.unified_memory))]; }
         else parts = running ? [el('span', 'fv-iv-slot-tx', t('Generating; you can leave this view', '正在生成，可以离开这个视图'))] : [];
         slot.dataset.kind = kind; slot.replaceChildren(...parts); holdNamesIn(slot);
@@ -1238,7 +1250,7 @@ export function openImageView(node, {studio = null, client: given = null, poll =
             goSub.textContent = pendingGenerate ? t('then generates', '完成后生成') : '';
             tip(go, pendingGenerate ? t('Generates when installed', '安装完自动生成') : t('Generate when installed', '安装完再生成'), pendingGenerate ? t('Press to not generate after it', '再按一次取消自动生成') : t('Press to generate as soon as it is installed', '按下后，安装完成即自动生成'));
         } else if (s.state === 'missing' || s.state === 'failed') {
-            goLabel.textContent = t('Install and generate', '安装并生成'); goSub.textContent = s.total ? t('about {size} GB', '约 {size} GB', { size: (s.total / 1e9).toFixed(1) }) : '';
+            goLabel.textContent = t('Install and generate', '安装并生成'); goSub.textContent = s.total ? t('about {size} GB', '约 {size} GB', { size: (s.total / 2 ** 30).toFixed(1) }) : '';
             tip(go, t('Install and generate', '安装并生成'), t('Downloads {short}, then makes the image', '先下载 {short}，再生成图片', { short: model.short }), `${mod}+Enter`);
         } else {
             // The size is said once, on its own chip; Generate says only how long it may take.
@@ -1296,11 +1308,6 @@ export function openImageView(node, {studio = null, client: given = null, poll =
             : references.some((r, at) => r.sketch && at < cap_(model))
                 ? t('Write what the sketch shows, for example: a person raising both hands', '写下草图画的是什么，例如：一个人举起双手') : '';
         prompt.setAttribute('aria-label', references.length ? t('What to make or change', '要画什么或要改什么') : t('Describe the image', '描述画面'));
-        // Said only near the limit.
-        promptCount.textContent = prompt.value.length >= 1600 ? `${prompt.value.length} / 2000` : '';
-        // The count shows only near the limit; the row is fitted again when it comes or goes.
-        const counted = promptCount.hidden; promptCount.hidden = prompt.value.length < 1600;
-        if (counted !== promptCount.hidden) fitPromptBar();
         if (tooMany) notice.dataset.keep = 'false';
         if (!tooMany && notice.dataset.keep !== 'true') notice.textContent = '';
         if (ratio === 'same' && !references.length) ratio = sizes.ratio && sizes.ratio !== 'same' ? sizes.ratio : '1:1';
@@ -1391,7 +1398,7 @@ export function openImageView(node, {studio = null, client: given = null, poll =
             save.href = url; save.setAttribute('download', shownFile.slice(shownFile.lastIndexOf('/') + 1));
             const full = references.length >= most() || cap_(model) === 0;
             editThis.disabled = asReference.disabled = full;
-            const why = cap_(model) === 0 ? t('{short} takes no references; choose the other model', '{short} 不用参考图，请换另一个模型', { short: model.short }) : t('The reference slots are full; remove one', '参考图已满，先移除一张');
+            const why = cap_(model) === 0 ? t('{short} takes no reference images. Choose another model.', '{short} 不用参考图，请换用其他模型。', { short: model.short }) : t('The reference slots are full; remove one', '参考图已满，先移除一张');
             tip(editThis, t('Edit', '编辑'), t('Make a new version: it becomes Image 1', '以这张为图 1，描述要改的地方'));
             tip(asReference, t('Use as reference', '用作参考图'), t('Add it to the reference images', '加入参考图'));
             for (const b of [editThis, asReference]) { if (full) b.dataset.fvTipWhy = why; else delete b.dataset.fvTipWhy; }
@@ -1538,8 +1545,8 @@ export function openImageView(node, {studio = null, client: given = null, poll =
         const revision = enhancer.draftRevision, scene = inputsKey();
         const sentWords = text => cloud ? mentionsToEngine(text, images.length).replace(/<Picture (\d+)>/g, (_, number) => `[reference image ${number}]`)
             : boxes.length && !text.trim() ? caption : engineText(text, context);
-        const lengthOf = words => words.trim() ? [...words].length : 0;
-        const fits = words => lengthOf(words) > 0 && lengthOf(words) <= 2000;
+        // Local models report truncation after generation. Only cloud backends restrict the prompt length here.
+        const fits = words => Boolean(words.trim()) && (!cloud || [...words].length <= 2000);
         layoutOn = false;
         say(''); note.dataset.kind = ''; failure = null; const mine = running = {cancelled: false, size: sent};
         const active = () => alive && !mine.cancelled && running === mine;
@@ -1566,7 +1573,7 @@ export function openImageView(node, {studio = null, client: given = null, poll =
                 text = prompt.value; words = sentWords(text);
             }
             if (!fits(words)) {
-                const length = lengthOf(words);
+                const length = cloud && words.trim() ? [...words].length : 0;
                 stopPreparation(length > 2000
                     ? t('With the image references counted, the prompt is over 2,000 characters. Shorten it by {count} and try again.',
                         '加上图片引用后，提示词超过 2000 字。请缩短 {count} 字后重试。', {count: length - 2000})
@@ -1580,7 +1587,7 @@ export function openImageView(node, {studio = null, client: given = null, poll =
             }
             if (!isCurrent()) { stopPreparation(changedMessage()); return; }
             startJobSources();
-            const display = text.trim(), historyPrompt = display && display !== words.trim() && [...display].length <= 2000 ? display : '';
+            const display = text.trim(), historyPrompt = display !== words.trim() && fits(display) ? display : '';
             const request = cloud ? {prompt: words, ...cloudParameters, images: names, retry_busy: true,
                 ...(historyPrompt ? {history_prompt: historyPrompt} : {})} : {prompt: words, ...sent, model: modelId, remember: true, images: names, retry_busy: true,
                 ...(packageId ? {package: packageId} : {}),

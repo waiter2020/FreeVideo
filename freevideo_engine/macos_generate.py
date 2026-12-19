@@ -123,14 +123,12 @@ def encoder_checkpoint(args):
     return matches.pop()
 
 
-def conditioning_cache(checkpoint, library):
+def conditioning_cache(checkpoint):
     from .input_cache import InputCache, digest
     from .storage import fingerprint
-    # Include the actual encoder implementation, not only a nominal version.
-    sources = {}
-    for label, root in (('engine', Path(__file__).parent), ('comfy', Path(library) / 'comfy')):
-        for path in sorted(root.rglob('*.py')):
-            sources[label + '/' + path.relative_to(root).as_posix()] = digest(path)
+    # Include the actual encoder implementation (text_encoder/ is part of the engine tree), not only a nominal version.
+    root = Path(__file__).parent
+    sources = {'engine/' + path.relative_to(root).as_posix(): digest(path) for path in sorted(root.rglob('*.py'))}
     identity = dict(backend='mps', macos=platform.mac_ver()[0], checkpoint=fingerprint(checkpoint),
         torch=importlib.metadata.version('torch'), sources=sources, precision='native-h3-fp32-v1')
     return InputCache(identity)
@@ -183,25 +181,37 @@ def run(args):
         report.update(runtime_hardware=hardware, runtime_code=code_identity(), runtime_software=runtime_software())
         print(json.dumps(dict(event='compute_device', backend='MPS', name=hardware['gpu_name'],
                               memory_model='unified', ram_total_bytes=hardware['ram_total'])), flush=True)
-        from .continuation import validate_frames, summary as continuation_summary
+        from .continuation import part_frames, summary as continuation_summary
         from . import macos_continuation
         from .generate import hide_tail_geometry
         if getattr(args, 'continue_from', None) is not None and args.frames is not None:
-            validate_frames(args.frames)
-        canvas = geometry(args.width, args.height, frames=args.frames, seconds=args.seconds)
+            part_frames(args.frames)
+        from .media_request import read as read_media, task_for, cache_key, TASKS
+        from .original_audio import cli_media, prepare_request
+        media = cli_media(args, read_media(args.media))
+        original_audio, original_canvas = prepare_request(media, args.width, args.height,
+            continuation=getattr(args, 'continue_from', None) is not None)
+        if fast_spec is not None and original_audio is not None:
+            raise ValueError('The fastest mode cannot be used with the original sound of a video')
+        canvas = original_canvas or geometry(args.width, args.height, frames=args.frames, seconds=args.seconds,
+                                             shortest=getattr(args, 'continue_from', None) is not None)
         canvas, hide_tail = hide_tail_geometry(canvas,
             Path(args.prompt_file).read_text(encoding='utf-8') if getattr(args, 'hide_tail', False) and args.prompt_file else None,
-            getattr(args, 'hide_tail', False), preview=bool(preview or refine_source))
+            getattr(args, 'hide_tail', False) and original_audio is None, preview=bool(preview or refine_source))
+        if original_audio is not None and getattr(args, 'hide_tail', False):
+            # The clip's samples set where the part ends; nothing is generated past them to hide.
+            hide_tail = dict(requested=True, used=False, reason='original_audio')
         hide_tail_frames = hide_tail['frames'] if hide_tail and hide_tail['used'] else 0
-        from .media_request import read as read_media, task_for, cache_key, TASKS
-        media = read_media(args.media)
         from .two_pass import sampling_canvas
         canvas, output_size = sampling_canvas(canvas, staged=bool(preview or refine_source), media=media,
                                               conditioned=bool(args.conditioning))
-        continuation, media, continuation_details = macos_continuation.prepare(args, canvas, media, artifacts)
+        continuation, media, continuation_details = macos_continuation.prepare(args, canvas, media, artifacts,
+                                                                               original_audio)
         report.update(continuation_details)
         if hide_tail is not None:
             report['hide_tail'] = hide_tail
+        if original_audio is not None:
+            report['original_audio'] = original_audio
         if continuation is not None:
             report['continuation'] = continuation_summary(continuation, hide_tail_frames=hide_tail_frames)
             report['audio_context'] = continuation['audio_context']
@@ -231,8 +241,10 @@ def run(args):
         base = str(Path(args.base or base_path()).resolve())
         adapters = [row for row in media.get('loras', []) if row['strength'] != 0]
         prepared_cache = Path(args.cache).resolve()
+        from .model_manifest import ensure as ensure_manifest, read as read_manifest
+        ensure_manifest(prepared_cache)
         if fast_spec is not None:
-            if json.loads((prepared_cache / 'manifest.json').read_text(encoding='utf-8')).get('precision') != 'int8':
+            if read_manifest(prepared_cache).get('precision') != 'int8':
                 raise ValueError('The fastest mode needs the int8 model')
             # First, so its branch order does not depend on which user LoRAs are on.
             adapters = [fast_tier.adapter_row(fast_spec), *adapters]
@@ -335,7 +347,7 @@ def run(args):
                     prompt_file.write_text(prompt, encoding='utf-8')
                 checkpoint = encoder_checkpoint(args)
                 library = Path(args.comfy_root or data_root() / 'vendor/h3-text-encoder').resolve()
-                cache = None if args.no_tuning else conditioning_cache(checkpoint, library)
+                cache = None if args.no_tuning else conditioning_cache(checkpoint)
                 key = cache_key(prompt, media, canvas)
                 metrics = cache.get(key, conditioning) if cache else None
                 if metrics is None:
@@ -395,6 +407,8 @@ def run(args):
                 seed=args.seed, canvas=canvas, sampling=sampling, resources=resource)
             if continuation is not None:
                 engine['continuation'] = continuation
+            if original_audio is not None:
+                engine['original_audio'] = original_audio
             if text_tokens is not None:
                 # Each sampling stage counts its packed rows as this admission did (macos_stages.stage_rows).
                 engine['text_tokens'] = text_tokens

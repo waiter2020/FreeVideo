@@ -156,12 +156,21 @@ class _Background:
             self.stop.wait(GENERATION_POLL_SECONDS)
 
 
+# The catalog's text last found valid: the page's info reads the catalog about fifteen times, and checking it each
+# time took most of that answer. A catalog that changed on disk is checked again.
+_CHECKED_CATALOG = None
+
+
 def catalog():
+    global _CHECKED_CATALOG
     try:
-        spec = json.loads(Path(__file__).with_name('image_models.json').read_text(encoding='utf-8'))
+        text = Path(__file__).with_name('image_models.json').read_text(encoding='utf-8')
+        spec = json.loads(text)
     except (OSError, ValueError) as error:
         raise PackError('invalid_catalog') from error
-    validate_catalog(spec)
+    if text != _CHECKED_CATALOG:
+        validate_catalog(spec)
+        _CHECKED_CATALOG = text
     return spec
 
 
@@ -225,9 +234,24 @@ def default_tier(vram_gib=None):
     return 'int8'
 
 
+# The image models a first installation can choose from, one of them: its choice, the files and the name shown.
+FIRST_CHOICES = {'h3': 'MiniMax H3 Image', 'qwen': 'Qwen-Image 2.1'}
+
+
+def first_group(choice):
+    return 'image' if choice == 'qwen' else 'h3-image:' + default_tier()
+
+
+def first_choice(group):
+    """The choice behind the image_group that setup recorded; H3 for installations from before there was a choice."""
+    return 'qwen' if group == 'image' else 'h3'
+
+
 def rows(spec=None, *, group='image'):
-    spec = spec if spec is not None else catalog()
-    validate_catalog(spec)
+    if spec is None:
+        spec = catalog()                    # checked there
+    else:
+        validate_catalog(spec)
     groups = spec['groups'].values() if group is None else [spec['groups'][name] for name in group_names(group)]
     return [dict(row, family='image', model_id=row.get('model_id', spec['model_id']),
                  repo=row.get('repo', spec['repo']), revision=row.get('revision', spec['revision']))
@@ -415,6 +439,9 @@ NOTICES = {'image': ('NOTICE.txt', NOTICE_TEXT), 'h3-image': ('MINIMAX-H3-IMAGE-
            'music': ('MUSIC-NOTICE.txt', MUSIC_NOTICE_TEXT),
            'stems': ('STEMS-NOTICE.txt', STEMS_NOTICE_TEXT),
            'moss-image': ('MOSS-IMAGE-NOTICE.txt', MOSS_NOTICE_TEXT)}
+# An agreement that has to travel with the weights and is not one of the pack's downloaded files (H3 Image and
+# MOSS-Image download theirs): written beside them from the copy FreeVideo ships.
+AGREEMENTS = {'image': ('QWEN-IMAGE-LICENSE.txt', Path(__file__).resolve().parents[1] / 'licenses/Qwen-Research-License.txt')}
 
 
 def _notice():
@@ -433,16 +460,27 @@ def _notice_ready(path, *, group='image'):
         return False
 
 
+def _papers(group):
+    """The names of the notice and, when there is one, the agreement kept beside this group's weights."""
+    key = _notice_key(group)
+    return [NOTICES[key][0], *([AGREEMENTS[key][0]] if key in AGREEMENTS else [])]
+
+
 def _write_notice(folder, owned, *, group='image'):
-    """Put the notice into the model folder when possible; a failure is logged and the install goes on."""
-    try:
-        notice = _path(folder, NOTICES[_notice_key(group)][0])
-        if notice.exists():
-            return   # present (ours or the user's own text): left as it is
-        notice.write_bytes(NOTICES[_notice_key(group)][1])
-        _own(folder, owned, notice)
-    except Exception as error:
-        logging.warning('[FreeVideo] Could not write the image model notice: %s', redacted_launcher_error(error))
+    """Put the notice and agreement into the model folder when possible; a failure is logged and the install goes on."""
+    key = _notice_key(group)
+    texts = [(NOTICES[key][0], lambda: NOTICES[key][1])]
+    if key in AGREEMENTS:
+        texts.append((AGREEMENTS[key][0], AGREEMENTS[key][1].read_bytes))
+    for name, read in texts:
+        try:
+            path = _path(folder, name)
+            if path.exists():
+                continue   # present (ours or the user's own text): left as it is
+            path.write_bytes(read())
+            _own(folder, owned, path)
+        except Exception as error:
+            logging.warning('[FreeVideo] Could not write the image model notice: %s', redacted_launcher_error(error))
 
 
 _RECHECKS = {}
@@ -564,7 +602,7 @@ def status(root=None, *, group='image'):
     """Missing files and unique retained bytes; no network and no weight reads on this thread."""
     folder = base(root)
     ledger = _read(folder, LEDGER)
-    files, missing, downloaded, verified_bytes = [], [], 0, 0
+    files, missing, downloaded, verified_bytes, own = [], [], 0, 0, 0
     stale = []
     for row in rows(group=group):
         path = target(row, root)
@@ -581,11 +619,13 @@ def status(root=None, *, group='image'):
         # A file the video install put there is not downloaded again; install() checks its hash.
         present = bool(row.get('shared')) and not intact and size == row['bytes']
         downloaded += retained
+        # Bytes of this pack's own download; a file the video install put there is not a download of this pack.
+        own += partial if row.get('shared') and not intact else retained if not row.get('shared') else 0
         verified_bytes += row['bytes'] if intact else 0
         if not intact:
             missing.append(row['file'])
         files.append(dict(file=row['file'], bytes=row['bytes'], ready=intact, downloaded_bytes=retained, stale=old,
-                          present=present))
+                          present=present, shared=bool(row.get('shared'))))
     checking = bool(stale) and _start_recheck(root, folder, stale)
     try:
         notice_ready = _notice_ready(_path(folder, NOTICES[_notice_key(group)][0]), group=group)
@@ -598,8 +638,9 @@ def status(root=None, *, group='image'):
                 downloaded_bytes=downloaded,
                 bytes=sum(r['bytes'] for r in files if not r['ready'] and not r['present'] and not (checking and r['stale'])),
                 remaining_bytes=sum(r['bytes'] - r['downloaded_bytes'] for r in files if not r['ready'] and not r['present']),
+                own_bytes=sum(r['downloaded_bytes'] for r in files if not r['shared']),
                 missing=missing, notice_ready=notice_ready, files=files, checking=checking,
-                state='ready' if available else 'partial' if downloaded else 'missing')
+                state='ready' if available else 'partial' if own else 'missing')
 
 
 def checking(root=None) -> bool:
@@ -1238,9 +1279,9 @@ def _kinds(group):
 def removal_plan(root=None, *, group='image'):
     folder = base(root)
     owned = _read(folder, OWNERSHIP)
-    notice = NOTICES[_notice_key(group)][0]
+    papers = _papers(group)
     kinds = _kinds(group)
-    allowed = {notice, *kinds}
+    allowed = {*papers, *kinds}
     for name in kinds:
         _path(folder, name, kind=kinds[name])
     files, skipped = [], []
@@ -1250,7 +1291,7 @@ def removal_plan(root=None, *, group='image'):
         try:
             path = _path(folder, name, kind=kinds.get(name, 'record'))
         except PackError:
-            if name != notice:
+            if name not in papers:
                 raise
             skipped.append(name)
             continue
@@ -1264,8 +1305,8 @@ def removal_plan(root=None, *, group='image'):
                 skipped.append(name)
         except FileNotFoundError:
             continue  # removed while this was read (a removal running beside it): nothing left to plan for
-    # The notice goes last: a removal stopped part way leaves the license notice beside the weights still there.
-    files.sort(key=lambda f: f['file'] == notice)
+    # The notice and agreement go last: a removal stopped part way leaves them beside the weights still there.
+    files.sort(key=lambda f: (f['file'] in papers, f['file'] == papers[0]))
     return dict(files=files, bytes=sum(f['bytes'] for f in files), skipped=skipped)
 
 

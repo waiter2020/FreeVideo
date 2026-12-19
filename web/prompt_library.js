@@ -59,9 +59,9 @@ if (typeof window !== 'undefined') {
 }
 
 export function presets(storage) { return read(PRESET_KEY, storage).filter(row => row && typeof row.name === 'string' && row.settings && typeof row.settings === 'object'); }
-// A preset with the same name is replaced; names are trimmed and at most 40 characters.
+// A preset with the same name is replaced; names are trimmed.
 export function savePreset(name, settings, storage, now = Date.now()) {
-    const clean = String(name || '').trim().slice(0, 40);
+    const clean = String(name || '').trim();
     if (!clean) return null;
     const row = {id: `p${now.toString(36)}`, name: clean, at: now, settings};
     const rows = [row, ...presets(storage).filter(item => item.name !== clean)].slice(0, PRESET_MAX);
@@ -164,11 +164,11 @@ export function createPromptLibrary({t, host, fill, snapshot, apply, describe = 
             const rows = promptHistory(storage).filter(item => matches(item.text));
             for (const item of rows) list.append(row(item.text, [when(item.at, t), describe(item)].filter(Boolean).join(' · '), () => use(item.text),
                 () => { forgetPrompt(item.text, storage); render(); }, t('Remove from history', '从历史移除')));
-            if (!rows.length) empty(query ? t('No prompt matches.', '没有匹配的提示词。') : t('Prompts you generate appear here.', '生成过的提示词会出现在这里。'));
+            if (!rows.length) empty(query ? t('No prompt matches', '没有匹配的提示词') : t('Prompts you generate appear here.', '生成过的提示词会出现在这里。'));
         } else if (tab === 'templates') {
             const rows = TEMPLATES.filter(item => matches(t(...item.title)) || matches(t(...item.text)));
             for (const item of rows) list.append(row(t(...item.title), t(...item.text), () => use(t(...item.text)), null, '', {named: true}));
-            if (!rows.length) empty(t('No template matches.', '没有匹配的模板。'));
+            if (!rows.length) empty(t('No template matches', '没有匹配的模板'));
             if (guide) {
                 const link = el('a', 'fvs-library-guide', t('How to write a prompt ↗', '提示词写法 ↗'));
                 link.href = guide; link.target = '_blank'; link.rel = 'noopener noreferrer';
@@ -184,7 +184,7 @@ export function createPromptLibrary({t, host, fill, snapshot, apply, describe = 
             }, () => { removePreset(item.id, storage); render(); }, t('Delete preset', '删除预设'), {named: true}));
             if (!rows.length) empty(t('Save the current settings to use them again in one step.', '把当前设置存成预设，下次一步套用。'));
             const form = el('form', 'fvs-preset-form');
-            const name = el('input', 'fvs-preset-name'); name.type = 'text'; name.maxLength = 40; name.required = true;
+            const name = el('input', 'fvs-preset-name'); name.type = 'text'; name.required = true;
             name.placeholder = t('Preset name', '预设名称'); name.setAttribute('aria-label', name.placeholder);
             const withPrompt = el('label', 'fvs-preset-check'), promptBox = el('input'); promptBox.type = 'checkbox';
             withPrompt.append(promptBox, document.createTextNode(t('Include the prompt', '包含提示词')));

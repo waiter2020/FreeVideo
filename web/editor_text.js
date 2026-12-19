@@ -74,7 +74,7 @@ export function createEditorText({element,state,t,actions,adjust,player,toolbar,
     // `need` is what has to be downloaded before the first use, in bytes; the same press downloads it and goes on.
     const speech={buttons:new Set(),available:false,need:0,busy:false,loading:false,shown:null,job:null,stop:null,run:0};
     // Once every byte is in, the download is unpacked; the button says so and keeps the width it had, so it does not jump.
-    function speechLabel(fraction,phase=null){speech.shown=fraction;const unpacking=fraction!=null&&speech.loading&&phase==='unpack',p=Math.round(Math.min(1,Math.max(0,Number(fraction)||0))*100),size=Math.max(1,Math.round(speech.need/1e6)),text=fraction==null?(speech.need?t('Auto subtitles · Download {size} MB','自动字幕 · 下载 {size} MB', { size }):t('Auto subtitles','自动字幕')):unpacking?t('Cancel · Unpacking','取消 · 正在解压'):speech.loading?t('Cancel · Downloading {p}%','取消 · 下载 {p}%', { p }):t('Cancel · {p}%','取消 · {p}%', { p });for(const b of speech.buttons){if(unpacking&&!b.style.minWidth&&b.offsetWidth)b.style.minWidth=`min(${b.offsetWidth}px, 100%)`;else if(!unpacking)b.style.minWidth='';b.textContent=text;b.hidden=!(speech.available||speech.need);}}
+    function speechLabel(fraction,phase=null){speech.shown=fraction;const unpacking=fraction!=null&&speech.loading&&phase==='unpack',p=Math.round(Math.min(1,Math.max(0,Number(fraction)||0))*100),size=Math.max(1,Math.round(speech.need/2**20)),text=fraction==null?(speech.need?t('Auto subtitles · Download {size} MB','自动字幕 · 下载 {size} MB', { size }):t('Auto subtitles','自动字幕')):unpacking?t('Cancel · Unpacking','取消 · 正在解压'):speech.loading?t('Cancel · Downloading {p}%','取消 · 下载 {p}%', { p }):t('Cancel · {p}%','取消 · {p}%', { p });for(const b of speech.buttons){if(unpacking&&!b.style.minWidth&&b.offsetWidth)b.style.minWidth=`min(${b.offsetWidth}px, 100%)`;else if(!unpacking)b.style.minWidth='';b.textContent=text;b.hidden=!(speech.available||speech.need);}}
     function speechEnd(text,where=null){speech.stop?.();speech.stop=null;speech.job=null;speech.busy=false;speech.loading=false;speechLabel(null);if(text)actions.notify?.(text,where);}
     const speechFailed=()=>t('Could not create subtitles. Try again; if it keeps failing, report the problem.','未能生成字幕。请重试；仍然失败时，请提交问题。'),speechSilent=()=>t('No speech found','未检测到说话声');
     const speechDisk=()=>t('The disk is full. Free some space, then try again.','磁盘空间不足，请清理出空间后重试。');
@@ -142,7 +142,7 @@ export function createEditorText({element,state,t,actions,adjust,player,toolbar,
     actions.addText=(kind,at)=>add(kind,at);
     function buildPanel(host,kind){
         host.closest('.fv-ed-adjust-pane').dataset.textControls='true';
-        const content=el('textarea','fv-ed-text-content');content.rows=3;content.maxLength=16000;content.setAttribute('aria-label',t('Content','内容'));
+        const content=el('textarea','fv-ed-text-content');content.rows=3;content.setAttribute('aria-label',t('Content','内容'));
         const warning=el('p','fv-ed-text-warning');warning.setAttribute('role','status');warning.hidden=true;
         const overflow=el('p','fv-ed-text-warning');overflow.hidden=true;overflow.textContent=overTwoHint(t);
         host.append(row(t('Content','内容'),content),warning,overflow);
@@ -189,8 +189,7 @@ export function createEditorText({element,state,t,actions,adjust,player,toolbar,
                     try{parseSRT(text,result);}catch{actions.notify?.(t('No subtitles found. Only SRT files can be imported.','未找到字幕。仅支持导入 SRT 字幕文件。'));return;}
                 }finally{file.value='';}
                 if(apply(t('Import subtitle file','导入字幕文件'),r=>importSRT(r,text))){const missing=projectMissing(state.record);if(missing.length)actions.notify?.(missingHint([...new Set(missing.flatMap(r=>r.chars))],t));
-                    if(result.truncated)actions.notify?.(t('Only the first 500 subtitles were imported.','只导入了前 500 条字幕。'));
-                    else if(result.skipped)actions.notify?.(t('{skipped} subtitles could not be read and were skipped.','{skipped} 条字幕无法读取，已跳过。', { skipped: result.skipped }));}};
+                    if(result.skipped)actions.notify?.(t('{skipped} subtitles could not be read and were skipped.','{skipped} 条字幕无法读取，已跳过。', { skipped: result.skipped }));}};
             // Shown only where this computer can recognise speech.
             const hear=button(t('Auto subtitles','自动字幕'),{onClick:toggleSpeech});hear.classList.add('fv-ed-auto-subtitles');for(const b of speech.buttons)if(!b.isConnected)speech.buttons.delete(b);speech.buttons.add(hear);speechLabel(speech.busy?speech.shown:null);
             host.append(importButton,hear,file);
@@ -231,7 +230,7 @@ export function createEditorText({element,state,t,actions,adjust,player,toolbar,
             if(full.backing==='outline')apply_.style.textShadow=light?'0 0 2px #000, 0 0 2px #000':'0 0 2px #fff, 0 0 2px #fff';
             // A deleted look comes back from the notice it leaves (E24: the × deleted at once, with no way back).
             const remove=button('×',{onClick:()=>{const next=readPresets(),[gone]=next.splice(index,1);writePresets(next);renderPresets(host,current);
-                actions.notify?.(t('Style deleted.','已删除样式。'),null,null,{label:t('Undo','撤销'),use:t('Put the style back','把这套样式放回去'),run:()=>{const list=readPresets();list.splice(Math.min(index,list.length),0,gone);writePresets(list);renderPresets(host,current);}});}});
+                actions.notify?.(t('Style deleted','已删除样式'),null,null,{label:t('Undo','撤销'),use:t('Put the style back','把这套样式放回去'),run:()=>{const list=readPresets();list.splice(Math.min(index,list.length),0,gone);writePresets(list);renderPresets(host,current);}});}});
             remove.classList.add('fv-ed-preset-remove');remove.setAttribute('aria-label',t('Delete style {number}','删除样式 {number}', { number: index+1 }));
             tip(remove,{name:t('Delete style','删除样式'),use:t('Remove this saved look (can be undone)','删掉这套保存的样式（可撤销）')});
             tip(apply_,{name:t('Style {number}','样式 {number}', { number: index+1 }),use:t('Use this look on every subtitle','把这套样式用到所有字幕')});
@@ -422,7 +421,7 @@ export function createEditorText({element,state,t,actions,adjust,player,toolbar,
         const stop=isolateDialogKeys(dialog,(e)=>{if(e.type==='keydown'&&e.key==='Escape'){e.preventDefault();dialog.close();}else if(e.type==='keydown'&&e.key==='Enter'&&!e.target.closest?.('.fv-issue-button')){e.preventDefault();dialog.close();}});
         dialog.onclose=()=>{stop();dialog.remove();jumpMissing();};dialog.showModal();close.focus();return false;
     }
-    const menuEntries=['empty','part'].map(where=>registerMenuItem({where,group:'text',label:context=>speech.busy?context.t('Stop auto subtitles','停止自动字幕'):speech.need?context.t('Auto subtitles (downloads {size} MB first)','自动字幕（先下载 {size} MB）',{size:Math.max(1,Math.round(speech.need/1e6))}):context.t('Auto subtitles','自动字幕'),
+    const menuEntries=['empty','part'].map(where=>registerMenuItem({where,group:'text',label:context=>speech.busy?context.t('Stop auto subtitles','停止自动字幕'):speech.need?context.t('Auto subtitles (downloads {size} MB first)','自动字幕（先下载 {size} MB）',{size:Math.max(1,Math.round(speech.need/2**20))}):context.t('Auto subtitles','自动字幕'),
         visible:()=>!disposed&&(speech.available||speech.need>0),enabled:()=>!disposed,run:()=>toggleSpeech()}));
     return {get ready(){return ensureFonts();},beforeExport,speech(value){speech.available=value?.available===true;speech.need=Number(value?.need)||0;if(!speech.busy)speechLabel(null);},flush(){finishInline();commitDraft();},keyboard(e){
         if(isTyping(e.target)||e.ctrlKey||e.metaKey||e.altKey||e.isComposing)return false;

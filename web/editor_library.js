@@ -3,6 +3,7 @@ import {sourceKey} from './editor_store.js';
 import {issueButton} from './issue_button.js';
 import {connectionLostText} from './browser_extension.js';
 import {tip} from './editor_tips.js';
+import {pageLanguage} from './i18n.js';
 import {setAttr, setData, setHidden} from './dom_quiet.js';
 const LIBRARY_ISSUE = ['Editor media library', '剪辑器素材库'];
 const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
@@ -61,7 +62,7 @@ export function createEditorLibrary(host, {store, t, actions, state}) {
     const preparing = () => t('Preparing this clip. It goes on the timeline when ready.', '素材准备好后会自动放到时间线上。');
     const cannotOpen = () => t('This file cannot be opened. Supported formats: ', '无法打开这个文件。支持的格式：') + FORMATS;
     // Why an import did not work, and where to report it: only a file that could not be read lists the formats and asks for a report.
-    const importFailure = (reason, status) => status === 413 ? [t('This file is over 8 GiB. Trim or compress it, then try again.', '文件超过 8 GiB，请先剪短或压缩后再导入。')]
+    const importFailure = (reason, status) => status === 413 ? [t('This file is over 8 GB. Trim or compress it, then try again.', '文件超过 8 GB，请先剪短或压缩后再导入。')]
         : reason === 'disk_full' ? [t('The disk is full. Free some space, then import again.', '磁盘空间不足，请清理出空间后再导入。')]
         : reason === 'import_failed' ? [connectionLostText(t)] : [cannotOpen(), LIBRARY_ISSUE];
     function metadata(row, kind) {
@@ -112,7 +113,7 @@ export function createEditorLibrary(host, {store, t, actions, state}) {
         const details = kind === 'work' ? store.sources.get(`work:${row.id}`) : null;
         const prompt = String(row.text || details?.text || '').replace(/\s+/g, ' ').trim();
         const created = row.created_at ? new Date(row.created_at) : null;
-        const when = created && !Number.isNaN(created.getTime()) ? created.toLocaleString([], {month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit'}) : '';
+        const when = created && !Number.isNaN(created.getTime()) ? created.toLocaleString(pageLanguage(), {month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit'}) : '';
         const kindWord = kind === 'work' || row.kind === 'video' ? t('Video', '视频') : row.kind === 'audio' ? t('Sound', '声音') : t('Clip', '素材');
         const cut = text => Array.from(text).length > 24 ? Array.from(text).slice(0, 24).join('') + '…' : text;
         // A card kept from the last visit knows only its picture until the list arrives: blank lines of the final height.

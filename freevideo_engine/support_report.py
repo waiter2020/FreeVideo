@@ -525,13 +525,24 @@ def write(output, report=None, bridge=None, *, _retry=None, live=False, restarte
             except (OSError, ValueError):
                 include_logs = False
                 notes.append('Log text omitted: prompt could not be read safely for redaction')
+        # The run's own request files name its LoRAs; logs and errors repeat those names.
+        for name in ('media.json', 'lora-request.json'):
+            for folder in (output.parent, output.with_suffix('.artifacts')):
+                if (folder / name).is_file() and not is_link(folder / name):
+                    try:
+                        redactor.structured(json.loads(read_bounded(folder / name, 256*1024)[0].decode('utf-8-sig')))
+                    except (OSError, ValueError):
+                        pass
         redactor.structured(request)  # Learn prompts before redacting repeated error text.
         redactor.structured(bridge)
+        redactor.learn_names(request)
+        redactor.learn_names(bridge)
         preview = None
         try:
             preview = preview_receipts(preview_source, read_json) if preview_source else None
             if preview:
                 redactor.structured(preview[0])
+                redactor.learn_names(preview[0])
         except Exception:
             # A broken earlier request must not discard this request's report.
             preview = preview_source = None
@@ -610,12 +621,13 @@ def write(output, report=None, bridge=None, *, _retry=None, live=False, restarte
         if releases:
             payload['bridge']['resident_since_last'] = releases
         try:
-            from .comfy_host_stats import host_fields
-            host = host_fields()
+            from .oom_guard import recovered
+            rescued = (engine or {}).get('oom_recovered') if isinstance(engine, dict) else None
+            rows = list(rescued or []) + recovered()
         except Exception:
-            host = None
-        if host:
-            payload['comfy_host'] = host
+            rows = []
+        if rows:
+            payload['oom_recovered'] = rows[-8:]
         try:
             if preview:
                 previous, previous_engine, previous_encoding = preview
@@ -693,12 +705,12 @@ def write(output, report=None, bridge=None, *, _retry=None, live=False, restarte
             path = (engine_output if suffix == '.engine.log' else output).with_suffix(suffix)
             if include_logs and path.is_file() and not is_link(path):
                 raw, truncated = read_bounded(path, 8192)
-                payload['log_tails'][suffix] = redactor.text(raw.decode('utf-8', errors='replace'))
+                payload['log_tails'][suffix] = redactor.text(raw.decode('utf-8', errors='replace'), engine=True)
         if bridge and include_logs:
             path = output.parent / 'generate.log'
             if path.is_file() and not is_link(path):
                 raw, _ = read_bounded(path, 8192)
-                payload['log_tails']['generate.log'] = redactor.text(raw.decode('utf-8', errors='replace'))
+                payload['log_tails']['generate.log'] = redactor.text(raw.decode('utf-8', errors='replace'), engine=True)
         def clean(value, key=''):
             if isinstance(value, dict):
                 return {k:clean(v, k) for k,v in value.items()}
@@ -710,7 +722,7 @@ def write(output, report=None, bridge=None, *, _retry=None, live=False, restarte
                 # letters, usernames, mounts and unrelated parent folders.
                 if redactor._path_key(key):
                     return redactor.path(value)
-                return redactor.text(value)
+                return redactor.text(value, engine=redactor.engine_field(key))
             return value
         suffix = '.live.debug.json' if live else '.debug.json'
         if _retry:
@@ -724,6 +736,16 @@ def write(output, report=None, bridge=None, *, _retry=None, live=False, restarte
             # Counter slashes in fixed label keys look like paths to the text
             # scrubber. Restore only the receipt already validated above.
             cleaned['progress_timeline'] = timeline
+        try:
+            # Whether /app/ showed the new page or sent the browser to the old one, and why: fixed words and a relative
+            # file name of the build, checked by app_serve.public() (it is added after clean(), whose path scrubber
+            # would take the file name's slashes for a path).
+            from .app_serve import current as app_page
+            page = app_page()
+            if page is not None:
+                cleaned['app_page'] = page
+        except Exception:
+            pass
         from .diagnostic_summary import summary_report
         cleaned['analysis'] = summary_report(cleaned)
         try:
@@ -753,6 +775,15 @@ def write(output, report=None, bridge=None, *, _retry=None, live=False, restarte
             stalls = read_stalls(installation_root())
             if stalls:
                 cleaned['loop_stalls'] = stalls
+        except Exception:
+            pass
+        try:
+            # Long videos split on the 15 s assumption because the machine's limit was not known in time: numbers only.
+            from .comfy_bridge import installation_root
+            from .agent.length import assumed_records
+            assumed = assumed_records(installation_root())
+            if assumed:
+                cleaned['length_limit_assumed'] = assumed
         except Exception:
             pass
         save(target, cleaned)

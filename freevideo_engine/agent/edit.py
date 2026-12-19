@@ -1699,8 +1699,8 @@ def _operation(doc, op, path, target, resolve):
         return doc
     if kind == 'text':
         content = op.get('text')
-        if not isinstance(content, str) or not content.strip() or len(content) > 2000:
-            raise EditError(path + '/text', 'give 1 to 2000 characters of text')
+        if not isinstance(content, str) or not content.strip():
+            raise EditError(path + '/text', 'give the text to write')
         size = _opt(op, 'size', path, max(16, _round(min(doc['width'], doc['height']) / 12)), 6, 2000)
         outline = op.get('outline', False)
         if outline is True:
@@ -1781,11 +1781,11 @@ def describe():
                 'mode': {'enum': ['cover', 'contain'], 'default': 'cover'}, 'color': {'type': 'string'}},
         'adjust': {'layer': {'type': 'string', 'default': 'base', 'about': "'base', 'last' or a layer name"},
                    **{k: dict(number, minimum=RANGES[k][0], maximum=RANGES[k][1], default=0) for k in ADJUSTMENTS}},
-        'overlay': {'image': {'type': 'string', 'about': 'media file (ComfyUI input path)'},
+        'overlay': {'image': {'type': 'string', 'about': 'media file (path inside the input folder)'},
                     'width': dict(number, exclusiveMinimum=0), 'height': dict(number, exclusiveMinimum=0),
                     'scale': dict(number, exclusiveMinimum=0, about="multiplies the image's own pixel size"),
                     **place, **look},
-        'text': {'text': {'type': 'string', 'maxLength': 2000}, **place,
+        'text': {'text': {'type': 'string'}, **place,
                  'size': dict(number, minimum=6, maximum=2000, about='pixels; default 1/12 of the shorter side'),
                  'color': {'type': 'string', 'default': '#ffffff'}, 'font': {'enum': list(FONTS), 'default': 'sans'},
                  'weight': {'enum': [400, 700], 'default': 700},

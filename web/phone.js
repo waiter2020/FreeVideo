@@ -1,8 +1,9 @@
-import {chatData, chatPoller, chatDelay, chatReadRequest, emptyChat, chatMerge, chatEntries, newId} from './chat_data.js';
+import {chatData, chatPoller, chatDelay, chatReadRequest, emptyChat, chatMerge, chatEntries, newId, messageTooLong} from './chat_data.js';
 import {phoneText, phoneFailure, jobGroups, mergePhoneJobs, retryWords, queueWords, remainingWords, mediaPath, saveVideo, applyPhoneChain, phonePartWords, phoneJobKey} from './phone_model.js';
 import {wordmark} from './wordmark.js';
 import {applyPreviewStyle, previewStyle, hintWanted, markHintSeen, onPreviewStyle} from './preview_style.js';
 import { skin } from './glass/library.js';
+import {feedbackFormURL, reportAskElement} from './report_ask.js';
 
 export function mountPhone(root) {
 const t = phoneText(navigator.language);
@@ -22,13 +23,13 @@ const main = el('main', 'phone-main'), log = el('ol', 'phone-log'); log.setAttri
 let convRows = [], convCurrent = '';
 const chatsButton = button('phone-chats', '', () => openSheet()); chatsButton.setAttribute('aria-label', t('Chats', '对话')); chatsButton.setAttribute('aria-haspopup', 'dialog'); chatsButton.append(icon('M4 4h16v12H9l-5 4V4zM12 7v6M9 10h6'));
 const sheet = el('div', 'phone-sheet'), sheetPanel = el('section', 'phone-sheet-panel'); sheet.hidden = true; sheetPanel.setAttribute('role', 'dialog'); sheetPanel.setAttribute('aria-label', t('Chats', '对话')); sheet.append(sheetPanel);
-const clock = seconds => { const d = new Date(Number(seconds) * 1000); if (!Number.isFinite(d.getTime()) || !seconds) return ''; const now = new Date(); return d.toDateString() === now.toDateString() ? d.toLocaleTimeString([], {hour: '2-digit', minute: '2-digit', hour12: false}) : d.toLocaleDateString(t('en-US', 'zh-CN'), {month: 'long', day: 'numeric'}); };
+const clock = seconds => { const d = new Date(Number(seconds) * 1000); if (!Number.isFinite(d.getTime()) || !seconds) return ''; const now = new Date(); return d.toDateString() === now.toDateString() ? d.toLocaleTimeString(t('en-US', 'zh-CN'), {hour: '2-digit', minute: '2-digit', hour12: false}) : d.toLocaleDateString(t('en-US', 'zh-CN'), {month: 'long', day: 'numeric'}); };
 function closeSheet() { sheet.hidden = true; chatsButton.setAttribute('aria-expanded', 'false'); chatsButton.focus(); }
 function renderSheet() {
     const fresh = button('phone-sheet-new', t('New chat', '新对话'), async () => {
         fresh.disabled = true;
         try { const data = await json(await dataLayer.create()); if (!data.session) throw new Error(); closeSheet(); choose(data.session); }
-        catch (error) { closeSheet(); notice(phoneFailure(error, t, ['start a new chat', '新建对话'])); }
+        catch (error) { closeSheet(); notice(phoneFailure(error, t, ['start a new chat', '新建对话']), true); }
     });
     const list = el('ul', 'phone-sheet-list');
     for (const row of convRows.some(row => row.id === convCurrent) || !convCurrent ? convRows : [{id: convCurrent}, ...convRows]) {
@@ -51,7 +52,7 @@ sheet.addEventListener('keydown', event => { if (event.key === 'Escape') { event
 const generations = el('div', 'phone-generations');
 main.append(log, generations);
 const compose = el('form', 'phone-compose'), input = el('textarea'), send = button('phone-send', '', () => compose.requestSubmit());
-input.rows = 1; input.maxLength = 8000; input.placeholder = t('What would you like to make?', '想做什么视频？'); input.setAttribute('aria-label', input.placeholder);
+input.rows = 1; input.placeholder = t('What would you like to make?', '想做什么视频？'); input.setAttribute('aria-label', input.placeholder);
 send.append(icon('M12 19V5M5 12l7-7 7 7')); send.setAttribute('aria-label', t('Send', '发送')); send.disabled = true; compose.append(input, send);
 const warning = el('p', 'phone-notice'); warning.hidden = true; warning.setAttribute('role', 'status');
 const tabs = el('nav', 'phone-tabs'); tabs.setAttribute('aria-label', t('Pages', '页面'));
@@ -66,7 +67,10 @@ eye.append(icon('M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12zm10 3a3 3 0 1 0 0-6
 const enter = button('phone-primary', t('Open', '进入'), () => pw.requestSubmit()); enter.disabled = true;
 field.append(password, eye); pwError.hidden = true; pwError.setAttribute('role', 'alert'); pw.append(wordmark(), el('h1', '', t('Enter password', '输入密码')), field, pwError, enter); pw.hidden = true;
 root.append(top, offline, main, warning, compose, viewer, toast, tabs, pw, sheet);
-function notice(text = '') { warning.textContent = text; warning.hidden = !text; }
+// A failed request (`report`: true) ends with the ask to send the report and "Report a problem".
+function notice(text = '', report = false) { warning.textContent = text; warning.hidden = !text; if (text && report) warning.append(...reportEntry(text)); }
+// The ask line and "Report a problem" (it opens the feedback form with the sentence in it) under a failed request.
+const reportEntry = message => [Object.assign(reportAskElement(t, 'span'), {className: 'fv-issue-ask phone-caption'}), button('phone-quiet', t('Report a problem', '提交问题'), () => globalThis.open?.(feedbackFormURL({where: 'Phone', message}), '_blank', 'noopener'))];
 function connection(ok) { offline.hidden = ok || locked; }
 function requirePassword() { if (locked) return; locked = true; document.querySelectorAll('dialog.phone-confirm').forEach(dialog => dialog.close()); viewer.querySelector('video')?.pause(); renderShell(); password.focus(); }
 // AbortSignal.any and .timeout are missing before iOS Safari 17.4 / 16 and Firefox 124 / 100, so the signals are joined by hand.
@@ -129,6 +133,8 @@ input.oninput = () => { if (lastSend?.text !== input.value.trim()) lastSend = nu
 input.onkeydown = event => { if (event.key === 'Enter' && !event.shiftKey && !event.isComposing && event.keyCode !== 229) { event.preventDefault(); compose.requestSubmit(); } };
 compose.onsubmit = async event => {
     event.preventDefault(); const text = input.value.trim(); if (sending || !text) return;
+    // The conversation holds one message of this size; nothing is cut, and the words stay in the box.
+    if (messageTooLong(text)) { notice(t('This message is too long; shorten it or send it in two parts', '这条消息太长，请缩短或分成两条发送')); return; }
     const body = lastSend?.text === text && lastSend.session === (chat.session ?? null) ? lastSend : {id: newId(), text, session: chat.session ?? null};
     lastSend = body; sending = true; const version = revision; grow(); notice();
     try {
@@ -138,7 +144,7 @@ compose.onsubmit = async event => {
         if (!response.ok) throw Object.assign(new Error(), {status: response.status, data: await response.json().catch(() => null)});
         if (version === revision && input.value.trim() === text) { input.value = ''; lastSend = null; }
         await poller.poll();
-    } catch (error) { notice(phoneFailure(error, t, ['send', '发送'])); }
+    } catch (error) { notice(phoneFailure(error, t, ['send', '发送']), true); }
     finally { sending = false; grow(); }
 };
 // Large previews play their strip forward as a loop, 4 to 8 frames a second over the video's length. The position
@@ -206,7 +212,7 @@ function renderChat() {
                 const b = button('phone-quiet', approve ? t('Start', '开始') : t('Cancel', '取消'), async () => {
                     const version = revision, session = chat.session; row.querySelectorAll('button').forEach(e => e.disabled = true);
                     try { const answer = await json(await dataLayer.confirm({id: entry.id, approve, ...(session ? {session} : {})})); if (revision === version) { chat.confirms[entry.id] = answer.state; renderChat(); } await poller.poll(); }
-                    catch (error) { row.querySelectorAll('button').forEach(e => e.disabled = false); notice(phoneFailure(error, t, approve ? ['start', '开始'] : ['cancel', '取消'])); }
+                    catch (error) { row.querySelectorAll('button').forEach(e => e.disabled = false); notice(phoneFailure(error, t, approve ? ['start', '开始'] : ['cancel', '取消']), true); }
                 }); row.append(b);
             }
         } else continue;
@@ -265,7 +271,7 @@ function renderJobs() {
     for (const job of done.slice(0, limit)) {
         const wide = job.width > job.height; if (!grid || landscape !== wide) { landscape = wide; grid = el('div', 'phone-grid' + (wide ? ' landscape' : '')); generations.append(grid); }
         const card = button('phone-done', '', () => openResult(job)); card.setAttribute('aria-label', job.label || t('View', '查看')); card.dataset.job = job.id;
-        const time = job.finished_at ? new Date(job.finished_at * 1000).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit', hour12: false}) : '';
+        const time = job.finished_at ? new Date(job.finished_at * 1000).toLocaleTimeString(t('en-US', 'zh-CN'), {hour: '2-digit', minute: '2-digit', hour12: false}) : '';
         card.append(picture(job), el('span', 'phone-caption', [job.seconds > 0 ? `${job.seconds} s` : '', time].filter(Boolean).join(' · '))); grid.append(card);
     }
     if (active) generations.querySelector(`[data-action="${CSS.escape(active)}"]`)?.focus({preventScroll: true});
@@ -277,7 +283,7 @@ function openResult(job) {
     const download = button('phone-primary', t('Download', '下载'), async () => {
         download.disabled = true; error.hidden = true;
         try { await saveVideo(job, {fetch: api.fetchApi, download(path, filename) { const a = el('a'); a.href = path; a.download = filename; document.body.append(a); a.click(); a.remove(); }}); }
-        catch (failure) { error.textContent = phoneFailure(failure, t, ['download', '下载']); error.hidden = false; }
+        catch (failure) { const said = phoneFailure(failure, t, ['download', '下载']); error.textContent = said; error.append(...reportEntry(said)); error.hidden = false; }
         finally { download.disabled = false; }
     });
     actions.append(el('p', 'phone-prompt', job.label), download, error); viewer.append(stage, actions); renderShell();

@@ -76,7 +76,8 @@ def _start_job_fixture(root, engine, mode, action):
 class FastPackTest(unittest.TestCase):
     def test_compatibility_without_a_capability_grid(self):
         with patch.object(fast_tier.sys, 'platform', 'darwin'):
-            self.assertEqual(fast_pack.setup_compatibility(None), dict(compatible=False, compatibility_reason='mac'))
+            self.assertEqual(fast_pack.setup_compatibility(None, 'fast4'), dict(compatible=False, compatibility_reason='mac'))
+            self.assertTrue(fast_pack.setup_compatibility(dict(prepared_format='int8'), 'fast2')['compatible'])
         with patch.object(fast_tier.sys, 'platform', 'win32'):
             for machine, reason in ((dict(prepared_format='fp8'), 'engine'),
                                     (dict(video_model=False), 'engine'),
@@ -352,10 +353,13 @@ class FastPackRoutesTest(unittest.IsolatedAsyncioTestCase):
         installer = Mock()
         installer.status.return_value = dict(bytes=1, present=False, published=True, install=fast_pack.IDLE)
         modules = {
-            'server': SimpleNamespace(PromptServer=SimpleNamespace(instance=server)),
             'aiohttp': SimpleNamespace(web=SimpleNamespace(json_response=lambda value, status, headers: (status, value))),
         }
-        with patch.dict(sys.modules, modules), patch.object(fast_pack, 'Installer', return_value=installer):
+        legacy = Mock()
+        legacy.status.return_value = installer.status.return_value
+        with (patch.dict(sys.modules, modules), patch.object(fast_pack, 'Installer', return_value=installer),
+              patch('freevideo_engine.host.server', return_value=server),
+              patch('freevideo_engine.model_legacy.Through', return_value=legacy) as through):
             fast_pack.register()
         status = routes['GET', '/freevideo/fast-pack']
         action = routes['POST', '/freevideo/fast-pack']
@@ -373,8 +377,15 @@ class FastPackRoutesTest(unittest.IsolatedAsyncioTestCase):
             return {'action': 'install', 'job_id': 'a' * 32}
 
         self.assertEqual(await status(SimpleNamespace(query={})), (200, installer.status.return_value))
-        installer.status.assert_called_with('fast2')
+        through.assert_called_once_with(installer, ('fast-pack',))
         await action(SimpleNamespace(json=legacy_request))
+        legacy.start.assert_called_once_with()
+        installer.start.assert_not_called()
+
+        async def two_step_request():
+            return {'action': 'install', 'mode': 'fast2'}
+        await action(SimpleNamespace(json=two_step_request))
+        installer.status.assert_called_with('fast2')
         installer.start.assert_called_once_with('fast2')
         await action(SimpleNamespace(json=four_step_request))
         installer.cancel.assert_called_once_with('fast4')
@@ -383,7 +394,7 @@ class FastPackRoutesTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await action(SimpleNamespace(json=invalid_job_request)), (400, {'reason': 'failed'}))
         self.assertEqual(await status(SimpleNamespace(query={'mode': 'unknown'})), (400, {'reason': 'failed'}))
         installer.start.side_effect = fast_pack.PackError('busy')
-        self.assertEqual(await action(SimpleNamespace(json=legacy_request)), (409, {'reason': 'busy'}))
+        self.assertEqual(await action(SimpleNamespace(json=two_step_request)), (409, {'reason': 'busy'}))
         installer.start.reset_mock()
         installer.status.return_value.update(compatible=False, compatibility_reason='mac')
         self.assertEqual(await action(SimpleNamespace(json=legacy_request)),

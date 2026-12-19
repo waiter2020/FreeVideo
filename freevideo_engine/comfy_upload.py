@@ -80,6 +80,7 @@ async def receive(reader, input_directory, *, store_root=None):
                     except OSError:
                         pass
                     raise
+            private_store.uploaded(private_store.classify(destination.relative_to(base).as_posix()))
     finally:
         shutil.rmtree(staging, ignore_errors=True)
     result = {'file': destination.relative_to(base).as_posix(), 'bytes': size, 'name': name}
@@ -103,11 +104,29 @@ def failure_body(error):
     return {'error': str(error), 'code': getattr(error, 'code', 'failed')}, 400
 
 
+# The model files ComfyUI lists in a model folder (folder_paths.supported_pt_extensions, which custom nodes may extend: the
+# host's own list counts when it has one). Settings lists the LoRA folder's .safetensors files, the only kind FreeVideo
+# reads, and counts the other model files as files it does not read.
+MODEL_FILES = frozenset(('.ckpt', '.pt', '.pt2', '.bin', '.pth', '.safetensors', '.pkl', '.sft'))
+
+
+def lora_files(folders):
+    """{files: the .safetensors files in the LoRA folders, sorted, by the names the create panel and /freevideo/lora/check
+    use (as the host's folders name them, relative to the folder: on Windows ComfyUI's have backslashes); other: how many
+    other model files are there}. In place of ComfyUI's /models/loras, which FreeVideo's own page service does not have."""
+    kinds = {str(kind).lower() for kind in getattr(folders, 'supported_pt_extensions', None) or MODEL_FILES}
+    names = [name for name in folders.get_filename_list('loras') if isinstance(name, str)]
+    files = sorted({name for name in names if name.lower().endswith('.safetensors')})
+    other = sum(1 for name in set(names) if not name.lower().endswith('.safetensors')
+                and os.path.splitext(name)[1].lower() in kinds)
+    return dict(files=files, other=other)
+
+
 def register():
     from aiohttp import web
-    import folder_paths
-    from server import PromptServer
-    server = PromptServer.instance
+    from . import host
+    folder_paths = host.folders()
+    server = host.server()
     if server is None or getattr(server, '_freevideo_upload_registered', False):
         return
 
@@ -142,19 +161,35 @@ def register():
             return web.json_response({'error': str(error)}, status=400)
         return web.json_response(result, headers={'Cache-Control': 'no-store'})
 
+    @server.routes.get('/freevideo/lora/files')
+    async def lora_list(request):
+        try:
+            result = await asyncio.to_thread(lora_files, folder_paths)
+        except OSError:
+            return web.json_response({'error': 'The LoRA folder could not be read', 'code': 'unreadable'}, status=500,
+                                     headers={'Cache-Control': 'no-store'})
+        return web.json_response(result, headers={'Cache-Control': 'no-store'})
+
     @server.routes.get('/freevideo/lora/check')
     async def lora_check(request):
         from .comfy_assets import resolve_loras
-        from .lora_check import check_installed_file
+        from .lora_check import check_installed_file, file_identity
         try:
             name = request.query.get('name')
             if request.query.get('kind') == 'image':
                 from .image_gen.loras import check_named_file
                 result = await asyncio.to_thread(check_named_file, name, folders=folder_paths)
             else:
-                path = resolve_loras(json.dumps([dict(name=name)]), folder_paths.get_filename_list('loras'),
+                listed = folder_paths.get_filename_list('loras')
+                if isinstance(name, str) and name.lower().endswith('.safetensors') and name not in listed:
+                    # A row whose file is gone (deleted, renamed, or a workflow from another machine).
+                    return web.json_response({'usable': False, 'reason': 'missing'}, headers={'Cache-Control': 'no-store'})
+                path = resolve_loras(json.dumps([dict(name=name)]), listed,
                                      lambda n: folder_paths.get_full_path_or_raise('loras', n))[0]['path']
                 result = await asyncio.to_thread(check_installed_file, path)
+                if not result['usable'] and request.query.get('identity') == '1':
+                    # Asked for when the details of one file are opened: hashing reads the whole file.
+                    result['file'] = await asyncio.to_thread(file_identity, path)
         except (OSError, ValueError, TypeError) as error:
             if request.query.get('kind') == 'image':
                 from .image_gen.loras import MESSAGE_ZH
@@ -200,10 +235,13 @@ def register():
         return dict(input_root=folder_paths.get_input_directory(), output_root=folder_paths.get_output_directory(),
                     user_root=folder_paths.get_user_directory(), queue=getattr(server, 'prompt_queue', None),
                     extra=image.held_tokens() if image is not None and hasattr(image, 'held_tokens') else (),
-                    roots=private_refs.held_roots())
+                    roots=private_refs.held_roots(), canvas=private_refs.canvas_path())
     private_refs.start_sweeps(sweep_context)
     private_refs.register_routes(server, web, folder_paths, sweep_context)
     from . import first_generation
     first_generation.register_routes(server, web, folder_paths)
 
+    # Adding a LoRA from a link or a file, beside the list and the check above.
+    from . import lora_add
+    lora_add.register()
     server._freevideo_upload_registered = True

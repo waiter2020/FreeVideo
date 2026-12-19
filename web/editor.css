@@ -1,5 +1,5 @@
 /* Share the studio shell and header geometry; only the editor rows differ. */
-.fv-studio.fv-editor{--fv-ed-project-h:44px;--fv-ed-generation-row:calc(60px + var(--fv-ed-description-growth,0px) + var(--fv-ed-note-growth,0px));--fv-ed-timeline-h:min(clamp(220px,calc(100dvh - 640px),320px),max(160px,var(--fv-ed-tracks-fit,320px)));overflow:hidden auto;display:grid;grid-template-columns:264px minmax(0,1fr);grid-template-rows:auto var(--fv-ed-project-h) minmax(96px,1fr) 40px var(--fv-ed-generation-row) 40px var(--fv-ed-timeline-h);animation:none;scrollbar-width:thin;scrollbar-color:var(--fv-border) transparent}
+.fv-studio.fv-editor{--fv-ed-project-h:44px;--fv-ed-generation-row:calc(60px + var(--fv-ed-description-growth,0px) + var(--fv-ed-note-growth,0px));--fv-ed-timeline-h:min(clamp(220px,calc(100dvh - 640px),320px),max(160px,var(--fv-ed-tracks-fit,320px)));overflow:hidden auto;display:grid;grid-template-columns:264px minmax(0,1fr);grid-template-rows:auto var(--fv-ed-project-h) minmax(96px,1fr) 40px var(--fv-ed-generation-row) 40px var(--fv-ed-timeline-h);animation:none;scrollbar-width:thin;scrollbar-color:var(--fv-scroll) transparent}
 @media(min-width:1280px){.fv-studio.fv-editor{grid-template-columns:264px minmax(0,1fr) 264px}}
 .fv-editor *{box-sizing:border-box}
 .fv-editor [hidden]{display:none!important}
@@ -36,7 +36,7 @@
 .fv-editor .fv-ed-export-box>.fv-ed-export-main:hover{background:var(--fv-accent-hover,#91cbff);color:#0f1722}
 .fv-ed-export-hint{max-height:100%;overflow:auto;font-size:12px;color:var(--fv-muted)}
 .fv-ed-save-warning{max-height:100%;overflow:auto;font-size:12px;color:var(--fv-danger);min-width:0}.fv-ed-save-warning:not([hidden])+.fv-ed-export-hint{display:none}
-.fv-editor .fv-ed-library{grid-column:1;grid-row:2/5;border-right:1px solid var(--fv-border);padding:12px;overflow:auto;min-height:0;scrollbar-width:thin;scrollbar-color:var(--fv-border) transparent}
+.fv-editor .fv-ed-library{grid-column:1;grid-row:2/5;border-right:1px solid var(--fv-border);padding:12px;overflow:auto;min-height:0;scrollbar-width:thin;scrollbar-color:var(--fv-scroll) transparent}
 .fv-editor .fv-ed-tabs{height:32px;width:100%;display:flex;margin-bottom:12px}
 .fv-editor .fv-ed-tabs button{flex:1;height:26px;min-height:26px;padding:0 8px;border-color:transparent;border-radius:var(--fv-r-sm);background:transparent;color:var(--fv-muted);font-size:12px}
 .fv-editor .fv-ed-tabs button[aria-selected=true]{background:var(--fv-raised);color:var(--fv-ink)}
@@ -176,7 +176,7 @@
 .fv-ed-ref-notice{position:absolute;bottom:calc(100% + 8px);max-width:min(560px,calc(100% - 24px));border:1px solid var(--fv-border);background:var(--fv-card);padding:10px 14px;border-radius:var(--fv-r-sm);z-index:9;color:var(--fv-ink);pointer-events:none}
 .fv-ed-ref-notice[hidden]{display:none}
 .fv-ed-ref-notice .fv-issue-button{pointer-events:auto;margin-left:8px}
-.fv-ed-ref-chips{display:flex;align-items:center;gap:6px;max-width:min(240px,32vw);overflow-x:auto;scrollbar-width:thin;scrollbar-color:var(--fv-border) transparent;padding:1px}
+.fv-ed-ref-chips{display:flex;align-items:center;gap:6px;max-width:min(240px,32vw);overflow-x:auto;scrollbar-width:thin;scrollbar-color:var(--fv-scroll) transparent;padding:1px}
 .fv-ed-ref-chips:empty{display:none}
 /* A strip that scrolls fades at the hidden end(s); one that fits is untouched. */
 @property --fv-ref-fade-start{syntax:'<length>';inherits:false;initial-value:0px}

@@ -170,7 +170,7 @@ def slots(root, machine):
         spec = fast_tier.mode_spec(mode)
         rows = {row['file'].rsplit('/', 1)[-1]: row for row in fast_pack.rows(pack, mode=mode) if row.get('engine')}
         files = {name: fast_pack._target(fast_root, row) for name, row in rows.items()}
-        reason = fast_tier.setup_reason(machine)
+        reason = fast_tier.setup_reason(machine, mode)
         result.append(Slot(slot, 'video', f"pi-H3 {spec['steps']}-step adapter", f"pi-H3 {spec['steps']} 步适配器",
                            ('pi-H3 generation',), files, 'ConvRot INT8 Safetensors',
                            validate=lambda staged, defaults=files, expected=rows: _validate_fast(staged, defaults, expected),

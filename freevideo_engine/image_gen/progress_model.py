@@ -15,6 +15,8 @@ import threading
 import time
 
 ORDER = ('load', 'text', 'encode', 'denoise', 'decode')
+# These models read the prompt (and any reference pictures) first and load the picture model after it.
+LOAD_AFTER_TEXT = ('minimax-h3-image', 'moss-image-sft')
 # Per request, seconds for 1 megapixel (the part that grows with the size) and fixed seconds.
 PRIOR = dict(load=(0., 12.), text=(0., 40.), encode=(2., 1.), denoise=(10., 3.), decode=(4., 1.))
 KEEP_RUNS, KEEP_KEYS = 6, 48
@@ -23,7 +25,13 @@ MAX_RATE = 1.6  # percentage points per second the shown number may rise
 CEILING = .99   # only the finished state shows 100
 
 
+def order_for(model):
+    return ('text', 'encode', 'load', 'denoise', 'decode') if model in LOAD_AFTER_TEXT else ORDER
+
+
 def key_for(model, width, height, images):
+    if model in LOAD_AFTER_TEXT:
+        model += '@load'  # runs kept before the load had its own stage counted it as text: not used again
     return '%s|%.1f|%s' % (model, width * height / 1e6, 'edit' if images else 'new')
 
 
@@ -110,10 +118,10 @@ class History:
 class Forecast:
     """One request's stage list, fed with the worker's rows, read as often as the page polls."""
 
-    def __init__(self, predicted, kind, clock=time.monotonic):
+    def __init__(self, predicted, kind, clock=time.monotonic, order=ORDER):
         self.clock = clock
         self.predicted, self.kind = dict(predicted), kind
-        self.stages = [s for s in ORDER if s in self.predicted]
+        self.stages = [s for s in order if s in self.predicted]
         self.started = clock()
         self.stage, self.entered = None, self.started
         self.reported, self.reported_at = 0., self.started
@@ -144,7 +152,8 @@ class Forecast:
     def _ratio(self):
         """How much slower or faster than predicted the finished stages ran (damped, 0.5 .. 3)."""
         spent = dict(self.spent)
-        running = self.stage in self.predicted and self.clock() - self.entered
+        # Not a load still running: its own pace gives its time (view), and the stages after it wait for it to end.
+        running = self.stage in self.predicted and self.stage != 'load' and self.clock() - self.entered
         if running and running > 1.2 * self.predicted[self.stage]:
             spent[self.stage] = running   # already over its prediction: at least this slow
         done = [s for s in spent if self.predicted.get(s, 0) > 1.]
@@ -178,6 +187,14 @@ class Forecast:
         # Finished stages count with the time they really took, the others with the corrected prediction.
         before = total = sum(self.spent.get(s, 0.) for s in self.stages[:max(index, 0)])
         current = self.predicted.get(self.stage, 0.) if index >= 0 else 0.
+        # A load reports bytes read, so on a slow (cold) disk its own pace beats the prediction: the first image
+        # after starting can read 17 GB at 60 MB/s where 12 s was expected. Its time left follows that pace as is;
+        # smoothed, it would sink to nothing while the load runs on.
+        paced = False
+        if self.stage == 'load' and self.reported >= .05 and now - self.entered >= 5.:
+            seconds = (now - self.entered) / self.reported
+            if seconds > current * ratio:
+                current, paced = seconds / ratio, True
         after = sum(self.predicted[s] for s in self.stages[index + 1:]) * ratio
         inside = self._inside(now)
         current_left = max(0., current * ratio * (1 - inside)) if index >= 0 else 0.
@@ -191,7 +208,7 @@ class Forecast:
         self.shown = max(self.shown, min(target, self.shown + MAX_RATE / 100 * dt))
         self.shown_at = now
         left = current_left + after
-        if self.left is None:
+        if self.left is None or paced:
             self.left = left
         else:
             # Counts down in real time and follows the new prediction slowly: no jump up and down.

@@ -58,7 +58,7 @@ import {openingChoice} from './editor_opening.js';
 import {CN} from './topbar_state.js';
 import {setDisabled} from './dom_quiet.js';
 import {randomUUID} from './random_id.js';
-import {translator, translatorFor} from './i18n.js';
+import {pageLanguage, translator, translatorFor} from './i18n.js';
 import {applyVideoModelSnapshot, createVideoModelPicker, isPiVideoModel, piVideoModeInfo, piVideoProblem,
     piVideoDownloadText, sameVideoChoice, videoChoiceProblem} from './video_model.js';
 import {fileFailureText} from './file_failure.js';
@@ -76,7 +76,9 @@ const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls)
 // A half of a surrogate pair left by a cut or a paste is dropped; the description limit counts characters, not code units.
 export const wellFormed = text => typeof text === 'string' ? text.replace(/[\ud800-\udbff][\udc00-\udfff]|[\ud800-\udfff]/g, pair => pair.length === 2 ? pair : '') : text;
 export const characters = text => Array.from(text).length;
-export const textLongText = (t, limit) => t('The prompt is too long. Shorten it to %d characters or fewer.', '提示词过长，请缩短到 %d 字以内。').replace('%d', limit);
+export const projectFullText = t => t('This edit is too large to save. Delete some clips or shorten some prompts.', '这个剪辑内容过多，无法保存。请删除一些片段，或缩短一些提示词。');
+// A limit of 0 means the edit has no room left even without the new text.
+export const textLongText = (t, limit) => limit === 0 ? projectFullText(t) : t('The prompt is too long. Shorten it to %d characters or fewer.', '提示词过长，请缩短到 %d 字以内。').replace('%d', limit);
 // The engine's limits on continuing parts, refused before a generation starts; the engine says the same.
 export const PARTS_LIMIT_CODES = ['chain_too_long', 'chain_part_too_short', 'chain_short_parts', 'chain_source_full'];
 export function partsLimitText(code, t = translatorFor(null, false), limit = null) {
@@ -766,7 +768,9 @@ export function openEditor({api, app, from = null, panel = {}, components: given
         if (!queue.dirty) { discardOnSwitch = false; leaveTo = null; saveWarning.hidden = true; saveFailureShown = false; }
         updateSaveState();
     }, onFailed: error => {
-        // An unexpected engine error says so once, with the way to report it; retries after it stay quiet.
+        // An edit too large to save says what to do about it; an unexpected engine error says so once, with the way
+        // to report it. Retries after either stay quiet.
+        if (error?.status === 413 && !saveFailureShown) { saveFailureShown = true; notify(projectFullText(t)); }
         if (!isReportableSaveFailure(error) || saveFailureShown) return;
         saveFailureShown = true;
         notify(t('Saving changes failed because of an unexpected error. Your changes stay in this page and are saved again automatically.', '保存改动时出现意外错误。改动仍在这个页面里，会自动再次保存。'),
@@ -965,6 +969,16 @@ export function openEditor({api, app, from = null, panel = {}, components: given
             return ready;
         } finally { piDraftWaits.delete(abandon); }
     }
+    // The only prompt that is too long is one the saved project cannot hold. Tried on the record without
+    // applying it, so that is said before anything is sent; every other problem is reported where it happens.
+    function tooLong(text, selection) {
+        try {
+            const clips = selectionClips(selection), range = selectionRange(selection);
+            if (clips.length && clips.every(clip => !clip.source && clip.pending && !generating(clip))) model.startAttempt(state.record, clips.map(clip => clip.id), text);
+            else if (range) model.planRange(state.record, {...range, target: 'both', text, maxSeconds: capability.maxSeconds, maxFollowSeconds: capability.maxFollowSeconds});
+        } catch (value) { if (value.code === 'text_long') return value; }
+        return null;
+    }
     function hold(selection, text, job = null, {texts = null, shown = selection === state.selection, allowEmpty = false,
         videoChoice = videoModel.choice()} = {}) {
         const {mode: selectedModel, packageId: videoPackage} = videoChoice;
@@ -1121,7 +1135,7 @@ export function openEditor({api, app, from = null, panel = {}, components: given
     }
     function updateTop() {
         updateSaveState();
-        const name = state.record.name || new Date().toLocaleDateString();
+        const name = state.record.name || new Date().toLocaleDateString(pageLanguage());
         if (title.firstElementChild?.textContent !== name) { title.replaceChildren(el('span', '', name), icon('m4 6 4 4 4-4')); headerFit.check(); fitProjectRow(); }
         title.title = state.record.name;
         // The name may be cut short on a narrow window; its tip says it whole (the tip's own label is cut at 40 characters).
@@ -1387,6 +1401,7 @@ export function openEditor({api, app, from = null, panel = {}, components: given
         projectEpoch++; held.length = 0;
         player.pause(); for (const stop of jobWatchers.values()) stop(); jobWatchers.clear(); jobStatuses.clear(); progress.clear(); runProgress.clear(); failures.clear(); progressConnection?.reset();
         mostRecentJob = null; submissionFailure = null; music.reset(); narration.reset(); genbar?.update(null); queue.reset(record); stopExport?.(); stopExport = null; exportStatus = exportSnapshot = null; exportButton.textContent = t('Export', '导出');
+        genbar?.forget(); // part numbers restart in every edit: what the box held for the last one is not for this one
         suppressSave = true; try { state.replace(record); savedContent = content(record); } finally { suppressSave = false; }
         panel.onProjectLoaded?.(record);
         const width = tracks?.timeWidth?.() || 0; if (width > 0) state.setZoom(model.openingZoom(width, record));
@@ -1547,7 +1562,7 @@ export function openEditor({api, app, from = null, panel = {}, components: given
             const listed = await store.projects(), unread = listed.unreadable || 0;
             const rows = listed.filter(row => row.id !== state.record.id && !hiddenEmptyEdit(row, initial())); if (disposed || menu.hidden || !menu.contains(name)) return;
             if (rows.length || unread) { const line = el('div'); line.setAttribute('role', 'separator'); menu.append(line); }
-            for (const row of rows) { const item = button(row.name || new Date(row.updated_at).toLocaleDateString(), () => switchProject(row.id), 'fv-ed-project'); item.setAttribute('role', 'menuitem'); item.title = item.textContent; menu.append(item); }
+            for (const row of rows) { const item = button(row.name || new Date(row.updated_at).toLocaleDateString(pageLanguage()), () => switchProject(row.id), 'fv-ed-project'); item.setAttribute('role', 'menuitem'); item.title = item.textContent; menu.append(item); }
             if (unread) menu.append(el('p', 'fv-ed-unreadable', (unread === 1 ? t('1 edit could not be read', '另有 1 个剪辑无法读取') : t('{count} edits could not be read', '另有 {count} 个剪辑无法读取', { count: unread }))));
         } catch (value) { error(value, null, undefined, 'projects'); }
         name.focus(); name.select();
@@ -1680,7 +1695,10 @@ export function openEditor({api, app, from = null, panel = {}, components: given
             if (ids.length === 1 && narration.target({kind: 'clip', ids})) return narration.describe(ids[0], text);
             if (!ids.every(id => editablePart(model.find(state.record, id)))) return false;
             try { state.apply(t('Edit prompt', '修改提示词'), record => model.describePlanned(record, ids, text)); return true; }
-            catch (value) { if (value instanceof model.EditError) return false; throw value; }
+            catch (value) {
+                if (value.code === 'text_long') return {say: textLongText(t, value.limit)};
+                if (value instanceof model.EditError) return false; throw value;
+            }
         },
         needsText(selection = state.selection) {
             const range = selectionRange(selection); if (!range) return true;
@@ -1778,7 +1796,7 @@ export function openEditor({api, app, from = null, panel = {}, components: given
             const found = actions.secondPassTarget(selection); if (!found) return;
             const choice = clipChoice([found.clip]);
             await actions.generate({text: found.clip.text || '', selection: choice, shown: selection === state.selection,
-                label: t('Run second pass', '继续二采'), secondPass: found.path, allowEmpty: true});
+                label: t('Run second pass', '继续第二遍'), secondPass: found.path, allowEmpty: true});
         },
         // Pictures that guide a new part: the creative panel's media rows; a part that continues shows only its references.
         references: panel.references ? {source: panel.references, notify, seconds: () => { const range = selectionRange(); return range ? range.frames / model.FPS : null; }, size: () => capability.generationSize || generationSize(state.record),
@@ -1814,11 +1832,12 @@ export function openEditor({api, app, from = null, panel = {}, components: given
         async generate({target = 'both', text = '', texts = null, label = t('Generate', '生成'), selection = state.selection,
             shown = selection === state.selection, allowEmpty = false, secondPass = null, videoChoice = videoModel.choice(), verifiedModel = false} = {}) {
             if (target !== 'both' || !actions.supportedSelection(selection)) throw new model.EditError('unsupported');
-            // A half of a pair left by a cut or a paste is dropped; a description over the limit is said before anything is sent.
+            // A half of a pair left by a cut or a paste is dropped.
             text = wellFormed(text);
             // Only the user's own choice to go on without a description lets an empty one through.
             if (!(allowEmpty === true && !text.trim() && store.generationAvailable && actions.needsText(selection)) && !actions.canGenerate(text, selection)) throw new model.EditError('text');
-            if (characters(text) > model.RULES.maxText) throw Object.assign(new model.EditError('text_long'), {limit: model.RULES.maxText});
+            const over = tooLong(text, selection);
+            if (over) throw over;
             const {mode: selectedModel, packageId} = videoChoice;
             const unavailable = !secondPass && videoChoiceProblem(t, videoChoice);
             if (unavailable) throw Object.assign(new model.EditError('pi_video'), {say: unavailable});
@@ -2006,7 +2025,8 @@ export function openEditor({api, app, from = null, panel = {}, components: given
             }
             if (disposed || closing || epoch !== projectEpoch) return;
             if (!selectionRange(selection)) return {say: t('Drag on the timeline to choose a part first.', '先在时间线上拖出一段。')};
-            if (characters(text) > model.RULES.maxText) return {say: textLongText(t, model.RULES.maxText), focus: true};
+            const over = tooLong(text, selection);
+            if (over) return {say: textLongText(t, over.limit), focus: true};
             if (actions.selectionHeld()) return {say: t('Queued', '排队中')};
             if (busySelection(selection)) return {say: t('This part is generating.', '这一段正在生成。')};
             const flush = flushSpot(selection);
@@ -2023,7 +2043,12 @@ export function openEditor({api, app, from = null, panel = {}, components: given
                 // What is in the box is the chosen parts' description; each part goes with its own, and one with
                 // none uses the one before it.
                 const chosen = selectionClips(selection).sort((a, b) => a.start - b.start);
-                if (text.trim() && text.trim() !== chosen[0].text && actions.describeParts(chosen.map(clip => clip.id), text)) run = partRun(selection);
+                if (text.trim() && text.trim() !== chosen[0].text) {
+                    const kept = actions.describeParts(chosen.map(clip => clip.id), text);
+                    // Text that cannot be kept stays in the box; nothing is generated from the old one.
+                    if (kept?.say) return {say: kept.say, focus: true};
+                    if (kept) run = partRun(selection);
+                }
                 texts = {};
                 for (const [i, clip] of run.entries()) {
                     let value = clip.text.trim();
@@ -2107,8 +2132,8 @@ export function openEditor({api, app, from = null, panel = {}, components: given
             const selection = state.select({kind: 'clip', ids: [id]}); const clip = model.find(state.record, id); if (!clip) return;
             if (clip.job) { mostRecentJob = clip.job; await actions.resume(); }
             else if (!store.generationAvailable) {
-                const text = wellFormed(clip.text || panel.text || '');
-                if (characters(text) > model.RULES.maxText) { error(Object.assign(new model.EditError('text_long'), {limit: model.RULES.maxText}), 'generate'); return; }
+                const text = wellFormed(clip.text || panel.text || ''), over = tooLong(text, selection);
+                if (over) { error(over, 'generate'); return; }
                 const videoChoice = videoModel.choice(), epoch = projectEpoch;
                 const unavailable = videoChoiceProblem(t, videoChoice);
                 if (unavailable) { genbar?.say(unavailable); return; }
@@ -2434,8 +2459,8 @@ export function openEditor({api, app, from = null, panel = {}, components: given
         if (state.step !== step) return;
         if (could) notify(back ? t('This part is generating. Undo once it finishes.', '这一段正在生成，完成后再撤销。')
             : t('This part is generating. Redo once it finishes.', '这一段正在生成，完成后再重做。'));
-        else if (back) notify(t('Nothing to undo.', '没有可以撤销的改动。'));
-        else notify(t('Nothing to redo.', '没有可以重做的改动。'));
+        else if (back) notify(t('Nothing to undo', '没有可以撤销的改动'));
+        else notify(t('Nothing to redo', '没有可以重做的改动'));
     }
     const toolUndo = toolButton(t('Undo', '撤销'), 'M5 4 2 7l3 3M2 7h7a4 4 0 0 1 0 8', () => travel(true), 'fv-ed-undo fv-ed-icon', true);
     const toolRedo = toolButton(t('Redo', '重做'), 'm11 4 3 3-3 3M14 7H7a4 4 0 0 0 0 8', () => travel(false), 'fv-ed-redo fv-ed-icon', true);
@@ -2458,7 +2483,7 @@ export function openEditor({api, app, from = null, panel = {}, components: given
         return [...list.slice(0, at)].reverse().find(item => item.usable) || [...list.slice(at + 1)].reverse().find(item => item.usable) || null;
     }
     // A whole preview part continues to its full-resolution video in place; any other part shows nothing here.
-    const secondPassButton = toolButton(t('Run second pass', '继续二采'), 'M9.5 2.5h4v4M13.5 2.5 9 7M6.5 13.5h-4v-4M2.5 13.5 7 9',
+    const secondPassButton = toolButton(t('Run second pass', '继续第二遍'), 'M9.5 2.5h4v4M13.5 2.5 9 7M6.5 13.5h-4v-4M2.5 13.5 7 9',
         () => { void runSecondPass(); }, 'fv-ed-second-pass');
     const secondPassLabel = el('span', 'fv-ed-second-pass-label');
     secondPassButton.classList.remove('fv-ed-icon'); secondPassButton.append(secondPassLabel); secondPassButton.hidden = true;
@@ -2468,7 +2493,7 @@ export function openEditor({api, app, from = null, panel = {}, components: given
         secondPassButton.hidden = !found;
         if (!found) { secondPassFailed = null; return; }
         if (secondPassFailed !== found.clip.id) secondPassFailed = null;
-        const words = secondPassFailed ? t('Second pass did not start. Try again', '二采没有开始，请重试') : t('Run second pass', '继续二采');
+        const words = secondPassFailed ? t('Second pass did not start. Try again', '第二遍没有开始，请重试') : t('Run second pass', '继续第二遍');
         secondPassLabel.textContent = words; secondPassButton.setAttribute('aria-label', words);
         // Its own hover words (the shared table still names it with an internal word).
         tip(secondPassButton, {name: words, use: t('Turn this preview part into the full-resolution video, in place', '把这段预览原地做成全分辨率成片'),
@@ -2619,7 +2644,7 @@ export function openEditor({api, app, from = null, panel = {}, components: given
         // An undo replays the label too; only a fresh delete (nothing left to redo) leaves the notice.
         if (event.type === 'record' && deleteLabels.has(event.label) && !state.canRedo && !initializing) {
             const step = state.step;
-            notify(event.label === t('Cut', '剪切') ? t('Cut to the clipboard.', '已剪切到剪贴板。') : t('Deleted.', '已删除。'), null, null,
+            notify(event.label === t('Cut', '剪切') ? t('Cut to the clipboard.', '已剪切到剪贴板。') : t('Deleted', '已删除'), null, null,
                 {label: t('Undo', '撤销'), key: `${modKey}Z`, use: t('Bring the clip back', '把删掉的内容恢复'), run: () => { if (state.step === step) travel(true); else notify(t('Other edits came after it; use Undo in the tool row.', '之后又有改动，请用工具行的撤销。')); }});
         }
         if (event.type === 'selection') hintFullSource();

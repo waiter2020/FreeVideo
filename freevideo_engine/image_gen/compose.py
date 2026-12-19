@@ -84,7 +84,7 @@ def _check(people):
                 or person.get('framing', 'full') not in ('full', 'half'):
             raise ValueError('invalid_request')
         rows.append(dict(image=person['image'], x=float(x), height=float(tall), feet=float(feet),
-                         name=str(person.get('name') or '')[:40],
+                         name=str(person.get('name') or ''),
                          framing=person.get('framing', 'full'),
                          **({'facing': person['facing']} if 'facing' in person else {})))
     return rows
@@ -98,7 +98,8 @@ def build(value, input_directory):
         raise ValueError('invalid_request')
     people = _check(value.get('people'))
     width, height = value.get('width'), value.get('height')
-    if any(type(v) is not int or not 256 <= v <= 2048 or v % 32 for v in (width, height)):
+    # No largest side here: the generate request this builds is kept within the model's area (image_model.within_most).
+    if any(type(v) is not int or v < 256 or v % 32 for v in (width, height)):
         raise ValueError('invalid_dimensions')
     text = value.get('scene') if isinstance(value.get('scene'), str) else ''
     directory = Path(input_directory).resolve()
@@ -135,7 +136,5 @@ def build(value, input_directory):
                    % len(people))
     for name in names:
         load(name)
-    if len(prompt) > 2000:
-        raise ValueError('invalid_prompt')
     return dict(prompt=prompt, width=width, height=height, seed=value.get('seed'), images=names,
                 **({'loras': value['loras']} if 'loras' in value else {}))

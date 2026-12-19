@@ -121,8 +121,8 @@ export function createEditorGenbar(host, {state, t, actions, text = '', modelPic
     let stopPass = null, stopEffort = null;
     if (passMenu) {
         const toggle = el('summary'); toggle.setAttribute('aria-label', t('Sampling', '采样')); toggle.append(el('span', 'fv-chevron'));
-        tip(toggle, {name: t('Sampling', '采样'), use: t('Quality level and the second pass choice for this part', '这一段的质量档位和二采')});
-        const panel = el('div', 'fv-ed-pass-menu'); twoPassTitle = el('strong', 'fv-ed-pass-sub', t('Second pass', '二采'));
+        tip(toggle, {name: t('Sampling', '采样'), use: t('Quality level and the second pass choice for this part', '这一段的质量档位和第二遍')});
+        const panel = el('div', 'fv-ed-pass-menu'); twoPassTitle = el('strong', 'fv-ed-pass-sub', t('Second pass', '第二遍'));
         panel.append(el('strong', null, t('Sampling', '采样')), ...(effortControl ? [effortControl.element, twoPassTitle] : []), passControl.element);
         passMenu.append(toggle, panel); passMenu.hidden = true; generate.after(passMenu);
         stopPass = actions.onPass?.(() => render()) || null;
@@ -156,7 +156,7 @@ export function createEditorGenbar(host, {state, t, actions, text = '', modelPic
     const presets = music ? el('div', 'fv-ed-music-presets') : null;
     const musicAssets = music ? el('div', 'fv-request-assets fv-muted') : null;
     let musicBytes = null, musicBytesAt = 0;
-    const size = bytes => bytes >= 1e9 ? (bytes / 1e9).toFixed(1) + '\u00a0GB' : Math.max(1, Math.round(bytes / 1e6)) + '\u00a0MB';
+    const size = bytes => bytes >= 2 ** 30 ? (bytes / 2 ** 30).toFixed(1) + '\u00a0GB' : Math.max(1, Math.round(bytes / 2 ** 20)) + '\u00a0MB';
     const pickers = {};
     if (music) {
         for (const [key, label, options] of [['style', t('Style', '风格'), music.styles()], ['mood', t('Mood', '情绪'), music.moods()]]) {
@@ -527,24 +527,32 @@ export function createEditorGenbar(host, {state, t, actions, text = '', modelPic
     // written: what is to be written, which the enlarged box has before the small one.
     let bound = null, dirty = false, loose = false, committing = false, written = '';
     let boxFor = null;
+    // Text a part could not take (too long to save), shown again when that part is chosen.
+    const unkept = new Map();
     const typed = (value = input.value) => {
         state.setRangeText(value); written = value;
         if (bound) dirty = true; else loose = state.selection?.kind !== 'range';
     };
+    // False when the text could not be written: it then stays in the box, and the reason shows.
     function commit() {
-        if (!bound || !dirty) return;
+        if (!bound || !dirty) return true;
         const {ids} = bound; dirty = false; committing = true;
-        try { actions.describeParts?.(ids, written); } finally { committing = false; }
+        let refused;
+        try { refused = actions.describeParts?.(ids, written)?.say; } finally { committing = false; }
+        if (!refused) { unkept.delete(ids.join()); return true; }
+        dirty = true; unkept.set(ids.join(), {text: written, was: bound.text}); say(refused);
+        return false;
     }
     function bind() {
         const part = actions.partText?.(state.selection) ?? null;
         if (part && !part.text && loose && input.value.trim()) { bound = part; dirty = true; written = input.value; }
+        else if (part && unkept.get(part.ids.join())?.was === part.text) { bound = part; dirty = true; input.value = written = unkept.get(part.ids.join()).text; }  // only while the part still says what it said when the text was refused
         else if (part) { bound = part; dirty = false; input.value = part.text; }
         else bound = null;
         if (part || state.selection?.kind === 'range') loose = false;
     }
     input.oninput = () => { typed(); render(); };
-    input.onblur = () => { if (dirty) { commit(); bind(); } };
+    input.onblur = () => { if (dirty && commit()) bind(); };
     input.onkeydown = event => {
         expand.undoKeys(event);  // the editor hands this box its keys here, before its own shortcuts
         if (event.key !== 'Enter' || event.isComposing || event.keyCode === 229) return;
@@ -713,7 +721,7 @@ export function createEditorGenbar(host, {state, t, actions, text = '', modelPic
             service = value;
             if (!value && note.contains(retryService)) { retryService.remove(); note.hidden = true; }
             showService();
-        }, getText() { expand.commit(); return input.value; }, shown: () => input.value, type(value) { input.value = value || ''; typed(); render(); }, leave() { input.onblur?.(); }, update(value) { status = value; render(); }, preview(selection) { previewSelection = selection; render(); }, setText(value) { input.value = value || ''; state.setRangeText(input.value); if (bound && input.value !== bound.text) { dirty = true; written = input.value; } render(); },
+        }, getText() { expand.commit(); return input.value; }, shown: () => input.value, type(value) { input.value = value || ''; typed(); render(); }, leave() { input.onblur?.(); }, forget() { bound = null; dirty = false; loose = false; written = ''; unkept.clear(); }, update(value) { status = value; render(); }, preview(selection) { previewSelection = selection; render(); }, setText(value) { input.value = value || ''; state.setRangeText(input.value); if (bound && input.value !== bound.text) { dirty = true; written = input.value; } render(); },
         dispose() { disposed = true; ++serial; downloadWatch?.disconnect(); besideWatch?.disconnect(); for (const move of besideMoves.values()) move.cancel(); clearTimeout(noteTimer); clearTimeout(openTimer); stopPass?.(); stopEffort?.(); effortControl?.dispose(); passControl?.dispose(); document.removeEventListener('pointerdown', closePass, true); document.removeEventListener('pointerdown', closeHistoryOutside, true); clearTimeout(refNoticeTimer); duration.dispose(); unsubscribe(); resize?.disconnect(); noteResize?.disconnect(); hintResize?.disconnect(); hintMode?.disconnect(); phone?.removeEventListener?.('change', fitHint); host.closest('.fv-editor')?.style.removeProperty('--fv-ed-hint-growth'); emptyWatch?.disconnect(); phone?.removeEventListener?.('change', fitNote); host.closest('.fv-editor')?.style.removeProperty('--fv-ed-note-growth'); expand.dispose(); references?.dispose(); voicePanel?.dispose(); installPanel?.dispose(); voiceRow?.dispose(); assets?.dispose(); Object.values(pickers).forEach(picker => picker.dispose()); }};
 }
 

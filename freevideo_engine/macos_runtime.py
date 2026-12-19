@@ -126,8 +126,12 @@ def kept_bytes():
     return sum(storages.values())
 
 
-def load_conditioning(path, device, *, task, canvas, target=None, keep=False):
-    """Validate H3 inputs; resize keyframes and retain complete reference rows."""
+def load_conditioning(path, device, *, task, canvas, target=None, keep=False, refining=False, early=None):
+    """Validate H3 inputs; resize keyframes and retain complete reference rows.
+
+    Saved conditioning with an early-reference schedule is read as the CUDA engine reads it: the first pass starts from the
+    full condition and the second pass from the last one. A dict passed as `early` receives the schedule's receipt and, for the
+    first pass, the stages to switch at."""
     import torch
     from .conditioning import to_cache
     from .keyframes import first_pass_conditions, validate_conditioning
@@ -151,6 +155,24 @@ def load_conditioning(path, device, *, task, canvas, target=None, keep=False):
     info = describe(value, source['width'], source['height'], source['frames'])
     if info['task'] != task:
         raise ValueError('Saved conditioning does not match the native request task')
+    if 'early_reference' in info and reference:
+        from .media_conditioning import condition_at
+        stages = value['early_reference']['conditions']
+        if early is not None:
+            early.update(receipt=dict(info['early_reference'], steps=[]), timestep=bool(stages),
+                         schedule=[] if refining else [dict(stage) for stage in stages])
+        if refining:
+            # The second pass runs on the last condition: whatever references remain after the final boundary.
+            value = dict(condition_at(value))
+            prompt = value['prompt_embeds']
+            checked = to_cache([[prompt.unsqueeze(0), {'minimax_token_tags': value['text_token_tags']}]],
+                               task=value.get('task', 't2va'))
+            reference = bool(value.get('references'))
+            if not reference:
+                return checked['prompt_embeds'].to(device), checked['text_token_tags'], None
+    if 'early_reference' in info and not reference and early is not None:
+        # Every reference was for zero steps: a text-only request that still reports the cutoff, as on CUDA.
+        early.update(receipt=dict(info['early_reference'], steps=[]), timestep=False, schedule=[])
     if reference:
         references = [{name: (item.to(device=device, dtype=torch.float32)
                        if isinstance(item, torch.Tensor) else item) for name, item in row.items()}
@@ -183,7 +205,8 @@ def conditioning_tokens(task, canvas, conditions):
         return dict(reference_video_tokens=sum(math.prod(row['latent'].shape[2:]) // 4
                     for row in conditions if row['kind'] in ('image', 'video')),
                     reference_audio_tokens=sum(row['audio_latent'].shape[0]
-                    for row in conditions if row.get('audio_latent') is not None))
+                    # A clip used as is fills the generated sound rows; it adds none of its own.
+                    for row in conditions if row.get('audio_latent') is not None and row.get('use') != 'original'))
     return dict(reference_video_tokens=len(conditions[0]) * (canvas['width'] // 32)
                 * (canvas['height'] // 32))
 
@@ -278,12 +301,14 @@ class Engine:
         # adapter's whole matrices are BF16 either way.
         fast, FAST_REPLACED = None, ()
         self.raw_grid = None
+        self.cursor = None
+        self.schedule_hook = None
         if fast_tier is not None:
             from .fast_tier import RAW_GRID, STEPS
             from .fast_tier_runtime import REPLACED as FAST_REPLACED, Runtime
             if precision != 'int8' or steps != STEPS or step_cache is not None:
                 raise ValueError('The fastest mode runs two steps on the int8 model')
-            fast, self.raw_grid = Runtime('mps'), RAW_GRID
+            fast, self.raw_grid = Runtime('mps', fast_tier), RAW_GRID
         self.fast = fast
         self.backend.prepare_linears(None, manifest, self.linear_compute, 'auto')
         groups = {row['group']: row for row in manifest['groups']}
@@ -332,8 +357,13 @@ class Engine:
                     fast.install_root(model)
                     fast.install_features(model, steps)
                 model.rope.to('mps')
-                times = schedule_timesteps(steps, device='mps', task=schedule_task)
-                self.cursor = ScheduleCursor(times)
+                times = None
+                if fast is None:
+                    # The fastest mode samples on the adapter's own grid and takes its modulation from the adapter,
+                    # not from a table of this schedule: a cursor on the uniform grid would reject its first step
+                    # (as on CUDA, where runtime.Engine builds none).
+                    times = schedule_timesteps(steps, device='mps', task=schedule_task)
+                    self.cursor = ScheduleCursor(times)
                 tables = None if fast is not None else TableCache(self.cache, manifest['source_id'], steps,
                     manifest=manifest, timesteps=times, channels=model.config.hidden_size, device='cpu', task=schedule_task)
                 embeddings = None
@@ -390,7 +420,8 @@ class Engine:
                         f'transformer_blocks.{index}.', ('adaln_proj.',)))
                     self._ff_originals.append((layer.ff, layer.ff.forward))
                     self.backend.install_chunked_ff(layer.ff, ff_chunk)
-                self.schedule_hook = model.register_forward_pre_hook(self.cursor.before, with_kwargs=True)
+                if self.cursor is not None:
+                    self.schedule_hook = model.register_forward_pre_hook(self.cursor.before, with_kwargs=True)
                 if attention_impl == 'mlx':
                     from .backends.mps_mlx_attention import MLXWindowAttention
                     self.attention = MLXWindowAttention(batch_bytes=attention_batch_bytes)
@@ -562,18 +593,27 @@ class Engine:
             self._shared_residency.reconfigure(resident_bytes=self.resident_bytes,
                                                working_reserve_bytes=self.reserve_bytes)
 
-    def _refine_prompt(self, prompt):
+    def _refine_prompt(self, prompt, schedule=()):
         """Release one-use prompt weights before the repeating sampling cycle.
 
         The refined tensor lives for this sample call. Keeping its refiner
         weights consumes the layer cache without another forward, and including
         them in the prefetch cycle reads them again after the last video block.
+        So every early-reference stage this pass switches to gets its own text
+        here, kept on the host until the sampler reaches its step: the stage
+        prompt has fewer reference rows than the first one.
         """
         specs = [row for row in self.specs if row[2].startswith('token_refiner.refiner_blocks.')]
         try:
             with self.backend.make_offloader(specs, linears=self.linears,
                                              decoder=self.weight_decoder) as residency:
                 self.residency = residency
+                for stage in schedule:
+                    if stage['start_step'] >= self.steps:
+                        continue
+                    embeds = stage['value']['prompt_embeds'].to(prompt.device, prompt.dtype)
+                    stage['refined_text'] = self.model.token_refiner(
+                        self.model.context_embedder(embeds.unsqueeze(0))).cpu()
                 text = self.model.context_embedder(prompt.unsqueeze(0))
                 self.model._freevideo_refined_text = self.model.token_refiner(text)
                 return residency.stats()
@@ -663,24 +703,38 @@ class Engine:
         guards = [module.register_forward_pre_hook(host_guard, prepend=True) for module, _, _, _ in self.specs]
         try:
             with torch.no_grad():
+                early = {}
                 prompt, tags, conditions = load_conditioning(conditioning, self.backend.device, task=self.task,
-                    canvas=canvas, target=self.canvas)
+                    canvas=canvas, target=self.canvas, refining=refining, early=early)
+                early_trace = []
                 canvas.update(conditioning_tokens(self.task, canvas, conditions))
                 if continuation is not None:
                     from .continuation import validate_route, encoded_references, UNSUPPORTED_MEDIA, LATENT_FRAMES
                     anchor = bool(continuation.get('anchor'))
-                    sound = False
+                    sound, video_only = False, bool(continuation.get('video_only'))
+                    references, fixed = conditions, None
                     if self.task.startswith('ref2va'):
-                        sound = encoded_references(conditions, self.task, anchor)
+                        from .fixed_track import split
+                        # A clip used as is fills the part's own sound; only the other rows are references.
+                        references, fixed = split(conditions or [], canvas['frames'], self.backend.device)
                     elif conditions:
                         raise ValueError(UNSUPPORTED_MEDIA)
-                    validate_route(task=self.task, backend='mps', anchor=anchor, sound=sound,
-                                   media=dict(references=[dict(kind=row['kind']) for row in conditions]) if conditions else None)
+                    if (fixed is None) == video_only:
+                        raise ValueError(UNSUPPORTED_MEDIA)
+                    del fixed
+                    if self.task.startswith('ref2va') and (not video_only or references):
+                        sound = encoded_references(references, self.task, anchor)
+                        if sound and video_only:
+                            raise ValueError(UNSUPPORTED_MEDIA)
+                    validate_route(task=self.task, backend='mps', anchor=anchor, sound=sound, original_audio=video_only,
+                                   media=dict(references=[dict(kind=row['kind']) for row in references])
+                                   if references and not video_only else None)
                     canvas['continuation_tokens'] = (LATENT_FRAMES * (width // 32) * (height // 32)
                                                      + 2 * continuation['audio'].shape[2])
                 self._plan_compute(canvas, prompt.shape[0])
                 previous_block_calls = self._block_metrics()
-                self.cursor.reset(self.steps - refine_steps if refining and refine_schedule is None else start)
+                if self.cursor is not None:
+                    self.cursor.reset(self.steps - refine_steps if refining and refine_schedule is None else start)
                 progress.start()
                 resident = getattr(self, 'resident_bytes', 0)
                 retention = (dict(resident_bytes=resident, working_reserve_bytes=self.reserve_bytes)
@@ -691,7 +745,7 @@ class Engine:
                     # release, reading the next streamed layer during this one.
                     retention.update(synchronize_layers=False, release_cache_every_layer=False,
                                      prefetch=True, prefetch_bytes=PREFETCH_BYTES)
-                text_residency = self._refine_prompt(prompt)
+                text_residency = self._refine_prompt(prompt, early.get('schedule') or ())
                 sampling_specs = [row for row in self.specs
                                   if not row[2].startswith('token_refiner.refiner_blocks.')]
                 from .continuation import sampling
@@ -715,6 +769,10 @@ class Engine:
                         video, audio = sampler(self.model, prompt, tags, canvas['frames'], self.steps,
                                               seed, self.backend.device, step_seconds=durations,
                                               **(dict(conditions=conditions) if conditions else {}),
+                                              **(dict(condition_schedule=early['schedule'], condition_trace=early_trace)
+                                                 if early.get('receipt') is not None and not refining
+                                                 and self.task.startswith('ref2va') else {}),
+                                              **(dict(timestep_task=self.task) if early.get('timestep') else {}),
                                               **(dict(initial_latents=initial_latents, refine_steps=refine_steps, refine_schedule=refine_schedule)
                                                  if refining else {}))
                     finally:
@@ -726,7 +784,16 @@ class Engine:
                     self.backend.synchronize()
                     if not bool(video.isfinite().all()) or not bool(audio.isfinite().all()):
                         raise ValueError('MPS sampling produced nonfinite video or audio latents')
+                    if early.get('receipt') is not None:
+                        # The second pass, and a request whose references were all for zero steps, runs on one condition.
+                        last = early['receipt']['conditions'][-1]
+                        early['receipt']['steps'] = early_trace if not refining and self.task.startswith('ref2va') else [
+                            dict(step=i, condition='base', condition_start_step=last['start_step'],
+                                 reference_video_rows=last['reference_video_tokens'],
+                                 reference_audio_rows=last['reference_audio_tokens'], text_rows=last['text_tokens'])
+                            for i in range(active_steps)]
                     return video.cpu(), audio.cpu(), dict(device_backend='mps', canvas=canvas,
+                        **(dict(early_reference=early['receipt']) if early.get('receipt') is not None else {}),
                         steps=active_steps, seed=seed, task=self.task, linear_compute=self.linear_compute,
                         refinement=(dict(base_steps=self.steps, steps=refine_steps,
                             start_index=1 if refine_schedule else self.steps - refine_steps, restart_seed=seed,

@@ -27,6 +27,12 @@ SPLIT_REASONS = {
     'unavailable': 'Splitting is not available here, so the parts took the sentences of the description in order.',
     'failed': 'Splitting the description failed, so the parts took the sentences of the description in order.',
 }
+# What the page adds about a split (record['split']['note']; a version without it ignores the key): the story was spread
+# over more parts than it fills, or the description was too long for the prompt model (reason 'failed').
+SPLIT_NOTES = {
+    'spread': 'The description has fewer events than parts, so some parts let the scene go on.',
+    'too_long': 'The description is too long for the prompt model, so the parts took the sentences of the description in order.',
+}
 # Parts one video may be continued through: the first part and seven continuations (fewer with a short part).
 MAX_PARTS = chain_plan.MAX_PARTS
 
@@ -64,7 +70,7 @@ def json_value(value):
     return False
 
 
-def validate(payload):
+def validate(payload, *, saved=False):
     if not isinstance(payload, dict):
         raise ValueError('A chain object is required')
     node, prompt = payload.get('node'), payload.get('prompt')
@@ -101,7 +107,10 @@ def validate(payload):
         else:
             planned = chain_plan.plan(payload['seconds'], payload.get('single', False), payload.get('max_frames'),
                                       payload.get('single_limit_seconds'), payload.get('block_seconds'),
-                                      continued=source is not None)
+                                      continued=source is not None,
+                                      # as the page's plan reads it; a task request names it `first_frame` (plan_options)
+                                      first_frame=any(payload.get(key) is True
+                                                      for key in ('first_frame_reference', 'first_frame')))
         inputs = prompt[node]['inputs']
         text, seed = payload.get('text', inputs.get('text')), payload.get('seed', inputs.get('seed'))
         if not isinstance(text, str):
@@ -142,10 +151,14 @@ def validate(payload):
             raise ValueError('Block part must be a string')
         after, before = reference(row.get('after'), queue), reference(row.get('before'), queue)
         text, frames = row.get('text'), row.get('frames')
-        if not isinstance(text, str) or len(text) > 20000:
-            raise ValueError('Block text must be a string of at most 20000 characters')
-        if type(frames) is not int or frames < 39 or (frames - 5) % 17:
-            raise ValueError('Block frames must be an integer of 5 + 17n, at least 39')
+        if not isinstance(text, str):
+            raise ValueError('Block text must be a string')
+        if type(frames) is not int or frames < 1:
+            raise ValueError('Block frames must be a positive integer')
+        # A count off the model's grid is not refused: the block has the next count the model makes,
+        # and keeps the number it was given.
+        from .continuation import used_frames
+        requested_frames, frames = frames, used_frames(frames)
         if 'seconds' in row:
             raise ValueError('Use frames for block length')
         seed = row.get('seed') if 'seed' in row else prompt[node]['inputs'].get('seed')
@@ -158,6 +171,7 @@ def validate(payload):
                 raise ValueError('This version does not support %s other than %s' % (key, supported))
         blocks.append(dict(id=identity, part=part, index=index, after=after, before=before,
                            fill='both', context='saved', inputs=dict(text=text, frames=frames, seed=seed),
+                           **(dict(requested_frames=requested_frames) if requested_frames != frames else {}),
                            new_frames=frames - chain_plan.OVERLAP if after or before else frames,
                            state='pending', prompt_id=None, attempts=0, started=None,
                            finished=None, seconds=None, output=None, report_id=None, error=None,
@@ -227,8 +241,9 @@ def detail(record):
     value = dict(summary(record), blocks=deepcopy(record['blocks']), plan=deepcopy(record['plan']),
                  generation_size={key: record['snapshot']['prompt'][record['node']]['inputs'].get(key)
                                   for key in ('width', 'height')})
-    if (record.get('split') or {}).get('state') == 'done':
-        # Split parts repeat words put there by code; the page lists and edits only each part's own.
+    if (record.get('split') or {}).get('state') in ('done', 'failed'):
+        # Split parts repeat words put there by code; the page lists and edits only each part's own. A failed
+        # split's blocks hold the sentence fallback, which repeats the opening sentence the same way.
         from .prompt_vlm.rules import own_words
         value['part_words'] = own_words([str(row['inputs'].get('text', '')) for row in record['blocks']])
     if record.get('original_audio') is not None:
@@ -376,10 +391,12 @@ def load_all(directory, limit=200, *, identity=None, visitor=None):
                                                or type(record['output_short']) is not bool):
                 raise ValueError('Invalid output lineage')
             split = record.setdefault('split', None)
-            if split is not None and (not isinstance(split, dict) or set(split) != {'state', 'reason'}
+            if split is not None and (not isinstance(split, dict) or not {'state', 'reason'} <= set(split)
                                       or split['state'] not in SPLIT_STATES
                                       or split['reason'] is not None and split['reason'] not in SPLIT_REASONS):
                 raise ValueError('Invalid chain split')
+            if split is not None and split.get('note') not in (None, *SPLIT_NOTES):
+                split.pop('note')  # Only words for the page: an unknown one is dropped, not the chain.
             if split is not None and split['state'] == 'running':
                 split['state'] = 'pending'  # Stopped while splitting: split again when resumed.
             seams = record.get('output_seams')
@@ -424,7 +441,7 @@ def load_all(directory, limit=200, *, identity=None, visitor=None):
                 queue=record.get('queue', False), blocks=[{key: row[key] for key in ('id', 'part', 'after', 'before', 'fill', 'context')}
                         | row['inputs']
                         for row in record['blocks']], join=record['join'],
-                **({'original_audio': record['original_audio']} if 'original_audio' in record else {})))
+                **({'original_audio': record['original_audio']} if 'original_audio' in record else {})), saved=True)
             if record['state'] not in CHAIN_STATES:
                 raise ValueError('Invalid chain state')
             for row, clean in zip(record['blocks'], normalized['blocks']):

@@ -224,10 +224,14 @@ def _stamp_cache(cache, manifest):
 
 
 def _retained_profile(identity, folder):
+    from . import host
     from .model_components import retained_use
     try:
-        from folder_paths import get_output_directory
-        output = Path(get_output_directory())
+        if host.own():
+            output = Path(host.folders().get_output_directory())
+        else:
+            from folder_paths import get_output_directory
+            output = Path(get_output_directory())
     except (ImportError, AttributeError, OSError, TypeError):
         return False
     if retained_use(output, identity):

@@ -26,6 +26,7 @@ EXTENSIONS = {
     'video': {'.mp4', '.mov', '.webm', '.mkv', '.m4v'},
     'audio': {'.wav', '.mp3', '.flac', '.ogg', '.m4a', '.aac', '.opus'},
 }
+ROLES = ('first', 'last', 'middle', 'reference')  # what a media row may be used as (resolve_assets)
 REFERENCE_INPUTS = ('reference', *(f'reference_{i}' for i in range(2, 9)))
 
 
@@ -51,12 +52,15 @@ def resolve_loras(serialized, names, resolve, previous=None):
         if (isinstance(strength, bool) or not isinstance(strength, (int, float))
                 or not math.isfinite(strength) or not -100 <= strength <= 100):
             raise ValueError('LoRA strength must be a finite number between -100 and 100')
-        if not isinstance(name, str) or not name.lower().endswith('.safetensors'):
+        if not isinstance(name, str) or not name:
             raise ValueError('Select an available safetensors LoRA from your ComfyUI model folders')
-        if name not in available and (name != swap_catalog()['name'] or selected_swap_lora(name) is None):
-            raise ValueError('Select an available safetensors LoRA from your ComfyUI model folders')
+        shown = ''.join(c for c in name if c.isprintable())[:200]
+        if not name.lower().endswith('.safetensors'):
+            raise ValueError(f'The LoRA "{shown}" is not a .safetensors file')
+        selected = selected_swap_lora(name)
+        if name not in available and (name != swap_catalog()['name'] or selected is None):
+            raise ValueError(f'The LoRA "{shown}" is not in your ComfyUI loras folders')
         if strength != 0:
-            selected = selected_swap_lora(name)
             result.append({'path': str(Path(selected if selected is not None else resolve(name)).resolve()), 'strength': strength})
     return result
 
@@ -99,7 +103,7 @@ def resolve_assets(serialized, input_directory):
     result = {}
     for row in rows:
         if not isinstance(row, dict) or set(row) - {'file', 'role', 'enabled', 'cast', 'early_steps', 'sound', 'guide', 'voice_only', 'keep_source_audio', 'depth', 'lines',
-                                                    'use', 'range', 'segment', 'seconds'}:
+                                                    'use', 'range', 'segment', 'seconds', 'start'}:
             raise ValueError('Invalid media item')
         if 'seconds' in row and (row.get('role') != 'middle' or type(row['seconds']) not in (int, float)
                                  or not math.isfinite(row['seconds']) or row['seconds'] <= 0):
@@ -127,12 +131,12 @@ def resolve_assets(serialized, input_directory):
         if (not isinstance(name, str) or not name or '\x00' in name or '\\' in name
                 or PurePosixPath(name).is_absolute() or PureWindowsPath(name).drive
                 or '..' in PurePosixPath(name).parts or ':' in name):
-            raise ValueError('Media must be a relative file inside ComfyUI input')
+            raise ValueError('Media must be a relative file inside the input folder')
         path = (root / name).resolve()
         try:
             path.relative_to(root)
         except ValueError:
-            raise ValueError('Media link points outside ComfyUI input') from None
+            raise ValueError('Media link points outside the input folder') from None
         if not path.is_file():
             raise ValueError('Upload or select the missing media file: ' + name)
         kind = media_kind_of(path)
@@ -151,7 +155,7 @@ def resolve_assets(serialized, input_directory):
             elif row.get('lines') is True:
                 reference.update(lines=True, early_steps=3)
             if cast_id(row) is not None:
-                reference['cast'] = cast_id(row)   # only a continued part reads it (comfy_media.continued)
+                reference['cast'] = cast_id(row)   # dropped before the engine request (comfy_media._plain)
                 if is_setting(row):
                     reference['scene'] = True
                 if is_prop(row):
@@ -180,6 +184,11 @@ def resolve_assets(serialized, input_directory):
                 validate_keep_source_audio(dict(row, kind=kind), path)
                 if row['keep_source_audio']:
                     reference['keep_source_audio'] = True
+            if 'start' in row:
+                from .media_request import validate_start
+                validate_start(dict(row, kind=kind))
+                if row['start']:
+                    reference['start'] = row['start']
             result.setdefault('references', []).append(reference)
         elif role == 'middle':
             from .media_request import MAX_MIDDLE
@@ -200,12 +209,10 @@ def resolve_assets(serialized, input_directory):
 
 
 def continued_assets(serialized):
-    """The panel rows a continued part uses: enabled image references in panel order, at most three
-    (continuation.pick_pictures: with two or more characters, one picture each).
+    """The panel rows a continued part uses: every enabled image reference in panel order.
 
     Its frames and sounds stay in the panel for parts that start fresh, but never reach a continued part's checks.
     The one exception is a sound used as is: every part plays its own range of it (original_audio_chain.block_prompt)."""
-    from .continuation import pick_pictures
     try:
         rows = json.loads(serialized)
     except (TypeError, ValueError):
@@ -223,7 +230,7 @@ def continued_assets(serialized):
                 image = False
             if image:
                 pictures.append(row)
-    return json.dumps([_kept_row(row) for row in pick_pictures(pictures, cast_id, is_setting, is_prop)] + original)
+    return json.dumps([_kept_row(row) for row in pictures] + original)
 
 
 def cast_id(row):

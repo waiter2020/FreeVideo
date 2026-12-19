@@ -135,7 +135,7 @@ def encoder_runtime(value):
 
 
 PREWARM_FAILURE_KINDS = ('cuda_error', 'worker_stop_unconfirmed', 'cancelled', 'timeout', 'gpu_oom',
-                         'ram_pressure', 'unknown_worker_exit', 'code_error')
+                         'ram_pressure', 'unknown_worker_exit', 'code_error', 'install_unreadable')
 
 
 # The Quality level a request ran at; custom is any other step plan.
@@ -326,9 +326,9 @@ def decoder_measurements(value):
     result = numbers(value, ('vae_load_seconds', 'video_decode_seconds',
         'audio_load_decode_seconds', 'video_postprocess_seconds', 'encode_seconds',
         'decoded_artifact_save_seconds', 'decode_save_seconds', 'vae_resident_blocks',
-        'vae_pinned_weight_bytes', 'audio_rms', 'audio_peak', 'audio_samples'))
+        'vae_pinned_weight_bytes', 'decoded_nonfinite_values', 'audio_rms', 'audio_peak', 'audio_samples'))
     for key in ('vae_linear_compute_cache', 'resident_vae_cache_hit', 'resident_audio_vae_cache_hit',
-                'streamed_video_output', 'streamed_vae_weights'):
+                'streamed_video_output', 'streamed_vae_weights', 'decode_retried'):
         if type(value.get(key)) is bool:
             result[key] = value[key]
     prepared = numbers(value.get('vae_compute_cache_preparation'),
@@ -828,7 +828,7 @@ def failure(value):
     if isinstance(value.get('memory_at_start'), dict):
         result['memory_at_start'] = clean_sample(value['memory_at_start'])
     if value.get('kind') in ('gpu_oom', 'ram_pressure', 'cuda_error', 'timeout', 'cancelled',
-                            'code_error', 'unknown_worker_exit', 'worker_stop_unconfirmed'):
+                            'code_error', 'unknown_worker_exit', 'worker_stop_unconfirmed', 'install_unreadable'):
         result['kind'] = value['kind']
     for key in ('exception', 'controller_exception'):
         result[key] = [trace(row) for row in sequence(value.get(key))[:4]]

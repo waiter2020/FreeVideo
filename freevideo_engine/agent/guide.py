@@ -78,7 +78,7 @@ GUIDE = {
         "A reference video's own sound has no <Audio N> tag: <Audio N> counts audio references and voice_only videos only.",
         'An audio reference with use "original" (and an optional range in samples) is used as the soundtrack as it is: the video is as long as the selected audio (seconds may be left out and is ignored; part_prompts and editor parts cannot be combined with it, and shot cuts are checked against the audio length), and only one audio file can be used this way. With continue_from the selected audio is the part that is added: the range must start at least 1 second into the file, because the first second of the part overlaps the saved video, and the audio is used as it is from the range start on; at most 3 pictures may accompany it. first_frame_reference is ignored with it (plan and submit say so). Without use it is a voice reference, as before.',
         'Name subjects <Subject 1>, <Subject 2> in subject_definitions and reuse those labels in every section.',
-        'Clips are cut to the generated length (at most 15 s); the job result lists any cut.',
+        'Clips are cut to the generated length (at most 15 s); a reference video or audio takes that stretch from its "start" second (0 when absent). The job result lists any cut.',
     ],
     'camera_draft': [
         'Optional, never the default. When the user asks for a specific camera path, placement or order of actions '
@@ -106,7 +106,7 @@ GUIDE = {
         'Under 30 s defaults to one generation when the device supports this size and quality; unknown limits use 15 s. '
         'Otherwise it uses as few parts as possible, each continuing part 10 s or longer where the length allows and never under 5 s; how many depends on how long this computer can generate in one run, and the parts continue and join automatically. '
         'Multiple blocks or continue_from need two-pass text generation: quality "light" or "medium" '
-        'or sampling.two_pass=true and no preview. Their only media is media.references with at most 3 pictures, '
+        'or sampling.two_pass=true and no preview. Their only media is media.references with pictures, '
         'which every continuing part also sees (keeps the same people); first_frame_reference then gives way to them. '
         'Multi-block output is cut to the planned duration. POST /plan shows the chain plan. '
         'For a video in several parts, part_prompts gives each part its own description in order (as many as '
@@ -132,6 +132,8 @@ GUIDE = {
         'succeeded, failed, cancelled or interrupted; disconnecting a wait or SSE does not cancel generation.',
         'Jobs wait behind an active studio chain. GET /queue gives Agent/UI ownership and counts ahead, '
         'without studio prompts. POST /jobs/{id}/cancel cancels only this job.',
+        'While a job is in the queue its answer may carry place (position, wait_seconds, held, paused); a wait '
+        'answers early when that place changes. held or paused means the user is holding it back: keep waiting.',
         'POST /jobs/{id}/resume continues failed, interrupted or cancelled generation; successful blocks stay. '
         'refine_from is the separate preview second pass. Active or succeeded jobs cannot resume.',
         'After a video the model stays on the graphics card and in memory, so the next '
@@ -150,7 +152,7 @@ GUIDE = {
         'Music: POST /projects/{id}/music with the revision you read and a caption; wait for the job, then read the project: result.clip_ids are the new clips on a2. Run it after the cut is joined; a second run needs the earlier score removed from a2.',
         'Split sound: POST /projects/{id}/stems with the revision you read and the clip_id of a sound clip; wait for the job. The clip\'s sound is split into dialogue, music and ambience on tracks a4, a5 and a6 over the clip\'s range, and the clip itself goes silent. result.parts lists each track with its name, clip_id, start, end and frames. Offered only where features lists projects.stems; a clip is split once, and deleting the three parts gives its sound back. To save the three tracks and the original mix as four wav files, POST /projects/{id}/stems/export with the revision and the split clip\'s clip_id; the answer lists folder and files at once.',
         'Finish the sound: after the cut is joined, POST /projects/{id}/finish_sound with the revision you read; wait for the job. In one job it splits each picture clip\'s sound where separation is offered and removes the separated music where it is a sustained score (shots, explosions and crowds filed there stay, at the ambience level), lays one score on a2 for the whole cut (music.caption composes it, music.source lays a file; music already on a2 stays), evens the dialogue, sets the music 16 LU under it, brings the cut to -18 LUFS with a -1 dBTP peak ceiling and fills digital silence with room tone. result gives loudness_lufs, true_peak_db, music_removed (per block: removed or kept, with the levels) and the steps in skipped; skipped.music is too_long for a cut over 600 s, and the rest still runs; then tell the user: The cut is over 10 minutes, so no music was composed. The other steps are done. To add music, run this again with a music file. Run again, only the clips split this time are judged and levelled.',
-        'Change a voice: POST /projects/{id}/voice/lines with the revision you read and a selection (clip_id, and start and end in seconds if only part) to write down the lines; read result.lines. Change the text of the lines to redo and POST /projects/{id}/voice/replace with the same selection and all lines (original_text unchanged); only the changed lines are spoken again, in the voice of the original, and the rest keep their sound. result.lines gives where each new line starts and ends; a line that cannot fit before the next one keeps its original voice with replaced false and warning too_long. POST /projects/{id}/voice/estimate with the lines answers at once with the seconds the changed lines take. POST /projects/{id}/voice/say with text, seconds and voice.reference (a sound clip of the project, and start and end in seconds if only part) says a new line in that voice; result.source is the new sound, which the job does not place. Offered only where features lists projects.voice. Where features lists projects.voice.install instead, the dubbing model is not installed yet: the person downloads it (about 4.9 GB) from the voice change bar in the editor, and no agent route does it.',
+        'Change a voice: POST /projects/{id}/voice/lines with the revision you read and a selection (clip_id, and start and end in seconds if only part) to write down the lines; read result.lines. Change the text of the lines to redo and POST /projects/{id}/voice/replace with the same selection and all lines (original_text unchanged); only the changed lines are spoken again, in the voice of the original, and the rest keep their sound. result.lines gives where each new line starts and ends; a line that cannot fit before the next one keeps its original voice with replaced false and warning too_long. To change the new voice again, once it is on the clip, send result.recognition with the lines as they now read: the new words for a line that was spoken again, the old ones for every other line, a silenced one included (voice/lines marks it silent). POST /projects/{id}/voice/estimate with the lines answers at once with the seconds the changed lines take. POST /projects/{id}/voice/say with text, seconds and voice.reference (a sound clip of the project, and start and end in seconds if only part) says a new line in that voice; result.source is the new sound, which the job does not place. Offered only where features lists projects.voice. Where features lists projects.voice.install instead, the dubbing model is not installed yet: the person downloads it (about 4.9 GB) from the voice change bar in the editor, and no agent route does it.',
         'Subtitles: POST /projects/{id}/listen with mode transcribe (writes down what is said) or align (times the lines you give) and the revision you read; wait for the job and read result.lines, each with start and end frames. Then add them with a subtitles operation of cues {start, frames, text}; replace true swaps the whole track. With no speech model the job fails with no_speech_model: write the lines yourself.',
         'The user sees one line under each picture clip: its note, or else the first line of its description. A description is generation text, often long and in English, so after you add, generate or change a clip, write a note (operation note) in the user\'s language saying what is in the picture: the subject first, then the setting, for example "Train through morning mist" (in Chinese "小火车穿过晨雾"). A short clip shows only the first few characters, about four in Chinese, and those must already make sense on their own. Do not write where the clip sits (opening, middle, ending, part 2): the order of the clips shows that. Do not write how far along it is: the clip already shows its progress. Keep it true when you change the clip again.',
         'Reuse ref or Idempotency-Key only for the identical request. Source video/audio/thumbnail URLs require the same Agent token.',
@@ -195,7 +197,7 @@ GUIDE = {
     'session_routes': [dict(operation=name, method=method, path=path, description=summary)
                        for name, (method, path, summary) in SESSION_OPERATIONS.items()],
     'filming': [
-        'Filming is for a film of several shots, each picked from takes. One video of up to 60 seconds is one generate '
+        'Filming is for a film of several shots, each picked from takes. One video, however many parts it takes, is one generate '
         'job (30 s or more, or beyond the device limit, continues and joins automatically); to polish an idea first, run enhance, then generate with "prompt": {"from_job": "<enhance id>"} rather than retyping the text. '
         'A film is cut into shots: see the rule "Cut by default" before making one long continued video.',
         'Use drama plan → start → get → sheet → choose/reshoot → finish; inspect todo after every change.',
@@ -481,7 +483,7 @@ def connection_guide(root, base, lang=None, offers=None, resumed=False):
     """Public bootstrap text contains locations and commands, never credential values."""
     import json
     from pathlib import Path
-    from .mcp import client_config
+    from .mcp import ARGUMENTS, ARGUMENTS_ZH, client_config
     from .schema import PREFIX, contracts
     lang = lang or page_language() or installation_language(root)
     zh = lang == 'zh'
@@ -522,6 +524,7 @@ def connection_guide(root, base, lang=None, offers=None, resumed=False):
                        '也不要写入其他文件。' if zh else
                        'Read the token file and put its contents in the Authorization: Bearer header. '
                        'Do not print it, show it to the user, or write it to another file.',
+        arguments=ARGUMENTS_ZH if zh else ARGUMENTS,
         session='新配置的工具通常要到下一个会话才能用；当前会话请直接使用本机 HTTP 接口。' if zh else
                 'Newly configured tools are usually unavailable in the current session. Use this local HTTP '
                 'API in this session; the tools will be available in your next session.',
@@ -606,7 +609,7 @@ def connection_text(value):
         ('令牌文件：' if zh else 'Token file: ') + value['token_file'], '', 'Claude Code:', value['claude_code'], '',
         'Codex:', value['codex'], '', '其他 MCP 客户端：' if zh else 'Other MCP clients:',
         json.dumps(value['mcp_json'], indent=2), '',
-        value['session'], '', '本机 HTTP（Python）：' if zh else 'Local HTTP (Python):', value['http_example'], '',
+        value['session'], '', value['arguments'], '', '本机 HTTP（Python）：' if zh else 'Local HTTP (Python):', value['http_example'], '',
         '当前版本可用的功能：' if zh else 'Available in this version:',
         *['- ' + row['description'] for row in value['capabilities']], '',
         '先介绍这几样：' if zh else 'Introduce these:', *['- ' + row for row in value['introduce']], '',
@@ -627,7 +630,7 @@ GUIDE['agent_jobs'] += [
     'before uploading. Unknown fields are rejected and every batch is validated before it is recorded.',
     'POST /plan gives the length supported for the current size and quality. Without continuation, only a '
     'single block can run; unknown device limits use 15 s. Multiple blocks return continuation_unavailable.',
-    'One video has at most 8 parts (60 s in one request), or 4 when a continued part is shorter than 10 s and '
+    'One video has at most 8 parts, or 4 when a continued part is shorter than 10 s and '
     'first_frame_reference is not true. continue_from counts the parts of the video it continues; plan and '
     'submit refuse a longer one and name the longest seconds that still fits.',
     'features in the status reply names what this installation offers; false means not usable now (for example '
@@ -642,6 +645,10 @@ GUIDE['errors'] = {code: dict(status=status, retryable=retryable, message=messag
 # Same operation descriptions as the guarded routes, MCP and CLI.
 GUIDE['filming_routes'] = [dict(operation=name, method=method, path=path, description=summary)
     for name, (method, path, summary) in DRAMA_OPERATIONS.items()]
+from . import canvas as _canvas  # noqa: E402
+CAPABILITIES_ZH.update(_canvas.CAPABILITIES_ZH)
+GUIDE['canvas'] = list(_canvas.GUIDE)
+GUIDE['canvas_routes'] = _canvas.routes_guide()
 GUIDE['cast_routes'] = [dict(operation=name, method=method, path=path, description=summary)
     for name, (method, path, summary) in CAST_OPERATIONS.items()]
 GUIDE['cast'] = [
@@ -650,8 +657,8 @@ GUIDE['cast'] = [
     'Changes need the revision you read (body revision or If-Match); stale_revision returns the current card in '
     'error.card. Fields the user changed return changed_by_user: keep the user\'s version.',
     'Film with a card by setting characters.<key>.card. Cards are read when each take is submitted. Shots that '
-    'continue the previous one carry the sheet and the face for a single person, else one picture each (the face, '
-    'else the front) for at most 3 people, and keep the voices of the previous shot; POST /drama/plan shows each shot\'s cast. '
+    'continue the previous one carry the same pictures and keep the voices of the previous shot; '
+    'POST /drama/plan shows each shot\'s cast. '
     'A shot\'s own references replace the card pictures; references=[] sends none. '
     'A shot with a carded character is at most one generation long on this machine (freevideo_capabilities reports it; 15 s when unknown); continue it in the next shot to go longer.',
     'POST /cast/{id}/generate makes reference pictures from the description as a normal job (face=true adds a close-up). '

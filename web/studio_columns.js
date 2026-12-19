@@ -13,7 +13,7 @@ export function layoutColumns({t, controls, consoleUI, parts, fold, rail}) {
         ...consoleUI.trays.querySelectorAll('[data-tray]')].filter(Boolean);
     const parents = [...new Set([controls, ...movers.map(node => node.parentNode).filter(Boolean)])];
     const before = parents.map(parent => [parent, [...parent.childNodes]]);
-    let built = null;
+    let built = null, dragged = 0; // the least height of the prompt box, once pulled by hand
     const apply = () => { rail.querySelectorAll('.fv-sc-rail-icon').forEach(node => node.remove()); built = build(); };
     // The Enhance chip's own bar (switch, versions) follows the chip wherever it stands; studio.js sets it next to the chip.
     const barOf = () => { const next = parts.enhance?.nextElementSibling; return next?.classList.contains('fv-enhance-bar') ? next : null; };
@@ -21,6 +21,7 @@ export function layoutColumns({t, controls, consoleUI, parts, fold, rail}) {
     const dress = (node, ...names) => { if (!node) return; node.classList.add(...names); dressed.push([node, names]); };
     const restore = () => {
         const bar = barOf();
+        built?.stopFit?.();
         for (const [node, names] of dressed.splice(0)) node.classList.remove(...names);
         controls.querySelector('.fv-sc-tools')?.watch?.disconnect();
         for (const tray of controls.querySelectorAll('[data-pinned]')) { delete tray.dataset.pinned; tray.open = false; } /* the console starts with its trays put away */
@@ -52,7 +53,7 @@ export function layoutColumns({t, controls, consoleUI, parts, fold, rail}) {
         const made = ivSection(name, {title: label, iconName, store: 'freevideo.studio.sections', ...options});
         made.element.classList.add('fv-sc-section'); made.body.append(...content.filter(Boolean)); return made;
     };
-    const head = el('div fv-sc-head'), headTitle = el('strong fv-sc-head-title', 'strong'); headTitle.textContent = t('Create', '生成');
+    const head = el('div fv-sc-head'), headTitle = el('strong fv-sc-head-title', 'strong'); headTitle.textContent = t('Create', '创作面板');
     head.append(headTitle, fold);
     const prompt = box.querySelector('.fvs-console-prompt');
     const tools = el('div fv-sc-tools fv-iv-prompt-bar');
@@ -94,16 +95,16 @@ export function layoutColumns({t, controls, consoleUI, parts, fold, rail}) {
     advanced.element.addEventListener('fv-iv-section', () => { if (advanced.isOpen()) setTimeout(() => advanced.element.scrollIntoView?.({block: 'start', behavior: 'smooth'}), 230); });
     scroll.append(
         // The rewrite's line stands right under the key row, by the rewrite key it is about.
-        section('prompt', t('Prompt', '描述'), 'prompt', [prompt, tools, parts.enhanceStatus, bar, mediaTray], {fixed: true, actions: [promptTools].filter(Boolean)}).element,
+        section('prompt', t('Prompt', '提示词'), 'prompt', [prompt, tools, parts.enhanceStatus, bar, mediaTray].filter(Boolean), {fixed: true, actions: [promptTools].filter(Boolean)}).element,
         section('model', t('Model', '模型'), 'model', [parts.model], {fixed: true}).element,
         section('size', t('Frame & size', '画幅与尺寸'), 'size', [parts.size], {fixed: true}).element,
         section('duration', t('Duration', '时长'), 'clock', [parts.duration], {fixed: true}).element,
         section('quality', t('Quality', '质量'), 'gen', [parts.quality, ...(parts.qualityMore || [])], {fixed: true}).element,
-        section('pass', t('Second pass', '二采'), 'split', [parts.pass], {fixed: true}).element,
+        section('pass', t('Second pass', '第二遍'), 'split', [parts.pass], {fixed: true}).element,
         advanced.element);
     // On the narrow rail every section has its own icon, in the column's order; it opens the drawer at that section.
-    const railIcons = [['prompt', 'prompt', t('Prompt', '描述')], ['model', 'model', t('Model', '模型')], ['size', 'size', t('Frame & size', '画幅与尺寸')], ['duration', 'clock', t('Duration', '时长')],
-        ['quality', 'gen', t('Quality', '质量')], ['pass', 'split', t('Second pass', '二采')], ['advanced', 'sliders', t('Advanced options', '高级选项')]];
+    const railIcons = [['prompt', 'prompt', t('Prompt', '提示词')], ['model', 'model', t('Model', '模型')], ['size', 'size', t('Frame & size', '画幅与尺寸')], ['duration', 'clock', t('Duration', '时长')],
+        ['quality', 'gen', t('Quality', '质量')], ['pass', 'split', t('Second pass', '第二遍')], ['advanced', 'sliders', t('Advanced options', '高级选项')]];
     for (const [name, iconName, label] of railIcons) {
         rail.append(railButton('fv-iv-icon-btn fv-sc-rail-icon', {iconName, name: label, onClick: () => {
             const body = controls.closest('.fv-body'); body?.studioPanels?.setPanel('left', true);
@@ -116,7 +117,67 @@ export function layoutColumns({t, controls, consoleUI, parts, fold, rail}) {
     controls.replaceChildren(head, scroll, foot, rail);
     controls.dataset.columns = 'true';
     controls.classList.add('fv-sc-col'); // the narrow rail's keys are the picture view's icon keys: its rules reach the whole column, rail included
-    return {scroll, foot, head};
+    return {scroll, foot, head, stopFit: fitPrompt(controls, scroll, foot)};
+    }
+
+    // The prompt box follows its text (panel_shell.css). Here is only what CSS cannot say: how tall it may be before Quality
+    // (in one column: the main button) would leave the screen, and the least height after it was pulled by hand.
+    function fitPrompt(controls, scroll, foot) {
+        const section = scroll.querySelector('[data-section=prompt]'), quality = scroll.querySelector('[data-section=quality]');
+        const area = section.querySelector('.fv-prompt-editor textarea'), editor = area?.closest('.fv-prompt-editor');
+        if (!area || typeof ResizeObserver !== 'function') return null;
+        const own = typeof CSS !== 'undefined' && CSS.supports?.('field-sizing', 'content');
+        let around = 0, watched = null; // around: what the editor holds beside the text box
+        // Without field-sizing the height is set from the text.
+        const follow = () => {
+            if (own || !area.getClientRects().length) return;
+            const top = area.scrollTop, column = scroll.scrollTop, body = watched?.scrollTop;
+            area.style.height = '0px';
+            area.style.height = `${area.scrollHeight + area.offsetHeight - area.clientHeight}px`;
+            area.scrollTop = top; scroll.scrollTop = column; if (watched) watched.scrollTop = body;
+        };
+        const fit = () => {
+            const body = controls.closest('.fv-body');
+            if (!body || !section.isConnected || !area.getClientRects().length) return;
+            if (watched !== body) { watched = body; sizes.observe(body); }
+            const scale = section.getBoundingClientRect().height / section.offsetHeight || 1;
+            const tall = area.offsetHeight, rect = node => node.getBoundingClientRect();
+            const room = getComputedStyle(scroll).overflowY === 'visible' // one column: the whole page scrolls
+                ? body.clientHeight - (rect(foot).bottom - rect(section).top) / scale + tall
+                : scroll.clientHeight - ((rect(quality.getClientRects().length ? quality : section).bottom - rect(scroll).top) / scale + scroll.scrollTop) + tall;
+            const most = Math.max(170, Math.floor(room));
+            section.style.setProperty('--fv-prompt-max', `${most}px`);
+            // A tall window starts the box taller, as it always has (prompt_references.css).
+            const least = window.matchMedia('(min-height:960px) and (min-width:681px)').matches ? Math.min(340, Math.round(Math.max(170, window.innerHeight * .24))) : 170;
+            section.style.setProperty('--fv-prompt-min', `${Math.min(Math.max(least, dragged), most)}px`);
+            around = editor.offsetHeight - area.offsetHeight;
+            follow();
+        };
+        // None of these changes size with the text box, so measuring never feeds itself.
+        const sizes = new ResizeObserver(fit);
+        for (const node of [foot, ...[...scroll.children].filter(node => node !== section && node.dataset.section !== 'advanced'),
+            ...[...section.querySelector('.fvs-console-prompt').parentNode.children].filter(node => !node.contains(area))]) sizes.observe(node);
+        // The resize corner writes a height on the editor: that is the new least height of the box.
+        const pulled = new MutationObserver(() => {
+            const height = parseFloat(editor.style.height);
+            if (!height) return;
+            dragged = Math.max(170, Math.round(height - around));
+            editor.style.height = ''; fit();
+        });
+        pulled.observe(editor, {attributes: true, attributeFilter: ['style']});
+        const value = Object.getOwnPropertyDescriptor(area, 'value');
+        if (!own) {
+            const base = value || Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value');
+            // Reusing a work or taking a saved prompt writes the box without an input event.
+            Object.defineProperty(area, 'value', {configurable: true, enumerable: true, get() { return base.get.call(this); }, set(next) { base.set.call(this, next); follow(); }});
+            area.addEventListener('input', follow);
+        }
+        return () => {
+            sizes.disconnect(); pulled.disconnect();
+            if (own) return;
+            area.removeEventListener('input', follow); area.style.height = '';
+            if (value) Object.defineProperty(area, 'value', value); else delete area.value;
+        };
     }
 }
 

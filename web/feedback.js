@@ -13,7 +13,6 @@ import { plainText } from './i18n.js';
 
 const ISSUE_FORM = 'https://github.com/FlashML-org/FreeVideo/issues/new';
 const DRAFT_KEY = 'freevideo.feedback-draft';
-const MAX_TEXT = 1500;
 const MAX_DIAGNOSTICS = 3000;
 const MAX_ADDRESS = 7000;
 const SHOT_WIDTH = 1600;
@@ -38,7 +37,7 @@ export function feedbackIssueParts(text, version = null, diagnostics = '', title
         if (extra) params.set('diagnostics', extra);
         return `${ISSUE_FORM}?${params}`;
     };
-    const whole = String(text || '').slice(0, MAX_TEXT);
+    const whole = String(text || '');
     let body = whole, extra = String(diagnostics || '').slice(0, MAX_DIAGNOSTICS);
     // GitHub refuses very long addresses; the summary gives way first, then the end of the text.
     while (build(body, extra).length > MAX_ADDRESS && extra) extra = extra.slice(0, Math.max(0, extra.length - 250));
@@ -71,9 +70,11 @@ async function capturePage(hide) {
             const canvas = document.createElement('canvas');
             canvas.width = Math.max(1, Math.round(width * scale)); canvas.height = Math.max(1, Math.round(height * scale));
             canvas.getContext('2d').drawImage(video, 0, 0, canvas.width, canvas.height);
-            const blob = await new Promise(done => canvas.toBlob(done, 'image/png'));
-            if (!blob) throw new Error('empty');
-            return blob;
+            // Encoded at once: toBlob waits for a moment the page is idle, which a page that draws nothing may not
+            // offer for seconds on a busy machine, so the box would stay empty that long.
+            const bytes = atob(canvas.toDataURL('image/png').split(',')[1] || '');
+            if (!bytes) throw new Error('empty');
+            return new Blob([Uint8Array.from(bytes, c => c.charCodeAt(0))], { type: 'image/png' });
         } finally { restore(); }
     } finally { for (const track of stream.getTracks()) track.stop(); }
 }
@@ -129,7 +130,7 @@ export function openFeedback(t, { open = openPage, version = productVersion,
     close.type = 'button'; close.setAttribute('aria-label', t('Close', '关闭')); close.onclick = () => closeDialog(dialog);
     head.append(el('h2', null, t('Feedback', '反馈')), close);
 
-    const field = el('textarea'); field.rows = 5; field.maxLength = MAX_TEXT;
+    const field = el('textarea'); field.rows = 5;
     field.placeholder = t('What could be better?', '哪里可以做得更好？');
     field.setAttribute('aria-label', t('Feedback', '反馈'));
     field.value = readDraft();

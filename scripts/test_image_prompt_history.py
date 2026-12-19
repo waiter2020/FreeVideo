@@ -21,7 +21,7 @@ class ImagePromptHistoryTest(unittest.TestCase):
         self.output_root.mkdir()
         folders = SimpleNamespace(get_input_directory=lambda: str(self.input_root),
                                   get_output_directory=lambda: str(self.output_root))
-        self.enterContext(patch.dict('sys.modules', folder_paths=folders))
+        self.enterContext(patch('freevideo_engine.host.folders', return_value=folders))
         self.enterContext(patch.object(private_store, 'store_root', return_value=self.root / 'private'))
         self.enterContext(patch.object(work_thumbnails, 'release'))
         self.service = service.Service(None, folders.get_input_directory, video_busy=lambda: False, folders=folders)
@@ -60,8 +60,14 @@ class ImagePromptHistoryTest(unittest.TestCase):
         self.service.finish_trash(everything=True)
         self.assertEqual(private_refs.forgotten_prompts([prompt], self.output_root), [0])
 
-    def test_history_prompt_must_be_nonempty_text_of_supported_length(self):
-        for invalid in (None, 12, '  ', 'x' * (service.PROMPT_LIMIT + 1)):
+    def test_history_prompt_length_limit_only_applies_to_cloud(self):
+        long_prompt = 'x' * (service.CLOUD_PROMPT_LIMIT + 1)
+        value = dict(prompt='valid', history_prompt=long_prompt)
+        record = self.service.work_record(value, 'generate')
+        self.assertEqual(record['prompt_hash'], private_store.name('prompt', long_prompt))
+        with self.assertRaisesRegex(ValueError, '^invalid_prompt$'):
+            self.service.work_record(dict(value, backend='xai'), 'generate')
+        for invalid in (None, 12, '  '):
             with self.subTest(invalid=type(invalid).__name__):
                 with self.assertRaisesRegex(ValueError, '^invalid_prompt$'):
                     self.service.work_record({'prompt': 'valid', 'history_prompt': invalid}, 'generate')

@@ -832,7 +832,6 @@ def status(root, machine=None, *, video_only=False):
             row['official_present'] = _official_present(root, spec['mode'], machine)
         types.append(row)
     packages = []
-    reason = setup_reason(machine)
     for package in document['packages'].values():
         spec = type_map()[package['type']]
         if spec['category'] == 'image':
@@ -841,6 +840,7 @@ def status(root, machine=None, *, video_only=False):
             usable = ready[spec['family']] and _image_package_ready(machine, package, document)
             row = _public_package(package, ready=usable)
         else:
+            reason = setup_reason(machine, spec['mode'])
             row = _public_package(package, ready=not reason and _video_ready(root, package, machine))
             if reason:
                 row['compatibility_reason'] = reason

@@ -17,7 +17,6 @@ from .long_paths import io_path
 from .model_repair import valid_name
 from .paths import data_root
 
-MAX_WORDS = 300
 CHUNK_BYTES = 1024 * 1024
 TRIGGERS_FILE = 'lora-triggers.json'
 CACHE_FILE = 'lora-fingerprints.json'
@@ -67,7 +66,8 @@ def resolve_name(name, folders=None):
     if not _valid_name(name):
         raise ValueError('Select an existing LoRA filename without path separators or ..')
     if folders is None:
-        import folder_paths as folders
+        from . import host
+        folders = host.folders()
     # Reuse the stack's library membership and safetensors validation.
     rows = resolve_loras(json.dumps([dict(name=name)]), folders.get_filename_list('loras'),
                          lambda n: folders.get_full_path_or_raise('loras', n))
@@ -116,7 +116,7 @@ def _entries(directory):
     return {key: dict(words=row['words'].strip(), source='user', name=row.get('name', ''))
             for key, row in rows.items()
             if isinstance(key, str) and _SHA256.fullmatch(key) and isinstance(row, dict)
-            and isinstance(row.get('words'), str) and 0 < len(row['words'].strip()) <= MAX_WORDS
+            and isinstance(row.get('words'), str) and row['words'].strip()
             and row.get('source') == 'user' and isinstance(row.get('name', ''), str)}
 
 
@@ -137,8 +137,6 @@ def set_trigger(name, words, *, folders=None):
     if not isinstance(words, str):
         raise ValueError('Trigger words must be a string')
     words = words.strip()
-    if len(words) > MAX_WORDS:
-        raise ValueError('Trigger words must be at most 300 characters')
     with _LOCK:
         path = resolve_name(name, folders)
         directory = settings_directory()
@@ -220,11 +218,16 @@ def _stack_rows(graph, link, seen=None):
     return rows
 
 
+# The chain's extra data key that keeps every text as written.
+AS_WRITTEN = 'freevideo_words_as_written'
+
+
 def apply_chain_triggers(record, *, folders=None):
     """Supplement a validated chain before its snapshot and block texts are saved."""
     graph = record['snapshot']['prompt']
     inputs = graph[record['node']]['inputs']
-    rows = _stack_rows(graph, inputs.get('loras'))
+    # A request that asked for its words exactly as written (the Agent's add_trigger_words: false) gets none.
+    rows = [] if (record['snapshot'].get('extra_data') or {}).get(AS_WRITTEN) is True else _stack_rows(graph, inputs.get('loras'))
     # Resolve once per chain, then supplement each independently supplied block.
     words = [get_trigger_words(row.get('name'), folders=folders) for row in rows
              if row.get('enabled', True) and row.get('strength', 1.) != 0]
@@ -232,5 +235,3 @@ def apply_chain_triggers(record, *, folders=None):
         if isinstance(item.get('text'), str):
             for phrase in words:
                 item['text'] = prepend_words(item['text'], phrase)
-    if any(len(block['inputs']['text']) > 20000 for block in record['blocks']):
-        raise ValueError('Block text including LoRA triggers must be at most 20000 characters')

@@ -9,17 +9,20 @@ import math
 
 VERSION = 'original-clean-v1'
 MAX_SECONDS = 30
+# The two uses of an audio file, as the Media and Reference widgets offer them.
+AUDIO_USES = ('reference', 'original')
 MESSAGES = {
     'audio_use_invalid': ('Set the audio to "Reference" or "Use as is".', '音频只能选“参考”或“原样使用”。'),
     'audio_original_multiple': ('Only one audio file can be set to "Use as is".', '只能有一段音频选“原样使用”。'),
     'audio_original_format': ('This format cannot be used as is. Try a WAV, FLAC or M4A file.', '这个格式不能原样使用，请换成 WAV、FLAC 或 M4A 文件。'),
     'audio_original_range': ('The selected range is outside the audio. Select it again.', '所选范围超出了这段音频，请重新选择。'),
-    'audio_original_short': ('The selected audio is too short. Select at least 2 seconds.', '所选音频太短，请至少选 2 秒。'),
+    'audio_original_short': ('The selected audio is too short. Select at least 1.7 seconds.', '所选音频太短，请至少选 1.7 秒。'),
     'audio_original_long': ('This audio is longer than 30 seconds. Generate it in the Create view, or use an audio file of 30 seconds or less.', '这段音频超过 30 秒，请到创作面板里生成，或换一段 30 秒以内的音频。'),
     'audio_original_limit': ('This audio is longer than 2 hours. Use an audio file of 2 hours or less.', '这段音频超过 2 小时，请换一段 2 小时以内的音频。'),
     'audio_original_part': ('With "Use as is", each part can be up to 30 seconds.', '用“原样使用”时，每一段最长 30 秒。'),
-    'audio_original_passes': ('Audio longer than 30 seconds used as is is made in parts, which needs "Faster second pass". Turn it on or set the audio to "Reference".', '超过 30 秒的音频选“原样使用”时会分段生成，需要“二采加速”。请打开“二采加速”，或把音频改选“参考”。'),
+    'audio_original_passes': ('Audio longer than 30 seconds used as is is made in parts, which needs "Faster second pass". Turn it on or set the audio to "Reference".', '超过 30 秒的音频选“原样使用”时会分段生成，需要“第二遍加速”。请打开“第二遍加速”，或把音频改选“参考”。'),
     'audio_original_route': ('"Use as is" is not available here yet. Set the audio to "Reference".', '这里还不能用“原样使用”的音频，请改选“参考”。'),
+    # Nothing raises this any more; kept because the language files are generated with it.
     'audio_original_backend': ('"Use as is" is not available on this computer yet.', '这台电脑上还不能用“原样使用”。'),
     'audio_original_lead': ('To continue a video with audio used as is, select audio that starts at least 1 second into the file: the first second overlaps the saved video.', '续接已保存的视频并原样使用音频时，所选音频要从文件第 1 秒之后开始：前 1 秒与已保存的视频重叠。'),
     'audio_original_slot': ('The selected audio is longer than this part. Make the part longer or select less audio.', '所选音频比这一段长，请把这一段拉长，或少选一些音频。'),
@@ -53,7 +56,7 @@ def fields(row):
     if not isinstance(row, dict):
         raise AudioUseError('audio_use_invalid')
     use = row.get('use', 'reference')
-    if use not in ('reference', 'original') or ('use' in row and row.get('kind', 'audio') != 'audio'):
+    if use not in AUDIO_USES or ('use' in row and row.get('kind', 'audio') != 'audio'):
         raise AudioUseError('audio_use_invalid')
     selected = row.get('range')
     if selected is not None:
@@ -119,15 +122,13 @@ def cli_media(args, media):
     return media
 
 
-def prepare_request(media, width, height, *, continuation=False, backend='cuda'):
+def prepare_request(media, width, height, *, continuation=False):
     row = original(media)
     if row is None:
         return None, None
     segment = row.get('segment')
     if continuation and segment is None:
         raise AudioUseError('audio_original_route')
-    if backend != 'cuda':
-        raise AudioUseError('audio_original_backend')
     info = inspect(row, max_seconds=(segment['frames'] + 23) // 24) if segment else inspect(row)
     if segment is not None:
         from .geometry import geometry

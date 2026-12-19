@@ -2,7 +2,9 @@
 // found when it loaded, so only an exit that happened afterwards is announced; a feedback message carries
 // the newest record it knows. Only numbers and fixed words arrive from the engine, never log text.
 import { translatorFor } from './i18n.js';
-let baselineAt, latest = null, watching = null;
+let baselineAt, latest = null, watching = null, latestAfterLoad = false, stopAnnounced = false;
+// An end the page needs no notice for: a normal exit, or the launcher stopping the engine itself (a restart it was asked for).
+const quiet = record => ['clean', 'stopped_by_us', 'interrupted'].includes(record?.exit_class);
 
 const clock = at => {
     const time = new Date(at * 1000);
@@ -18,8 +20,32 @@ async function load(api) {
     } catch { return undefined; }
 }
 
+/** Whether the launcher said it was stopping FreeVideo because the user asked, and FreeVideo has not been back since. */
+export const stoppedFromLauncher = () => stopAnnounced;
+export function stoppedFromLauncherText(t = translatorFor(null, false)) {
+    return t('FreeVideo was stopped from the launcher. Start it again from the launcher to continue.',
+        'FreeVideo 已在启动器中停止。请在启动器中重新启动后继续。');
+}
+// The launcher is updating or switching versions, so the engine is away on purpose: 'update', 'back' or 'forward', else ''.
+let awayFor = '';
+export const setAwayFor = kind => { awayFor = kind || ''; };
+export const awayForKind = () => awayFor;
+/** The notice for an engine that is away on purpose, in the capsule's words, or '' when it is not. */
+export function awayText(t = translatorFor(null, false), kind = awayFor) {
+    return kind === 'back' ? t('Going back, back in a moment', '正在退回，完成后自动恢复')
+        : kind === 'forward' ? t('Switching version, back in a moment', '正在切换版本，完成后自动恢复')
+        : kind ? t('Updating, back in a moment', '正在更新，完成后自动恢复') : '';
+}
+const listening = new WeakSet();
+
 /** Remember the record that exists now, once per page. */
 export function watchEngineExit(api) {
+    if (api.addEventListener && !listening.has(api)) {
+        listening.add(api);
+        api.addEventListener('freevideo_launcher_stopping', () => { stopAnnounced = true; });
+        // Back again: a later end is not this stop.
+        api.addEventListener('reconnected', () => { stopAnnounced = false; });
+    }
     watching ??= load(api).then(value => { if (value !== undefined) { baselineAt = value?.at ?? 0; if (value) latest = value; } });
     return watching;
 }
@@ -36,12 +62,19 @@ export async function newEngineExit(api) {
     if (value.at === baselineAt) return null;
     // Announced once: the next recovery says nothing unless the engine stops again.
     baselineAt = value.at;
-    return value;
+    latestAfterLoad = true;
+    return quiet(value) ? null : value;
 }
 
 /** The newest record this page has seen, for a feedback message; null when there is none. */
 export function knownEngineExit() {
     return latest;
+}
+
+/** The record for a feedback message, with `seen`: a record read after this page loaded may be this page's stop, one that was
+ * already there at load is an earlier one. Null when there is none. */
+export function engineExitForReport() {
+    return latest ? {...latest, seen: latestAfterLoad ? 'after_page_load' : 'at_page_load'} : null;
 }
 
 /** One sentence for the status line after the engine started again. The exit status stays in the report. */
@@ -76,7 +109,7 @@ export function knownLoopStalls() { return stalls; }
  * Linux kernel's out-of-memory count rose), 'ended' (the system or another program ended it), 'crashed', or 'unknown'
  * (an exit that cannot be told apart: the card says only that FreeVideo stopped unexpectedly). Null without a record. */
 export function exitCause(record) {
-    if (!record || typeof record !== 'object') return null;
+    if (!record || typeof record !== 'object' || quiet(record)) return null;
     const kind = record.exit_class;
     if (kind === 'system_commit_limit' || kind === 'system_no_memory') return 'memory';
     if (kind === 'killed_by_signal' && record.code_text === 'SIGKILL' && record.oom_kills_since_start > 0) return 'memory';

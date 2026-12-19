@@ -109,11 +109,11 @@ def page_views(description, kind='character'):
 
     The page runs the pictures one by one so each shows when it is done; the prompts stay here, so a
     card made from a description and these pictures are made from the same words."""
-    if not isinstance(description, str) or not description.strip() or len(description) > 1000:
+    if not isinstance(description, str) or not description.strip():
         raise ValueError('invalid_prompt')
     if kind not in ('character', 'setting', 'prop'):
         raise ValueError('invalid_request')
-    card = dict(name=description.strip()[:120], description=description.strip(), kind=kind)
+    card = dict(name=description.strip(), description=description.strip(), kind=kind)
     views = SETTING_VIEWS if kind == 'setting' else PROP_VIEWS if kind == 'prop' else VIEWS
     return dict(views=[dict(view=view, prompt=view_prompt(card, view), width=SIZES[view][0],
                             height=SIZES[view][1], from_front=uses_front(view)) for view in views])

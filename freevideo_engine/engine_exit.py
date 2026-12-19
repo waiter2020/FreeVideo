@@ -132,11 +132,11 @@ def oom_since(before, *, vmstat='/proc/vmstat', system_now=None):
     return None, None
 
 
-def build(code, log=None, *, now=None, system=None, oom_before=None, oom_now=None, session=None):
+def build(code, log=None, *, now=None, system=None, oom_before=None, oom_now=None, session=None, requested_stop=False):
     record = dict(at=time.time() if now is None else now, code_text=code_text(code, system))
     if session:
         record['session'] = session
-    record.update(exit_reading(code, system=system))
+    record.update(exit_reading(code, system=system, requested_stop=requested_stop))
     # The computer's memory when the exit was seen; the readings of this process are not the engine's.
     record['memory'] = {key: value for key, value in memory_sample().items() if not key.startswith('process_')}
     record['log_tail'] = log_tail(log) if log else []
@@ -155,11 +155,13 @@ def build(code, log=None, *, now=None, system=None, oom_before=None, oom_now=Non
     return record
 
 
-def record(engine, code, log=None, *, now=None, system=None, oom_before=None, session=None):
+def record(engine, code, log=None, *, now=None, system=None, oom_before=None, session=None, requested_stop=False):
     """Write the record of an exit and return it. A failed write loses the file, never the notice.
 
-    session: the launcher run that saw the exit (SESSION_ENV of the ComfyUI it starts next)."""
-    value = build(code, log, now=now, system=system, oom_before=oom_before, session=session)
+    session: the launcher run that saw the exit (SESSION_ENV of the ComfyUI it starts next).
+    requested_stop: the launcher itself stopped the engine (class stopped_by_us), so a report read later can tell that
+    apart from an end by the system or a crash."""
+    value = build(code, log, now=now, system=system, oom_before=oom_before, session=session, requested_stop=requested_stop)
     try:
         save(location(engine), value, plain_paths=False)
     except Exception:
@@ -245,8 +247,8 @@ def describe(value, zh):
     if zh:
         cause = ('，原因是电脑内存不足' if memory else '，可能是因为电脑内存不足' if maybe
                  else '，被系统或其他程序结束' if ended else '，程序自身崩溃' if crashed else '')
-        return ('FreeVideo 于 %s 意外停止%s。请点击“重新连接”重新启动；如再次停止，请导出报告，再点击“提交问题”并附上报告。' % (clock, cause))
+        return ('FreeVideo 于 %s 意外停止%s。请点击“重新连接”重新启动。把报告发给我们，我们会针对你的设备专门优化。' % (clock, cause))
     cause = (': the computer ran out of memory' if memory else ', possibly because the computer ran out of memory' if maybe
              else ': the system or another program ended it' if ended
              else ': it crashed' if crashed else '')
-    return 'FreeVideo stopped unexpectedly at %s%s. Choose "Connect again" to restart it; if it stops again, export the report and choose "Report a problem".' % (clock, cause)
+    return 'FreeVideo stopped unexpectedly at %s%s. Choose "Connect again" to restart it. Send us the report and we\'ll tune FreeVideo for your device.' % (clock, cause)

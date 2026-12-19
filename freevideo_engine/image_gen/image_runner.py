@@ -121,7 +121,7 @@ class ImageRunner:
     full_card = False
     mapped = False
 
-    def __init__(self, pack_dir, *, device='cuda', gpu_budget_bytes=None, log=None, progress=None, components=None):
+    def __init__(self, pack_dir, *, device='cuda', gpu_budget_bytes=None, log=None, progress=None, components=None, mapped=None):
         from .qwen_pipeline import QwenImageGenerator
         from .qwen_te_weights import load_text_encoder
         from .qwen_weights import load_dit, load_vae
@@ -144,7 +144,9 @@ class ImageRunner:
         # The weights are read from read-only mappings of the files, not copied into private memory,
         # on a Mac and on a Windows machine whose commit cannot hold the copies. Such a machine pins
         # nothing: the commit left after the weights is what the card's own allocations are charged to.
-        low_commit = not self.mapped and self._copies_exceed_commit()
+        # mapped=True: the caller's RAM budget cannot hold private copies (a video removal's keyframes on a
+        # small-memory machine); None decides from the system's commit as before.
+        low_commit = not self.mapped and (bool(mapped) if mapped is not None else self._copies_exceed_commit())
         mapped_files = {'mapped': True} if self.mapped or low_commit else {}
         self.low_commit = low_commit
         self.transformer = load_dit(self.weights['dit'], device=self.device if self.full_card else 'cpu',
@@ -347,8 +349,13 @@ class ImageRunner:
         return self.dit_stack.offloader.at_boundary and self.te_stack.offloader.at_boundary
 
     def stats(self):
+        plan = self.last_plan.to_dict() if self.last_plan else None
+        # The model was given only the start of the description: the page says so on the picture.
+        cut = getattr(self.generator, 'prompt_cut', None)
+        if plan is not None and cut:
+            plan['prompt_cut'] = cut
         return dict(dit=self.dit_stack.stats(), text_encoder=self.te_stack.stats(),
-                    plan=self.last_plan.to_dict() if self.last_plan else None, load_seconds=self.load_seconds,
+                    plan=plan, load_seconds=self.load_seconds,
                     low_commit_load=self.low_commit)
 
     def close(self):

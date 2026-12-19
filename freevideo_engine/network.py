@@ -26,6 +26,7 @@ from urllib.parse import quote, unquote, urlencode, urljoin, urlsplit
 from . import proxy
 from .long_paths import io_path, is_windows, path_chars, plain, plain_errors, ABSOLUTE_PATH, AUTHORIZATION, EMAIL, path_match
 from . import report_addresses
+from .log_tail import tail as log_tail
 from .system import curl_executable, curl_ca_arguments, missing_curl_message, windows
 
 
@@ -108,6 +109,10 @@ def modelscope_mapping(row, spec=None):
             row['revision'] == settings.get('encoder_revision') == encoder.get('hf_revision') and
             row.get('file') == settings.get('encoder_file')):
         return dict(encoder, family='encoder-models')
+    upscaler = settings.get('latent_upscaler_modelscope', {})
+    if (upscaler and row['repo'] == upscaler['repo'] and row['revision'] == upscaler['hf_revision'] and
+            row.get('file') == upscaler['file']):
+        return dict(upscaler, family='encoder-models')
     for prefix in ('vdn', 'edge'):
         mirror = settings.get(prefix + '_modelscope', {})
         if (mirror and row['repo'] == settings.get(prefix + '_repo', mirror['repo']) and
@@ -564,18 +569,12 @@ def route_environment(network, family, name, env=None, route=None):
     return proxy.environment(env, selected, git=family == 'git')
 
 
-# Repositories the GitHub mirror refuses (HTTP 403) under their current name and still serves under an earlier name
-# that GitHub answers with the same repository. Only the mirror's address changes; GitHub itself is asked for the
-# published address, and a Git download is still checked against its pinned commit.
-MIRROR_PATHS = {'ghfast': {'/comfy-org/comfyui.git': '/comfyanonymous/ComfyUI.git'}}
-
-
 def urls(network, family, original, env=None):
     origin = SOURCES[family]['official']
     if not original.startswith(origin + '/'):
         return [('original', original)]
     path = original[len(origin):]
-    return [(name, source_url(family, name, env) + MIRROR_PATHS.get(name, {}).get(path.lower(), path))
+    return [(name, source_url(family, name, env) + path)
             for name in ordered(network, family)]
 
 
@@ -679,6 +678,24 @@ def resolution_packages(reason):
 _ANSI_ESCAPE = re.compile(r'\x1b(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])')
 
 
+_URL_SIGN_IN = re.compile(r'(?i)\b([a-z][a-z0-9+.-]*://)[^\s/\x27\x22]+@')
+# The second branch takes the rest of a run that holds no sign-in, so no later place in it is tried again:
+# no sign-in could be found from one. Without it, a long run of "(" took the square of its length.
+_PROXY_SIGN_IN = re.compile(r'(?<![^\s\x27\x22(=,;])(?:[^\s/:@\x27\x22]+:[^\s/\x27\x22]*@(?=[A-Za-z0-9[])()'
+                            r'|[^\s/:@\x27\x22]+(?::[^\s/\x27\x22]*)?)')
+# An address's query. It may be missing, so an address without one is read once and left as it is.
+_QUERY = re.compile(r'(?i)(https?://[^\s?\x27\x22]+)(?:\?[^\s\x27\x22]+)?')
+
+
+def _proxy_sign_in_removed(value):
+    return _PROXY_SIGN_IN.sub(lambda match: match.group(0) if match.group(1) is None else '<REDACTED>@', value)
+
+
+def _redacted_words(line):
+    """A word that holds "<REDACTED>" as that alone (one pattern for it took the square of a long word)."""
+    return re.sub(r'\S+', lambda word: '<REDACTED>' if '<REDACTED>' in word.group(0) else word.group(0), line)
+
+
 def _redact(value):
     """Report-safe text: no credentials, email addresses, URL parameters, tokens or local paths."""
     if isinstance(value, bytes):
@@ -686,14 +703,14 @@ def _redact(value):
     value = _ANSI_ESCAPE.sub('', str(value)).replace('\x00', '')
     # An address keeps the path report_addresses keeps (on a repository host only FreeVideo's own
     # repositories), with no query or fragment; its user and password go below.
-    value = report_addresses.URL.sub(report_addresses.record, value)
+    value = report_addresses.sub_addresses(report_addresses.URL, report_addresses.record, value)
     # User information in any URL (https, socks5, a token alone before @), up to
     # the last @ before the host, so a password holding an @ goes as a whole.
-    value = re.sub(r'(?i)\b([a-z][a-z0-9+.-]*://)[^\s/\x27\x22]+@', r'\1<REDACTED>@', value)
+    value = report_addresses.sub_addresses(_URL_SIGN_IN, r'\1<REDACTED>@', value)
     # A proxy written without a scheme: user:password@host[:port].
-    value = re.sub(r'(?<![^\s\x27\x22(=,;])[^\s/:@\x27\x22]+:[^\s/\x27\x22]*@(?=[A-Za-z0-9[])', '<REDACTED>@', value)
+    value = _proxy_sign_in_removed(value)
     # Query strings routinely carry signed URLs and access tokens.
-    value = re.sub(r'(?i)(https?://[^\s?\x27\x22]+)\?[^\s\x27\x22]+', r'\1', value)
+    value = _QUERY.sub(r'\1', value)
     # Any authorization value, not only a token-shaped one; then an email address on its own.
     value = AUTHORIZATION.sub(r'\1\2\3<REDACTED>', value)
     value = EMAIL.sub('<REDACTED>', value)
@@ -795,7 +812,7 @@ def failure_reason(error):
     lines = [line.strip() for line in _redact(output or head).splitlines() if line.strip()]
     returncode = exit_code(error)
     # A word that held a credential or a variable's value goes as a whole.
-    lines = [re.sub(r'\S*<REDACTED>\S*', '<REDACTED>', line) for line in lines]
+    lines = [_redacted_words(line) for line in lines]
     for line in reversed(lines):
         for name, pattern in FAILURE_CLASSES:
             if re.search(pattern, line, re.I):
@@ -1363,11 +1380,13 @@ def _download(candidates, path, expected, *args, **options):
 def download_here(candidates, path, expected, progress=None, *, network=None, env=None, size=None,
              algorithm='sha256', git_blob=False, headers_for=None, stall_seconds=None, category='download',
              low_speed_limit=1024, max_seconds=None, cycles=2, slow_seconds=None, keep_partial=False,
-             validate_url=None, verify=None, fallbacks=None, patient=False):
+             validate_url=None, verify=None, fallbacks=None, patient=False, skip_unresolved=False):
     """Resume ranked sources; defaults retain rejected bytes.
 
     patient adds waiting and longer connect times to the rounds after the
     first, but only while the previous round failed for connection reasons.
+    skip_unresolved leaves a source and route whose host name did not resolve
+    for the rest of this call, and that failure earns no patient round.
 
     validate_url checks each redirect before curl can follow it; verify runs
     after the digest and before publication. fallbacks maps a source name to
@@ -1507,6 +1526,7 @@ def download_here(candidates, path, expected, progress=None, *, network=None, en
     # retries; every mirror must honor the retained prefix, with no silent reset.
     measured_rates = {}
     left_slow = set()
+    unresolved = set()
     for cycle in range(cycles):
         # Per round: a source refused the retained prefix / another was only slow,
         # stalled or interrupted (those may still finish from the same bytes).
@@ -1530,7 +1550,7 @@ def download_here(candidates, path, expected, progress=None, *, network=None, en
         if cycle and measured_rates:
             candidates.sort(key=lambda row: -measured_rates.get((row[0], row[2]), 0))
         for candidate_index, (name, original_url, route, extra_headers) in enumerate(candidates):
-            if name in failed_sources:
+            if name in failed_sources or (name, route) in unresolved:
                 continue
             url, redirects, restart = original_url, 0, 0
             # Redirects are individual curl requests when a caller supplies a
@@ -1764,6 +1784,9 @@ def download_here(candidates, path, expected, progress=None, *, network=None, en
                 interrupted = process.returncode not in (0, 22, 33, 63) and current_size > offset
                 transient = (stalled or interrupted or process.returncode in (5, 6, 7, 18, 28, 35, 52, 55, 56, 92, 95)
                              or status in ('429', '500', '502', '503', '504'))
+                if skip_unresolved and process.returncode == 6 and not interrupted:
+                    unresolved.add((name, route))
+                    transient = False
                 retryable = retryable or transient or slow or faster is not None
                 if model and transient and restart < 2 and candidate_index + 1 == len(candidates) and process.returncode not in (5, 7):
                     retry_wait(network, restart, category=category, source=name, file=path.name,
@@ -2355,11 +2378,6 @@ def clone(target, url, commit, *, sparse=None, partial=False, run=None, network=
             head, dirty = repository_state(target, git, env)
         except (subprocess.CalledProcessError, OSError):
             head, dirty = None, ''  # Git cannot read it as a repository of its own.
-        if head == commit and dirty and all(line[:2] == ' D' for line in dirty.splitlines()):
-            # Files deleted after installation: the same commit's objects are still local, nothing is downloaded.
-            from . import encoder_source
-            if encoder_source.managed(target, env) and encoder_source.restore(target, encoder_source.deleted(target, env), env):
-                head, dirty = repository_state(target, git, env)
         if head == commit and not dirty:
             return target
         if target.parent.name == 'vendor' and git_settings_out_of_reach(target):
@@ -2382,7 +2400,7 @@ def clone(target, url, commit, *, sparse=None, partial=False, run=None, network=
             return run(label, command, env=env)
         result = subprocess_output.run_external(list(map(str, command)), env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **hidden_console())
         if result.returncode:
-            failure = RuntimeError(result.stdout[-2500:])
+            failure = RuntimeError(log_tail(result.stdout, 2500))
             failure.returncode = result.returncode
             raise failure
     io_path(target.parent).mkdir(parents=True, exist_ok=True)

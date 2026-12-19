@@ -14,12 +14,12 @@ import { localized, pageLang, promptText } from './i18n_tables.js';
 const COPY = {
     zh: {book: '教程', chapters: '章节', examples: '示例', contents: '目录', close: '关闭', search: '搜索教程', steps: '步骤', limits: '注意',
         follow: '跟着做', tryIt: '试一试', walk: '演示', goto: '带我去', prev: '上一篇', next: '下一篇', read: '已看过', none: '没有找到',
-        noneHint: '换个词，或看“出错了怎么办”。', start: '新手指引', startLine: '三步认识界面', again: '再看一遍', featured: '精选', getStarted: '开始使用',
+        noneHint: '换个词，或查看“出错时如何处理”。', start: '新手指引', startLine: '三步认识界面', again: '再看一遍', featured: '精选', getStarted: '开始使用',
         back: '示例', feature: '功能示例', fills: '提示词、素材和参数会一起填好', prompt: '提示词', newBadge: '新', play: '播放示例', playSound: '播放声音',
         stepOf: '第 {step} / {total} 步', done: '全部完成', doneNext: '已完成。下一篇：', stepDone: '这步做好了', stepBack: '上一步', expand: '展开教程',
         noView: '无法打开剪辑视图，请点顶部的“剪辑视图”。', noTarget: '当前界面中找不到这一项，请按上面的步骤操作。', noHidden: '时间线上尚无带声音的片段，请先导入或生成一段。',
         showcaseLine: '用白模定动作和镜头，生成写实视频。',
-        tips: {close: '收起教程，回到刚才的界面', chapters: '按步骤学每个功能', examples: '看成品，一键填入示例', toc: '看全部章节', chapter: '打开这一章',
+        tips: {close: '收起教程，回到刚才的界面', chapters: '按步骤学每个功能', examples: '查看成品，可一键填入', toc: '看全部章节', chapter: '打开这一章',
             follow: '教程收成小卡片，边看边操作', tryIt: '把示例的描述和素材填进去', walk: '在真实界面上一步步走一遍', goto: '收起教程，标出界面上的位置',
             again: '在当前界面重放三步指引', search: '按标题、说明和步骤找', prev: '打开上一篇', next: '打开下一篇', example: '看这个示例', back: '回到全部示例',
             read: '打开讲这个功能的那一章', getStarted: '在 AI 全自动里填好这个示例', expand: '回到教程这一章', followClose: '收起，不影响当前操作',
@@ -31,7 +31,7 @@ const COPY = {
         newBadge: 'New', play: 'Play example', playSound: 'Play with sound',
         stepOf: 'Step {step} of {total}', done: 'All done', doneNext: 'Done. Next: ', stepDone: 'Done this step', stepBack: 'Back', expand: 'Open the tutorial',
         noView: 'Could not open the Edit view. Choose "Edit" at the top.', noTarget: 'This item is not available here. Follow the steps above.', noHidden: 'The timeline has no clip with sound yet. Import or generate one first.',
-        showcaseLine: 'A whitebox sets the motion and camera; the video comes out real.',
+        showcaseLine: 'A white model sets the motion and camera; the video comes out real.',
         tips: {close: 'Close and go back to where you were', chapters: 'Learn each feature step by step', examples: 'See results; fill one in', toc: 'See every chapter', chapter: 'Open this chapter',
             follow: 'Keep the steps beside your work', tryIt: 'Fill in this example to generate', walk: 'Step through it on the real screen', goto: 'Fold the book and mark the control',
             again: 'Replay the three steps here', search: 'Find by title, summary and steps', prev: 'Open the previous chapter', next: 'Open the next chapter', example: 'See this example', back: 'Back to all examples',
@@ -392,7 +392,7 @@ export function openTutorialBook({chapter = TUTORIAL_CHAPTERS[0].id, tab = 'chap
             acts.append(g);
         }
         const chapter = CARD_CHAPTER[card.id];
-        if (chapter && chapterOf(chapter)) { const r = button('fv-book-btn', t('Read the tutorial', '看教程'), [t('Read the tutorial', '看教程'), text.tips.read]); r.onclick = () => go({tab: 'chapters', chapter, example: null}); acts.append(r); }
+        if (chapter && chapterOf(chapter)) { const r = button('fv-book-btn', t('Read the tutorial', '查看教程'), [t('Read the tutorial', '查看教程'), text.tips.read]); r.onclick = () => go({tab: 'chapters', chapter, example: null}); acts.append(r); }
         strip.append(acts, el('span', 'fv-book-hint', text.fills));
         box.append(back, eyebrow, h1, el('p', 'fv-book-sum', L(card.line)), pairBig, strip);
         page.replaceChildren(holdShortWordsIn(box));

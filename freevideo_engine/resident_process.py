@@ -60,6 +60,32 @@ class StartStopped(RuntimeError):
     """The caller asked to stop while the worker was still starting; it was stopped and nothing ran on it."""
 
 
+class MissingCapability(RuntimeError):
+    """The running worker is from before the requested operation. Nothing was sent to it."""
+
+
+class WorkerStillRunning(RuntimeError):
+    """The old worker was told to stop and is still there, so no other GPU work may start beside it."""
+    worker_stop_confirmed = False
+
+
+# How long to wait for a worker that was told to stop. Ending a process that holds a large CUDA context can take
+# far longer than a few seconds on Windows; a worker that leaves sooner ends the wait at once.
+EXIT_WAIT = 60.
+
+
+def _exited(pid, created, seconds=EXIT_WAIT):
+    deadline = time.monotonic() + seconds
+    while alive(pid, created) and time.monotonic() < deadline:
+        time.sleep(.025)
+    return not alive(pid, created)
+
+
+def _still_running(why):
+    return WorkerStillRunning('The previous FreeVideo background process did not close (%s); '
+                              'refusing concurrent GPU work' % why)
+
+
 def send(connection, value):
     connection.send_bytes(json.dumps(value, allow_nan=False).encode('utf-8'))
 
@@ -126,7 +152,12 @@ def connect(path):
         raise SessionRestarted('The previous resident worker has stopped; resume in a fresh worker')
     if ready.get('idle') is False:
         raise SessionBusy('Resident engine is executing another request')
-    connection = Client(record['address'], family=record['family'], authkey=bytes.fromhex(record['key']))
+    try:
+        connection = Client(record['address'], family=record['family'], authkey=bytes.fromhex(record['key']))
+    except (FileNotFoundError, ConnectionRefusedError) as error:
+        # The pipe closes before the process has left: this names the worker that is exiting.
+        error.resident_worker = (ready['pid'], ready['created'])
+        raise
     hello = receive(connection, 5.)
     if (hello['pid'] != ready['pid'] or hello['created'] != ready['created'] or
             not alive(hello['pid'], hello['created'])):
@@ -150,7 +181,7 @@ def status(environment=None):
         return None
 
 
-def credit(hardware, environment=None, *, reuse_encoder=False):
+def credit(hardware, environment=None, *, reuse_encoder=False, keep_worker=False):
     """Plan whole-worker budgets using only authenticated idle allocations."""
     state = status(environment)
     if not state or not hardware.gpu_uuid or state.get('gpu_uuid') != hardware.gpu_uuid or not state.get('idle'):
@@ -162,7 +193,7 @@ def credit(hardware, environment=None, *, reuse_encoder=False):
     # Nominal or explicit user capacities still cap choose(). Active allocations
     # from ComfyUI or unrelated applications are never included in this credit.
     available = min(hardware.ram_total, hardware.ram_available + ram)
-    owned_encoding_ram = 0
+    owned_encoding_ram = owned_idle_ram = 0
     memory = state.get('memory') or {}
     if hardware.system == 'Windows':
         # Windows global availability excludes our resident mapped weights.
@@ -197,13 +228,35 @@ def credit(hardware, environment=None, *, reuse_encoder=False):
                     memory['system_physical_available_bytes'] + memory['reclaimable_mapped_bytes'] + owned_encoding_ram)
         else:
             available = hardware.ram_available  # Unknown commit/mapped accounting earns no RAM credit.
+    else:
+        # The RAM guard charges the request with this worker's whole working set, the part it held while idle
+        # included, and that part is already missing from available RAM: counted twice, a second request in
+        # the same session planned about 2.4 GiB less than the first (fewer pinned layers, a streamed decoder)
+        # and a session restart gave it back. Credit the idle working set once; pinned model storage that it
+        # may contain is not added again.
+        own = state.get('idle_working_ram_bytes')
+        if type(own) is int and own > ram:
+            owned_idle_ram = own
+            available = min(hardware.ram_total, hardware.ram_available + own)
+    base = state.get('process_rss_bytes')
+    if keep_worker and hardware.system == 'Linux' and type(base) is int and base > 0:
+        # The emptied worker stays and runs the video itself: the anonymous memory its process holds is the video's own,
+        # not new load. A restarted worker would be planned from a reading without it (file pages are free memory already).
+        # The idle working set credited above is this same memory: only what the process holds beyond it is added.
+        available = min(hardware.ram_total, available + max(0, base - owned_idle_ram))
     state = dict(state, ram_accounting=dict(raw_available_bytes=hardware.ram_available,
         credited_available_bytes=available, pinned_model_bytes=ram,
-        reused_encoder_working_bytes=owned_encoding_ram,
+        reused_encoder_working_bytes=owned_encoding_ram, idle_working_bytes=owned_idle_ram,
         scope=('Windows whole-worker encoding allowance: effective physical/commit headroom plus '
                'already resident private working set, counted once; no new system capacity'
                if owned_encoding_ram else
                'Windows worker effective physical availability bounded by commit; Linux available RAM plus owned pins')))
+    if keep_worker and hardware.system == 'Linux':
+        # What the stayed process still has allocated is not returned as an exit would return it; only its cached,
+        # unallocated reserve is room. Without the figure nothing of the reserve is counted. Its CUDA context stays
+        # too, so the plan gets no more card than the process can still allocate.
+        allocated = state.get('allocated_gpu_bytes')
+        gpu = max(0, gpu - allocated) if type(allocated) is int and allocated >= 0 else 0
     gpu_available = min(hardware.vram_total, hardware.vram_free + gpu)
     capacity = state.get('gpu_capacity')
     if hardware.system == 'Windows' and isinstance(capacity, dict):
@@ -220,7 +273,15 @@ class RemoteProcess:
         import psutil
         if operation not in ('run', 'release', 'trim'):
             raise ValueError('Invalid resident operation')
-        self.connection, hello = connect(endpoint)
+        try:
+            self.connection, hello = connect(endpoint)
+        except (FileNotFoundError, ConnectionRefusedError) as error:
+            worker = getattr(error, 'resident_worker', None)
+            if worker is None:
+                raise
+            if not _exited(*worker):
+                raise _still_running('it no longer accepts requests: %s' % error) from error
+            raise SessionRestarted('The previous resident worker has stopped; resume in a fresh worker') from error
         self.pid, self.created = hello['pid'], hello['created']
         self.returncode = None
         self.settled = False
@@ -234,16 +295,14 @@ class RemoteProcess:
                 receive(self.connection, 5.)
             finally:
                 self.connection.close()
-            raise RuntimeError('Resident worker does not support the requested idle preparation; restart the app')
+            raise MissingCapability('Resident worker does not support the requested idle preparation; restart the app')
         selected = environment.get('PYTORCH_ALLOC_CONF', environment.get('PYTORCH_CUDA_ALLOC_CONF', ''))
         if hello.get('allocator_config') is not None and hello['allocator_config'] != selected:
             self.kill()
-            deadline = time.monotonic()+5.
-            while alive(self.pid, self.created) and time.monotonic() < deadline:
-                time.sleep(.025)
+            exited = _exited(self.pid, self.created)
             self.connection.close()
-            if alive(self.pid, self.created):
-                raise RuntimeError('Could not stop the old resident allocator; refusing concurrent GPU work')
+            if not exited:
+                raise _still_running('its memory settings differ from this request')
             raise SessionRestarted('Allocator settings changed; cleared idle cache and started a fresh worker')
         try:
             send(self.connection, dict(command=operation, argv=list(command), environment=dict(environment),
@@ -262,6 +321,7 @@ class RemoteProcess:
             # or executing work which the controller cannot monitor/cancel.
             try:
                 self.stop_request(grace=.25)
+                error.worker_stopped = True
             except BaseException as cleanup:
                 error.worker_stop_confirmed = False
                 error.worker_stop_error = repr(cleanup)
@@ -333,20 +393,19 @@ class RemoteProcess:
             time.sleep(.025)
         if alive(self.pid, self.created):
             self.kill()
-            deadline = time.monotonic()+5.
-            while alive(self.pid, self.created) and time.monotonic() < deadline:
-                time.sleep(.025)
+            _exited(self.pid, self.created)
         if alive(self.pid, self.created):
-            raise subprocess.TimeoutExpired(self.args, grace+5)
+            raise subprocess.TimeoutExpired(self.args, grace+EXIT_WAIT)
         self.poll()
         self.connection.close()
 
 
-def release_idle_cache(environment, descriptor, keep=()):
+def release_idle_cache(environment, descriptor, keep=(), trim=False):
     """Release only our authenticated idle process, under the runtime lease.
 
     With ``keep`` (model roles such as ``'encoder'``) the process stays and gives back every other
-    cached model, so a picture request can take the card's memory without losing the text encoder.
+    cached model, so a picture request can take the card's memory without losing the text encoder. With ``trim``
+    alone the process stays and gives back every cached model.
 
     Used once when cached models prevent admitting the next stage. Exiting the
     process releases encoder mappings, CUDA allocations and WDDM commit together.
@@ -354,18 +413,29 @@ def release_idle_cache(environment, descriptor, keep=()):
     """
     endpoint = environment[ENV]
     log = Path(endpoint).with_name('release-%d.log' % time.time_ns())
-    if keep:
+    if keep or trim:
         keep = sorted(set(keep))
-        worker = RemoteProcess(endpoint, ['trim-idle-cache', '--keep', *keep], environment,
-            descriptor, log, required_capabilities=('idle-cache-trim',), operation='trim')
+        try:
+            worker = RemoteProcess(endpoint, ['trim-idle-cache', '--keep', *keep], environment,
+                descriptor, log, required_capabilities=('idle-cache-trim',), operation='trim')
+        except RuntimeError as error:
+            if not getattr(error, 'worker_stopped', False):
+                raise
+            raise SessionRestarted('The idle worker was stopped after: %s' % error) from error
         try:
             code = worker.wait(timeout=30.)
             if code:
+                # A trim only fails by losing the worker.
+                if not worker.settled:
+                    _stop_idle(worker, 'trim ended with exit %s' % code)
+                    raise SessionRestarted('The idle worker stopped while trimming its cache')
                 raise RuntimeError('Idle cache trim failed with exit %s' % code)
             return dict(released=False, kept=keep, pid=worker.pid)
-        except BaseException:
+        except (SessionRestarted, WorkerStillRunning):
+            raise
+        except BaseException as error:
             if not worker.settled:
-                worker.stop_request(grace=1.)
+                _stop_idle(worker, error)
             raise
         finally:
             worker.connection.close()
@@ -375,25 +445,32 @@ def release_idle_cache(environment, descriptor, keep=()):
         code = worker.wait(timeout=5.)
         if code:
             raise RuntimeError('Idle cache release failed with exit %s' % code)
-        deadline = time.monotonic()+5.
-        while alive(worker.pid, worker.created) and time.monotonic() < deadline:
-            time.sleep(.025)
-        if alive(worker.pid, worker.created):
+        if not _exited(worker.pid, worker.created, 5.):
             worker.kill()
-            deadline = time.monotonic()+3.
-            while alive(worker.pid, worker.created) and time.monotonic() < deadline:
-                time.sleep(.025)
-        if alive(worker.pid, worker.created):
-            raise RuntimeError('Idle worker has not exited; memory release is not confirmed')
+            if not _exited(worker.pid, worker.created):
+                raise _still_running('it was asked to release its memory')
         return dict(released=True, pid=worker.pid, reason='Release idle models before replanning; saved conditioning retained')
-    except BaseException:
+    except WorkerStillRunning:
+        raise
+    except BaseException as error:
         # The release was accepted under our lease. Do not leave a half-stopped
         # process or assume its memory is available after an IPC timeout.
         if alive(worker.pid, worker.created):
-            worker.stop_request(grace=1.) if not worker.settled else worker.kill()
+            if worker.settled:
+                worker.kill()
+            else:
+                _stop_idle(worker, error)
         raise
     finally:
         worker.connection.close()
+
+
+def _stop_idle(worker, why):
+    """Stop a worker whose release or trim went wrong; one that stays is the error to report."""
+    try:
+        worker.stop_request(grace=1.)
+    except subprocess.TimeoutExpired as error:
+        raise _still_running(why) from error
 
 
 class SessionOwner:
@@ -473,6 +550,12 @@ class SessionOwner:
                 logging.info('[FreeVideo] Preloaded video model released before any video: %s',
                              str(row.get('reason') or '')[:200])
         return new
+
+    def peek_decisions(self):
+        """The keep or release decisions since the previous request, read without taking them and without the lock: the
+        list is only ever replaced whole, never changed in place, so this sees one whole list even while start() holds
+        the lock for the seconds a worker takes to start (a request's first progress message reads it)."""
+        return list(self.decisions)
 
     def take_decisions(self):
         """Keep or release decisions since the previous request, for its report."""
@@ -652,7 +735,8 @@ class SessionOwner:
             signature.update(file.read_bytes())
         compiler = tuple(environment.get(key) for key in COMPILER_ENVIRONMENT_KEYS)
         identity = (str(source), str(python), signature.hexdigest(), environment.get('CUDA_VISIBLE_DEVICES'), compiler)
-        if self.process is not None and self.process.poll() is None and self.identity == identity:
+        if (self.process is not None and self.process.poll() is None and self.identity == identity
+                and not self.worker_gone()):
             return str(self.endpoint)
         self.close()
         directory = Path(root)/'sessions'/('interactive-' + secrets.token_hex(8))
@@ -691,6 +775,14 @@ class SessionOwner:
             time.sleep(.05)
         self.close()
         raise TimeoutError('Resident worker startup timed out')
+
+    def worker_gone(self):
+        """The worker has exited although the process that supervises it has not been collected yet."""
+        try:
+            ready = json.loads(self.endpoint.with_name('ready.json').read_text(encoding='utf-8'))
+            return not alive(ready['pid'], ready['created'])
+        except (OSError, ValueError, KeyError):
+            return False
 
     def stop_prewarm(self):
         receipt = {}
@@ -957,3 +1049,15 @@ def serve(endpoint, runner, snapshot, trim=None):
                         return
     finally:
         done.set()
+
+
+# Read by the page's own process (video warm-up, the image service), which has no torch: so it lives here, not in
+# image_gen/h3_pipeline (which imports torch at its top).
+def placed_encoder_bytes(endpoint, identity=None):
+    """Card bytes of the text encoder in the resident worker at ``endpoint``; 0 when it holds none there or cannot say."""
+    held = status({ENV: endpoint})
+    try:
+        return sum(int(row.get('gpu_bytes') or 0) for row in held.get('models') or []
+                   if row.get('role') == 'encoder' and (identity is None or row.get('identity') == identity))
+    except (AttributeError, TypeError, ValueError):
+        return 0

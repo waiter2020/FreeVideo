@@ -59,7 +59,9 @@ class ImageComponentRuntimeTests(unittest.TestCase):
 
             return SimpleNamespace(generate=generate, close=lambda: events.append(('close', roles)), stats=dict)
 
-        events, picture, mask = [], object(), SimpleNamespace(load=lambda: None)
+        events, picture, mask = [], SimpleNamespace(size=(256, 320)), SimpleNamespace(load=lambda: None)
+        fitted = object()
+        region = SimpleNamespace(fit_mask=Mock(return_value=fitted))
         selections = iter((stock, selected, selected, changed))
         inbox = SimpleNamespace(closed=Event(), cancel=Event(), mutex=Lock())
         output = io.StringIO()
@@ -71,6 +73,7 @@ class ImageComponentRuntimeTests(unittest.TestCase):
               patch.object(worker, 'load_references', side_effect=lambda _, paths, **opts: [picture] if paths else []),
               patch.object(worker, 'drop', side_effect=lambda runner: runner.close()),
               patch.object(worker, 'release_memory'),
+              patch('freevideo_engine.image_gen.region_edit', region, create=True),
               patch.object(worker, 'attention_report', return_value={}),
               patch.object(worker, 'idle_wait', return_value=(1, None)),
               patch.dict('sys.modules', {'PIL': SimpleNamespace(Image=SimpleNamespace(open=lambda _: nullcontext(mask)))})):
@@ -78,8 +81,9 @@ class ImageComponentRuntimeTests(unittest.TestCase):
 
         self.assertEqual([row[1] for row in events if row[0] == 'load'], [
             ('a-dit', 'b-text', 'c-vae'), ('a-dit', 'd-text', 'c-vae'), ('a-dit', 'd-text', 'e-vae')])
+        region.fit_mask.assert_called_once_with(mask, picture.size)
         self.assertEqual([row[2:] for row in events if row[0] == 'generate'],
-                         [([], None), ([picture], None), ([picture], mask), ([picture], None)])
+                         [([], None), ([picture], None), ([picture], fitted), ([picture], None)])
         rows = [json.loads(line) for line in output.getvalue().splitlines()]
         self.assertEqual([row['phase'] for row in rows], ['model', 'result'] * 4)
         self.assertEqual(rows[4]['components'], component_facts(selected))

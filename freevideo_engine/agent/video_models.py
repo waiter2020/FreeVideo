@@ -38,7 +38,8 @@ def _native_available(port):
 
 
 def _vdn(machine):
-    return _ready(dict(id=VDN, kind='video', backend=VDN, label='FreeVideo', limits=dict(max_seconds=60)),
+    from ..chain_plan import MAX_SECONDS
+    return _ready(dict(id=VDN, kind='video', backend=VDN, label='FreeVideo', limits=dict(max_seconds=MAX_SECONDS)),
                   lambda: dict(revision=_vdn_revision(machine)))
 
 
@@ -116,16 +117,20 @@ def _pi_limit(port, spec, mode):
 
 def _sampling(row, spec, original, canvas, port, *, editor):
     backend = row['backend']
+    if spec.get('fast_mode') and row.get('fast_mode') != spec['fast_mode']:
+        raise ValueError('The Fast quality level uses a two-step pi-H3 model. Omit quality to use another model.')
     if backend == VDN:
         return {}
     if editor or spec.get('refine_from'):
         raise ValueError('This model supports a new independent clip. Choose FreeVideo for editor jobs or finishing a preview.')
-    if 'quality' in original:
+    if 'quality' in original and not spec.get('fast_mode'):
         raise ValueError('Quality levels apply to FreeVideo. Omit quality to use the selected model settings.')
 
     sampling = original.get('sampling') or {}
     if sampling.get('two_pass') or 'refine_steps' in sampling:
         raise ValueError('This model generates in one pass. Remove two-pass and refinement settings.')
+    if sampling.get('step_cache', 'none') != 'none' or sampling.get('upscale_factor', 2) != 2:
+        raise ValueError('Choose FreeVideo to use a step cache or a different upscale factor.')
     if backend == PI:
         from ..chain_plan import SINGLE_SECONDS
         mode = row['fast_mode']
@@ -151,6 +156,11 @@ def _sampling(row, spec, original, canvas, port, *, editor):
         _preflight_media(row['variant'], inputs, graph)
     if canvas['frames'] > limit:
         raise ValueError('This model cannot render the requested size and length as one clip. Shorten it or choose FreeVideo.')
+    if 'block_seconds' in spec:
+        from ..chain_plan import plan
+        from .spec import plan_options
+        if not plan(spec['seconds'], max_frames=limit, **plan_options(spec))['single']:
+            raise ValueError('This model generates one clip. Remove block_seconds or choose FreeVideo.')
     return dict(quality='custom', two_pass=False, base_steps=steps, refine_steps=refine,
                 upscale_factor=2, step_cache=None, sampling_note=None, single_max_frames=limit)
 

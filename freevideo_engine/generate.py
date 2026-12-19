@@ -106,6 +106,11 @@ def child(command, env, descriptor, log, *, ram_budget_bytes=None, gpu=None, on_
             process = processes.popen(command, env=env, stdout=stream, stderr=subprocess.STDOUT,
                                        pass_fds=(descriptor,), start_new_session=True)
         pending_error = None
+        try:
+            from .engine_exit import oom_baseline
+            oom_before = oom_baseline(process.pid)
+        except Exception:
+            oom_before = None
         receipt = FailureReceipt(command)
         failed_since = None
         try:
@@ -160,7 +165,15 @@ def child(command, env, descriptor, log, *, ram_budget_bytes=None, gpu=None, on_
             code = process.returncode
             if code:
                 telemetry['worker_exit'] = dict(exit_reading(code), memory=memory_sample())
-                raise WorkerExit(code, log)
+                kills = None
+                try:
+                    from .engine_exit import oom_since
+                    kills, scope = oom_since(oom_before)
+                    if kills is not None:
+                        telemetry['worker_exit'].update(oom_kills_since_start=kills, oom_scope=scope)
+                except Exception:
+                    pass
+                raise WorkerExit(code, log, oom_kills=kills)
         except BaseException as error:
             pending_error = error
             try:
@@ -198,7 +211,7 @@ def main():
 
 
 def suggest_alternatives(error, hardware, options):
-    """Name smaller requests this GPU can run now, when only VRAM refused this one.
+    """Name smaller requests this GPU can run now, or the free VRAM this one needs, when only VRAM refused it.
 
     A request with a new prompt is first planned for its text encoder, which
     already applies the video stage's VRAM floor, so that is where most
@@ -206,15 +219,26 @@ def suggest_alternatives(error, hardware, options):
     """
     if error.details.get('insufficient') != ['gpu'] or not options.get('canvas'):
         return
-    from .policy import describe_alternatives, feasible_alternatives
+    from .policy import describe_alternatives, describe_free_vram, feasible_alternatives, free_vram_needed
     try:
         rows = feasible_alternatives(hardware, options['canvas'],
                                      **{key: value for key, value in options.items() if key not in ('canvas', 'stage')})
     except Exception:  # A suggestion is advisory; the refusal stands as planned.
-        return
+        rows = []
     if rows:
         error.details['alternatives'] = rows
         error.args = (str(error) + '\n' + describe_alternatives(rows),)
+    # A reserve the user set, which alone keeps the request out, has its own line in the refusal.
+    if 'gpu_budget_with_automatic_reserve_bytes' in error.details:
+        return
+    try:
+        needed = free_vram_needed(hardware, **options)
+        line = needed and describe_free_vram(hardware, needed)
+    except Exception:
+        return
+    if line:
+        error.details['gpu_free_needed_bytes'] = needed
+        error.args = (str(error) + '\n' + line,)
 
 
 def low_memory_mode(engine):
@@ -264,13 +288,16 @@ def automatic_profile(args, canvas, *, stage, evidence, descriptor=None, environ
     from .resident_process import credit, release_idle_cache, ENV, SessionRestarted
     environment = os.environ if environment is None else environment
     released = None
-    for attempt in range(2):
+    # A kept worker is first emptied and stays (Linux); the next pass measures again and only a worker that is still
+    # in the way is stopped, as before. A pass for each: the first after nothing, one after the trim, one after the exit.
+    trimmed = False
+    for attempt in range(3):
         raw = detect()
         if released is not None:
             released_row, expected_free = released
             raw, released_row['recovery']['gpu_return'] = await_released_gpu(raw, expected_free, detect)
         encoding_stage = stage == 'before-encoding' and bool(getattr(args, 'prompt_file', None))
-        hardware, state = credit(raw, environment, reuse_encoder=encoding_stage)
+        hardware, state = credit(raw, environment, reuse_encoder=encoding_stage, keep_worker=trimmed)
         row = dict(stage=stage, raw=raw.to_dict(), adjusted=hardware.to_dict(), idle_cache=state)
         from .system import system_memory
         try:
@@ -322,10 +349,14 @@ def automatic_profile(args, canvas, *, stage, evidence, descriptor=None, environ
                 if (details['insufficient'] != ['gpu'] or details.get('gpu_requirement') != 'estimated_working_set'
                         or not cache_cannot_resolve):
                     raise
+                budget = details['gpu_available_bytes'] - details['gpu_reserve_bytes']
+                gap = (details['gpu_minimum_bytes'] - budget) / budget if budget > 0 else float('inf')
                 selected = choose(hardware, **options, allow_capacity_trial=True)
-                row.update(capacity_trial=True, resource_error=details)
+                row.update(capacity_trial=True, capacity_gap=gap, resource_error=details)
             row['status'] = 'admitted'
             profile = selected.legacy_profile()
+            if row.get('capacity_trial') and row.get('capacity_gap') is not None:
+                profile.setdefault('policy', {})['capacity_gap'] = round(row['capacity_gap'], 3)
             if 'steps' in canvas:
                 profile['engine']['steps'] = canvas['steps']
                 profile['policy']['engine']['steps'] = canvas['steps']
@@ -397,16 +428,23 @@ def automatic_profile(args, canvas, *, stage, evidence, descriptor=None, environ
                 encoder = sum(m.get('gpu_bytes', 0) for m in models
                               if m.get('role') == 'encoder' and type(m.get('gpu_bytes')) is int)
                 bank_only = encoder < 256 * 2**20 and allocated - owned < 256 * 2**20
+                held = allocated - owned
             else:
                 bank_only = False
+                held = 0
             gpu_starved = (type(idle_gpu) is int and idle_gpu >= 256 * 2**20
                            and engine.get('resident_blocks', 0) == 0 and not bank_only)
             working_set_short = type(used) is int and used >= 0 and used + 2*2**30 > row['budget_bytes']['ram']
-            reclaim = (stage == 'after-encoding' and not attempt and encoder_idle and environment.get(ENV)
-                       and (working_set_short or mapped_commit_pressure or retention_starved or gpu_starved))
+            # An emptied worker that stays holds nothing the bank accounts for; if card memory is still allocated, only
+            # an exit is sure to return it, so the trim was not enough.
+            still_held = trimmed and held >= 256 * 2**20
+            reclaim = (stage == 'after-encoding' and environment.get(ENV)
+                       and (still_held or (not attempt and encoder_idle
+                            and (working_set_short or mapped_commit_pressure or retention_starved or gpu_starved))))
             if not reclaim:
                 return hardware, state, profile
-            reason = ('Idle encoder working set leaves insufficient model-loading room' if working_set_short
+            reason = ('Emptied worker still holds GPU memory the model bank does not account for' if still_held
+                      else 'Idle encoder working set leaves insufficient model-loading room' if working_set_short
                       else 'Idle encoder mapping leaves insufficient Windows Commit headroom' if mapped_commit_pressure
                       else 'Idle encoder GPU memory leaves the transformer no spare VRAM' if gpu_starved
                       else 'Idle encoder memory leaves the transformer rereading every weight from disk')
@@ -427,18 +465,24 @@ def automatic_profile(args, canvas, *, stage, evidence, descriptor=None, environ
             error.resource_planning = evidence
             impossible_capacity = any(error.details[name+'_capacity_bytes'] - error.details[name+'_reserve_bytes']
                                       < error.details[name+'_minimum_bytes'] for name in error.details['insufficient'])
-            if attempt or impossible_capacity or not state or not environment.get(ENV):
+            if (attempt and not trimmed) or impossible_capacity or not state or not environment.get(ENV):
                 suggest_alternatives(error, hardware, options)
                 raise
-        print(json.dumps(dict(event='release_idle_cache', stage=stage,
+        keep_worker = hardware.system == 'Linux' and not trimmed
+        print(json.dumps(dict(event='release_idle_cache', stage=stage, trim=keep_worker,
             reason='Cached models prevent next-stage loading; releasing them and measuring again',
             resources=row.get('resource_error', row.get('budget_bytes')))), flush=True)
         lease_scope = runtime_lock() if descriptor is None else nullcontext(descriptor)
         with lease_scope as lease:
             try:
-                row['recovery'] = release_idle_cache(environment, lease)
+                row['recovery'] = release_idle_cache(environment, lease, trim=keep_worker)
             except SessionRestarted:
                 row['recovery'] = dict(released=True, reason='Old worker already confirmed stopped')
+        if row['recovery'].get('released') is False and keep_worker:
+            # Emptied, not stopped: the worker keeps its process and CUDA context, which the video shares.
+            trimmed = True
+            continue
+        trimmed = False
         idle_gpu = (state or {}).get('reclaimable_gpu_bytes')
         if type(idle_gpu) is int and idle_gpu > 0 and row['recovery'].get('released'):
             released = (row, min(raw.vram_total, raw.vram_free + idle_gpu))
@@ -489,6 +533,38 @@ def encoder_size_mismatch(encoding):
     # Cache hits retain the checkpoint with the original request's metrics.
     checkpoint = encoding.get('checkpoint') or (encoding.get('cache_source_metrics') or {}).get('checkpoint') or {}
     return checkpoint.get('tested_size') is False
+
+
+def publish_snapshot(continuation, artifacts, resuming):
+    """The run's own read-only copy of the ending it continues. A stopped attempt of the same run, which this
+    one goes on from, left the copy of that same ending: it is written again."""
+    from .continuation import persist_snapshot, remove_snapshot
+    path = Path(artifacts) / 'continuation-source.safetensors'
+    if resuming:
+        remove_snapshot(path)
+    return persist_snapshot(continuation, path)
+
+
+def note_reference_rows(canvas, info):
+    """The encoded references' rows, which the planner places the request by."""
+    names = {'reference_video_tokens': 'reference_video_tokens', 'reference_audio_tokens': 'reference_audio_tokens'}
+    # The prompt's own length with its pictures' vision tokens: what the planner sizes attention for.
+    if str(info.get('task', '')).startswith('ref2va'):
+        names['text_tokens'] = 'reference_text_tokens'
+    for source, name in names.items():
+        count = info.get(source, 0)
+        if type(count) is not int or count < 0:
+            raise ValueError('Invalid reference token count')
+        if count or source != 'text_tokens':
+            canvas[name] = count
+
+
+def finished_receipt(destination):
+    """Whether the engine recorded this video as finished: a resumed run must not remove it."""
+    try:
+        return json.loads(Path(destination).with_suffix('.engine.json').read_text(encoding='utf-8')).get('success') is True
+    except (OSError, ValueError, AttributeError):
+        return False
 
 
 def run(args):
@@ -555,7 +631,7 @@ def hide_tail_geometry(canvas, prompt, requested=False, *, preview=False, max_fr
 def _run(args):
     from .hardware import detect
     from .geometry import geometry
-    from .continuation import (validate_frames, validate_route, prepare as prepare_continuation,
+    from .continuation import (part_frames, validate_route, prepare as prepare_continuation,
                                summary as continuation_summary, validate_snapshot, persist_snapshot, restore_snapshot,
                                audio_context, MISSING as CONTINUATION_MISSING)
     from .continuation_tail import pending as encoded_continuation, freeze as freeze_tail
@@ -584,8 +660,13 @@ def _run(args):
     frames = getattr(args, 'frames', None)
     redo_sound = getattr(args, 'redo_sound', None)
     if redo_sound is not None:
-        from .redo_audio import probe as redo_probe
-        frames = redo_probe(redo_sound)
+        from .redo_audio import probe as redo_probe, pass_frames
+        frames = pass_frames(redo_probe(redo_sound))   # a longer video is sampled in several passes of this length
+    region = getattr(args, 'region_edit', None)
+    if region is not None:
+        from .region_video import probe as region_probe
+        _, frames = region_probe(region)               # (part's frames, frames drawn): one pass over the whole part
+        args.seconds = None                            # the part's own length, not the duration asked for
     continue_from = getattr(args, 'continue_from', None)
     continue_anchor = getattr(args, 'continue_anchor', None)
     if continue_anchor is not None and continue_from is None:
@@ -598,7 +679,7 @@ def _run(args):
         if continue_anchor is not None:
             raise ValueError('Choose --first-frame-reference or --continue-anchor, not both')
         first_frame = dict(requested=True, used=False)
-    from .media_request import read as read_media, task_for, cache_key
+    from .media_request import read as read_media, task_for, cache_key, MAX_REFERENCES
     from .original_audio import cli_media, original, prepare_request
     media = cli_media(args, read_media(getattr(args, 'media', None)))
     from . import fast_tier
@@ -614,9 +695,9 @@ def _run(args):
     original_audio, original_canvas = prepare_request(media, getattr(args, 'width', 1344),
         getattr(args, 'height', 768), continuation=continue_from is not None)
     if continue_from is not None and frames is not None:
-        validate_frames(frames)
+        part_frames(frames)
     canvas = original_canvas or geometry(getattr(args, 'width', 1344), getattr(args, 'height', 768),
-                      frames=frames, seconds=getattr(args, 'seconds', None))
+                      frames=frames, seconds=getattr(args, 'seconds', None), shortest=continue_from is not None)
     from .media_request import validate_middle
     validate_middle(media, canvas['frames'])
     visible_canvas = canvas
@@ -759,6 +840,10 @@ def _run(args):
         if args.conditioning and any(media.get(k) for k in ('first', 'last', 'references')):
             raise ValueError('Preencoded conditioning already includes media; use conditioning_info, not another set of files')
     base_cache = args.cache
+    # The planner below reads the precision from the manifest, so a missing one is fetched first.
+    from .model_manifest import ensure as ensure_manifest, read as read_manifest
+    if args.cache is not None:
+        ensure_manifest(args.cache)
     from .resident_process import credit
     planning = []
     if args.profile:
@@ -780,6 +865,8 @@ def _run(args):
             if continuation is not None:
                 from .continuation import OVERLAP_FRAMES
                 continuation = dict(continuation, new_frames=canvas['frames'] - OVERLAP_FRAMES)
+    from . import oom_guard
+    oom_guard.STREAM = True
     print(json.dumps(dict(event='compute_device', backend='CUDA', name=getattr(hardware, 'gpu_name', None),
                           uuid=getattr(hardware, 'gpu_uuid', None), vram_total_bytes=getattr(hardware, 'vram_total', None),
                           vram_free_bytes=getattr(hardware, 'vram_free', None))), flush=True)
@@ -808,7 +895,7 @@ def _run(args):
         profile['benchmark_allocator_limit_bytes'] = allocator_limit_bytes
     if args.out.suffix.lower() != '.mp4':
         raise ValueError('--out must name an MP4 file')
-    manifest = json.loads((args.cache / 'manifest.json').read_text(encoding='utf-8'))
+    manifest = read_manifest(args.cache)
     if continuation is not None:
         from .two_pass import plan as continuation_plan
         validate_route(task=profile['engine'].get('task', 't2va'), anchor=anchored,
@@ -824,17 +911,28 @@ def _run(args):
     if manifest.get('precision') not in ('fp8', 'int8', 'bf16'):  # BF16: the unquantized reference
         raise ValueError('Select the prepared official FP8 or int8 cache')
     destination = args.out.resolve()
-    if destination.exists():
-        raise FileExistsError(destination)
-    destination.parent.mkdir(parents=True, exist_ok=True)
     artifacts = destination.with_suffix('.artifacts')
-    artifacts.mkdir(exist_ok=False)
+    # A run of this request that stopped: its folder is this run's. Anything it kept is filed below as an
+    # earlier attempt and used only after the worker checks it against this request.
+    resuming = getattr(args, 'resume_run', False) is True and artifacts.is_dir() and not artifacts.is_symlink()
+    if destination.exists():
+        if not resuming or finished_receipt(destination):
+            raise FileExistsError(destination)
+        # Its video was not the result: the caller found no completed receipt for it.
+        destination.unlink()
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    artifacts.mkdir(exist_ok=resuming)
     continuation_directory = artifacts
     if continuation is not None and 'tail' in continuation:
         continuation = freeze_continuation(continuation)
     elif continuation is not None and 'snapshot' not in continuation:
-        continuation = persist_snapshot(continuation, artifacts / 'continuation-source.safetensors')
-    if args.prompt_file:
+        continuation = publish_snapshot(continuation, artifacts, resuming)
+    if region is not None and region['remove']:
+        # Removing draws the selection with the engine's own prompt; whatever was written is not used.
+        from .region_video import REMOVE_PROMPT
+        (artifacts / 'prompt.txt').write_text(REMOVE_PROMPT, encoding='utf-8')
+        args.prompt_file = artifacts / 'prompt.txt'
+    elif args.prompt_file:
         shutil.copyfile(args.prompt_file, artifacts / 'prompt.txt')
     repo = Path(__file__).resolve().parents[1]
     report = {'profile': profile, 'seed': args.seed, 'success': False, 'geometry': canvas,
@@ -893,19 +991,29 @@ def _run(args):
                     'mode': 'online' if profile['engine'].get('head_chunk') and profile['engine'].get('inference_kernels') else 'fused'})
                 lora_env = dict(os.environ, PYTHONPATH=str(repo), CUDA_VISIBLE_DEVICES='', PYTHONUNBUFFERED='1')
                 lora_env[LOCK_ENV] = str(descriptor)
-                print(json.dumps({'event': 'lora_prepare_start'}), flush=True)
-                report['lora_resources'] = child([sys.executable, '-m', 'freevideo_engine.fast_tier' if fast_spec is not None
-                                                  else 'freevideo_engine.lora_cache', '--request', str(lora_request)],
-                    lora_env, descriptor, destination.with_suffix('.lora.log'),
-                    ram_budget_bytes=profile['inference_ram_budget_gb'] * 1e9)
-                prepared = json.loads(lora_result.read_text(encoding='utf-8'))
+                # The fastest level checks (and the first time builds) its adapter files here: the page says so,
+                # not that the video model is loading.
+                print(json.dumps(dict(event='lora_prepare_start', **({'tier': fast_spec['mode']} if fast_spec is not None else {}))),
+                      flush=True)
+                # The fastest level's adapter folder already built: read here, without the child's Torch import.
+                prepared = fast_tier.built(json.loads(lora_request.read_text(encoding='utf-8'))) if fast_spec is not None else None
+                if prepared is not None:
+                    with destination.with_suffix('.lora.log').open('w', encoding='utf-8') as stream:
+                        stream.writelines(json.dumps(row) + '\n' for row in prepared.pop('removed'))
+                    report['lora_resources'] = dict(in_process=True)
+                    save(lora_result, prepared)
+                else:
+                    report['lora_resources'] = child([sys.executable, '-m', 'freevideo_engine.fast_tier' if fast_spec is not None
+                                                      else 'freevideo_engine.lora_cache', '--request', str(lora_request)],
+                        lora_env, descriptor, destination.with_suffix('.lora.log'),
+                        ram_budget_bytes=profile['inference_ram_budget_gb'] * 1e9)
+                    prepared = json.loads(lora_result.read_text(encoding='utf-8'))
                 args.cache = Path(prepared['cache'])
                 report['lora'] = prepared['report']
                 args._lora_max_block_bytes = prepared['report'].get('max_block_bytes', 0)
                 args._lora_root_bytes = prepared['report'].get('root_bytes', 0)
                 if continuation is not None:
-                    continuation = usable_continuation(continuation, canvas,
-                        json.loads((args.cache / 'manifest.json').read_text(encoding='utf-8')))
+                    continuation = usable_continuation(continuation, canvas, read_manifest(args.cache))
                     if 'tail' in continuation:
                         report['continuation']['context'] = 'encoded'
                 if args._lora_max_block_bytes or args._lora_root_bytes:
@@ -916,6 +1024,8 @@ def _run(args):
                 # request to tail encoding. Decide only after those checks, before encoding media.
                 if 'tail' in continuation:
                     voice_reference['reason'] = 'source_predates'
+                elif len(media.get('references') or []) >= MAX_REFERENCES:
+                    voice_reference['reason'] = 'references_full'
                 else:
                     from .continuation import chain_first_sound, unpack_first_sound
                     try:
@@ -1028,8 +1138,12 @@ def _run(args):
                                                    budget_is_estimate=ram_budget_is_estimate(args)))
                 conditioning_key = cache_key(encoding['prompt'], media, canvas)
                 encode_request = temporary / 'encode.json'
+                stopped = None
+                if resuming and not media:
+                    from .stopped_run import conditioning as stopped_conditioning
+                    stopped = stopped_conditioning(destination, condition, encoding)
                 encode_request.write_text(json.dumps(encoding) + '\n', encoding='utf-8')
-                cached = input_cache.get(conditioning_key, condition) if input_cache else None
+                cached = stopped or (input_cache.get(conditioning_key, condition) if input_cache else None)
                 if cached and encoder_size_mismatch(cached):
                     cached = None
                 elif cached and (cached.get('success') is not True or cached.get('conditioning_shape', [])[1:] != [5120]):
@@ -1144,11 +1258,7 @@ def _run(args):
             if info:
                 if any(info.get(k) != canvas[k] for k in ('width', 'height', 'frames')):
                     raise ValueError('Encoded media does not match the requested geometry')
-                for name in ('reference_video_tokens', 'reference_audio_tokens'):
-                    count = info.get(name, 0)
-                    if type(count) is not int or count < 0:
-                        raise ValueError('Invalid reference token count')
-                    canvas[name] = count
+                note_reference_rows(canvas, info)
                 if 'early_reference' in info:
                     canvas['early_reference'] = info['early_reference']
                 profile['engine']['task'] = info['task']
@@ -1174,7 +1284,7 @@ def _run(args):
                                original_audio=original_audio is not None,
                                **(dict(sound=True, media=media) if voice_reference and voice_reference['used'] else {}))
                 continuation = usable_continuation(continuation, canvas,
-                    json.loads((args.cache / 'manifest.json').read_text(encoding='utf-8')), sampling_plan)
+                    read_manifest(args.cache), sampling_plan)
                 if 'tail' in continuation:
                     report['continuation']['context'] = 'encoded'
             if preview:
@@ -1277,6 +1387,8 @@ def _run(args):
                        'metrics': str(destination.with_suffix('.engine.json'))}
             if redo_sound is not None:
                 request['redo_audio'] = {'video': str(Path(redo_sound).resolve())}
+            if region is not None:
+                request['region_edit'] = region
             if continuation is not None:
                 request['continuation'] = continuation
             if hide_tail_frames:
@@ -1384,6 +1496,14 @@ def _run(args):
                             reason='The preview no longer matches the current models or settings; '
                                    'its first pass was sampled again.')
                         print(json.dumps(dict(event='preview_mismatch')), flush=True)
+                region_job = request.get('region_edit')
+                if region_job and region_job.get('remove') and region_job.get('start', 0) > 0 and not request.get('region_clean'):
+                    # Removing: the image model cleans the keyframes in its own process first, so its weights are
+                    # gone from memory before the video worker starts; a retry reuses them.
+                    from .region_clean import run_process
+                    request['region_ram_budget_bytes'] = round(selected['inference_ram_budget_gb'] * 1e9)
+                    save(request_path, request)
+                    request['region_clean'] = str(run_process(request_path, request, request_path, selected_env))
                 save(request_path, request)
                 # The epoch pairs with the worker's own events to time its start.
                 print(json.dumps({'event': 'decode_resume' if resume_decode else 'video_start', 'resource_attempt': attempt,
@@ -1450,7 +1570,7 @@ def _run(args):
                 # A second-pass failure keeps its completed first pass. Later
                 # retries reuse the first retained one; the worker validates
                 # its provenance and tensors again before loading it.
-                if resume_decode is None and resume_refine is None:
+                if resume_decode is None and (resume_refine is None or resume_refine.get('optional')):
                     try:
                         sample_metrics = retained / destination.with_suffix('.engine.json').name
                         sampled = json.loads(sample_metrics.read_text(encoding='utf-8'))
@@ -1485,6 +1605,18 @@ def _run(args):
                 from .support_report import write_retry
                 write_retry(destination, report, index=index + 1, retained=row['retained'],
                             next_profile=selected, decision=row['recovery'])
+            if resuming:
+                # The stopped run as attempt zero: its finished latents, its whole first pass with any refinement
+                # steps, are found as after any failed attempt. Saved first-pass steps stay where the worker looks.
+                retained = archive(-1, dict(id='stopped-' + os.urandom(4).hex(), phase='stopped'))
+                if resume_refine is not None:
+                    # Left by an earlier click: a mismatch samples the first pass again instead of failing.
+                    resume_refine['optional'] = True
+                report['resumed_run'] = dict(retained=retained,
+                                             reuse_sampling=resume_decode is not None,
+                                             reuse_first_pass=resume_decode is None and resume_refine is not None)
+                persist()
+                print(json.dumps(dict(event='run_resumed', **report['resumed_run'])), flush=True)
             report['video'], report['resources'], profile = execute_attempts(
                 history, resource_identity, profile, canvas, launch,
                 validate=validate, prepare=forecast,
@@ -1503,7 +1635,7 @@ def _run(args):
             from .guide_audio import apply_to_report as keep_source_audio, requested as keeps_source_audio
             if keeps_source_audio(media):
                 # A preview gets the guide clip's sound too; its upscale reads the retained first pass, not this MP4.
-                keep_source_audio(destination, media, report)
+                keep_source_audio(destination, media, report, canvas=canvas)
             report['success'] = True
     except BaseException as error:
         from .diagnostic_resources import exception_details

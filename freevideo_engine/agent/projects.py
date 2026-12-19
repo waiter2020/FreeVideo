@@ -353,7 +353,7 @@ class Projects:
         frames = sum(block['frames'] for block in blocks)
         spec = dict({k: v for k, v in settings.items() if k in ('quality', 'sampling', 'loras', 'force_regenerate')},
                     kind='generate', prompt=prompt, seed=seed, width=size['width'],
-                    height=size['height'], seconds=min(60., max(1.625, frames / 24)),
+                    height=size['height'], seconds=max(1.625, frames / 24),
                     label='Editing project ' + identity)
         saved = self._save(plan['project'])  # The reservation: the page's revision check orders it.
         editor = dict(project=identity, ids=plan['ids'], blocks=blocks, revision=saved['revision'])
@@ -509,7 +509,7 @@ class Projects:
                 from . import voice
                 if not value.get('recognition'):
                     raise _invalid('/recognition', 'the recognition voice_lines gave for these lines; run voice_lines first')
-                wrong = voice.check(value['recognition'], identity, selection['clip_id'], value['lines'])
+                wrong = voice.check(value['recognition'], identity, selection['clip_id'], value['lines'], stored)
                 if wrong:
                     raise _invalid(*wrong)
                 reference = (value.get('voice') or {}).get('reference')

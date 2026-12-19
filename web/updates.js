@@ -5,6 +5,7 @@ import { userMessage } from './user_message.js';
 import './glass/library.js';
 import { hasWhatsNew } from './whatsnew_pages.js';
 import { releaseMedia, mediaKind, mediaPath, splitChange } from './release_media.js';
+import { setAwayFor } from './engine_exit.js';
 import { LANGUAGE, LANGUAGE_PARAM, askedLanguage, translator } from './i18n.js';
 import { localized } from './i18n_tables.js';
 
@@ -17,12 +18,14 @@ const listeners = new Set();
 const working = new Set(['checking', 'downloading', 'waiting', 'restarting', 'engine']);
 let value = null, dismissed, started = false, pending = false, retrying = false, lastCheck = -Infinity, timer = null;
 let loadedVersion, updating = false, offline = false, failure = '', reloading = false;
+// The update was asked for in this page: from then on its notices show even for a version that was skipped.
+let requested = false;
 try { dismissed = sessionStorage.getItem(storageKey); } catch { /* Session memory still works. */ }
 // The launcher passes its language in the first address, which ComfyUI later
 // rewrites; keep it when reloading into an updated engine.
 const languageHint = askedLanguage();
 const identity = candidate => candidate ? [candidate.version, candidate.revision, candidate.built_at].join(':') : '';
-const displayVersion = release => release?.product_version ? 'v' + release.product_version : release?.version || '—';
+const displayVersion = release => release?.product_version ? release.product_version : release?.version || '—';
 // The running release's product version ("0.3.4"), once the first check has answered.
 export const productVersion = () => value?.current_release?.product_version || null;
 const localizedNotes = (release, cn) => release?.release_notes?.[cn ? 'zh' : 'en'];
@@ -36,7 +39,34 @@ const newerThan = (a, b) => {
 // update that skips versions still shows what each of them changed.
 export const earlierNotes = (release, installed) => installed
     ? (release?.release_history || []).filter(row => newerThan(row.product_version, installed)) : [];
-const publish = () => { for (const render of listeners) render(); };
+const switchingPhase = () => value?.launcher?.rollback?.switching?.phase;
+const awayKind = () => ['downloading', 'working'].includes(switchingPhase()) ? (value.launcher.rollback.switching.direction === 'forward' ? 'forward' : 'back') : updating ? 'update' : '';
+const publish = () => { setAwayFor(awayKind()); for (const render of listeners) render(); };
+
+// Calls render whenever the update state changes; returns the way to stop.
+// True while the launcher is updating or restarting FreeVideo, so the page can say so while the engine is away.
+export const updateInProgress = () => awayKind() !== '';
+export const subscribeUpdates = render => { listeners.add(render); return () => listeners.delete(render); };
+// Going back to the previous version, and forward again: what the launcher offers ({back, forward, skipped, bytes,
+// switching}), or null for a package that cannot switch (the Mac app, a folder package, a source run).
+export const rollbackInfo = () => value?.launcher?.rollback && typeof value.launcher.rollback === 'object' ? value.launcher.rollback : null;
+// Updating by itself: {on, asked, available} from the launcher, or null (available is false for an install that updates by hand).
+export const autoUpdateInfo = () => value?.launcher?.auto_update && typeof value.launcher.auto_update === 'object' ? value.launcher.auto_update : null;
+export async function setAutoUpdate(fields) {
+    const response = await api.fetchApi('/freevideo/updates/auto', {method: 'POST', cache: 'no-store', body: JSON.stringify(fields),
+        headers: {'Content-Type': 'application/json'}, signal: AbortSignal.timeout(10000)});
+    if (!response.ok) throw new Error(response.statusText);
+    lastCheck = -Infinity; later(800);
+}
+export const updatesKnown = () => value !== null;
+export const releaseList = 'https://github.com/FlashML-org/FreeVideo/releases';
+// direction: 'back', 'forward', or 'unskip' (offer the version that was left again).
+export async function changeVersion(direction) {
+    const response = await api.fetchApi('/freevideo/updates/version', {method: 'POST', cache: 'no-store', body: JSON.stringify({direction}),
+        headers: {'Content-Type': 'application/json'}, signal: AbortSignal.timeout(10000)});
+    if (!response.ok) throw new Error(response.statusText);
+    lastCheck = -Infinity; later(800);
+}
 const later = ms => { clearTimeout(timer); timer = setTimeout(checkUpdates, ms); };
 
 // The picture or video above a version's notes: release.media = {url, poster, sha256} from the update metadata. The
@@ -194,7 +224,7 @@ export async function checkUpdates() {
 }
 
 export async function applyUpdate() {
-    failure = '';
+    failure = ''; requested = true;
     try {
         const response = await api.fetchApi('/freevideo/updates/apply', {method: 'POST', cache: 'no-store', signal: AbortSignal.timeout(10000)});
         if (!response.ok) throw new Error(response.statusText);
@@ -241,7 +271,8 @@ export function startUpdateChecks() {
     try { api.addEventListener('reconnected', () => { lastCheck = -Infinity; void checkUpdates(); }); } catch { /* Polling still works. */ }
 }
 
-export function createUpdateNotice(cn) {
+// `asked`: the user opened this notice's place to look for the update (Settings), so a skipped version shows too.
+export function createUpdateNotice(cn, {asked = false} = {}) {
     const t = translator(cn);
     const element = document.createElement('aside'); element.className = 'fv-update-notice fv-update-bar';
     element.hidden = true; element.setAttribute('role', 'status');
@@ -305,10 +336,12 @@ export function createUpdateNotice(cn) {
         } else if (busy) {
             text = model === 'switching' || (model && offline)
                 ? t('Switching to the faster model. This page reconnects by itself.', '正在切换到更快的模型，页面会自动恢复。')
+                : model === 'waiting' && launcher?.held ? t('The faster model is ready. The queue is paused; FreeVideo switches to it after you resume the queue and it finishes.', '更快的模型已下载好。队列已暂停，继续队列并全部完成后自动切换。')
                 : model === 'waiting' ? t('The faster model is ready. FreeVideo switches after the current video.', '更快的模型已下载好，当前视频完成后自动切换。')
                 : offline || phase === 'restarting' || phase === 'engine'
                 ? t('Restarting FreeVideo to finish the update. The page refreshes by itself.', '正在重启 FreeVideo 完成更新，页面会自动刷新。')
                 : phase === 'downloading' ? t('Downloading the update', '正在下载更新') + percent
+                : phase === 'waiting' && launcher?.held ? t('The queue is paused. The update installs after you resume it and it finishes.', '队列已暂停，继续并完成后更新。')
                 : phase === 'waiting' ? t('The update installs as soon as the current video finishes.', '当前视频生成完成后会自动更新。')
                 : t('Checking for updates…', '正在检查更新…');
         } else if (phase === 'review') {
@@ -316,7 +349,7 @@ export function createUpdateNotice(cn) {
         } else if (failure) {
             text = t('Open the FreeVideo launcher to update, or download the new version.', '请在 FreeVideo 启动器中更新，或下载新版。');
             actions = true;
-        } else if (candidate && dismissed !== identity(candidate)) {
+        } else if (candidate && dismissed !== identity(candidate) && (asked || requested || !value.skipped)) {
             text = t('FreeVideo update available', 'FreeVideo 有新版本') + ' · ' + displayVersion(candidate);
             // The launcher's own reason (its copy, in the user's language) follows “last attempt failed”: its first
             // sentence, the cause, like the other parts without a full stop. The whole reason is the tooltip and goes in
@@ -394,7 +427,7 @@ function fillNotes(body, cn) {
                 // A version it skips: its number and summary; its changes open from the number.
                 const earlier = localizedNotes(row, cn), list = changeList(earlier?.changes, {fold: t});
                 const name = document.createElement('h4'), text = document.createElement('p'); text.textContent = earlier?.summary || '';
-                if (list.childElementCount) name.append(foldButton('v' + row.product_version, list, t)); else name.textContent = 'v' + row.product_version;
+                if (list.childElementCount) name.append(foldButton(String(row.product_version), list, t)); else name.textContent = String(row.product_version);
                 section.append(name, text, list);
             }
         }

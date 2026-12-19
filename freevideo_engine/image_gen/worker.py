@@ -11,7 +11,7 @@ import threading
 import time
 
 from ..input_cache import capture_used
-from . import image_model, keep
+from . import LINE_LIMIT, image_model, keep
 from .failure import Context, classify_exception, component_facts, exception_details, host_memory_shortage, safe_plan
 from .step_preview import LIMIT as PREVIEW_LIMIT
 
@@ -32,11 +32,11 @@ class Inbox:
     def read(self):
         try:
             while not self.closed.is_set():
-                line = self.stream.readline(64 * 1024 + 1)
+                line = self.stream.readline(LINE_LIMIT + 1)
                 if not line:
                     break
                 try:
-                    if len(line.encode('utf-8')) > 64 * 1024:
+                    if len(line.encode('utf-8')) > LINE_LIMIT:
                         raise ValueError('invalid_request')
                     value = json.loads(line)
                     if not isinstance(value, dict):
@@ -371,9 +371,12 @@ def serve(pack_dir, *, device='cuda', idle_seconds=45., stream=None, output=None
                             runner = drop(runner)
                             release_memory()
                         if load and runner is None:
-                            # No progress rows: nothing on the page is waiting for this.
+                            # Load rows go out only when a picture is waiting behind the warm-up.
+                            def load_progress(stage, fraction):
+                                if not inbox.rows.empty():
+                                    send(phase='progress', stage=stage, fraction=fraction)
                             options = {'components': components} if components is not None else {}
-                            runner = factories.get(model, factory)(model_pack, device, **options)
+                            runner = factories.get(model, factory)(model_pack, device, progress=load_progress, **options)
                             runner_model = model_identity
                         warm_up(runner, value, should_stop, send)
                     except Exception as error:
@@ -422,8 +425,10 @@ def serve(pack_dir, *, device='cuda', idle_seconds=45., stream=None, output=None
                     references = load_references(stack, value.get('images', []), edited_first=bool(value.get('mask')))
                     region = {}
                     if value.get('mask'):
+                        from . import region_edit
                         region['edit_mask'] = stack.enter_context(Image.open(value['mask']))
                         region['edit_mask'].load()
+                        region['edit_mask'] = region_edit.fit_mask(region['edit_mask'], references[0].size)
                     loras = value.get('loras') or None
                     back_check = None
                     def preview(*, step, total, width, height, jpeg):

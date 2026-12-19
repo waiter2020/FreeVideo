@@ -73,6 +73,29 @@ class VideoPackageRequests(TestCase):
               self.assertRaisesRegex(ValueError, 'package changed')):
             fast_tier.request(args)
 
+    def test_standalone_queue_preserves_model_and_rechecks_before_render(self):
+        from freevideo_engine import generation
+        from freevideo_engine.tasks.engine_chain import graph_inputs
+        package = 'pkg_' + 'b' * 32
+        inputs = dict(text='A cat', width=960, height=544, seconds=5, seed=42, fast_mode='fast4',
+                      video_package=package, video_model_revision='revision', native_h3_preset='')
+        graph = {'1': dict(class_type='FreeVideoGenerate', inputs=inputs)}
+        values = graph_inputs(graph, '1', None)
+        with (patch.object(comfy_bridge, 'installation', return_value=(self.root, self.machine)),
+              patch.object(comfy_bridge, 'require_fast_model') as require):
+            self.assertIs(generation.validate_inputs(**{k: v for k, v in inputs.items() if k != 'video_model_revision'}), True)
+            require.assert_called_once_with(self.machine, 'fast4', package_id=package)
+        with (patch('freevideo_engine.agent.video_models.recheck_vdn', side_effect=ValueError('changed')) as recheck,
+              self.assertRaisesRegex(ValueError, 'changed')):
+            generation.run(dict(values, chain=None), None)
+        recheck.assert_called_once_with('revision', 'fast4', package)
+
+    def test_standalone_queue_refuses_a_native_preset_or_package_without_fast_mode(self):
+        from freevideo_engine.generation import validate_inputs
+        request = ('A cat', 960, 544, 5, 42)
+        self.assertIn('ComfyUI', validate_inputs(*request, native_h3_preset='preset'))
+        self.assertIn('fastest mode', validate_inputs(*request, video_package='pkg_' + 'c' * 32))
+
     def test_chain_admission_retains_explicit_package(self):
         identity = 'a' * 32
         self.publish(identity)

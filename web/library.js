@@ -84,7 +84,7 @@ let parked = null;
 // Why the server kept a creation: these the user can settle (other files in its folder, an edit or a continuation that
 // uses it, a run that holds it), so no report key; every other reason (no permission, not saved, edits unreadable)
 // gets one, whether one creation or several were deleted.
-const USER_SETTLES = ['foreign-files', 'editor-in-use', 'continuation-in-use', 'in-use'];
+const USER_SETTLES = ['foreign-files', 'editor-in-use', 'continuation-in-use', 'in-use', 'linked-folder'];
 const reportable = reason => !USER_SETTLES.includes(reason);
 const CACHE_KEY = 'freevideo.library.cache';
 // A picture's thumbnail: made once here from the picture (about 320 px wide, WebP) and kept in Cache Storage under its
@@ -391,13 +391,13 @@ async function workflowBackfill(collection, t, before = null) {
     const gb = bytes => (bytes / 2 ** 30).toFixed(bytes < 2 ** 30 ? 2 : 1);
     async function follow() {
         heading.textContent = t('Adding the settings…', '正在补写生成设置…');
-        text.textContent = t('Each original video is kept as a backup.', '每个原视频都会另存一份备份。');
+        text.textContent = t('Each original video is kept as a backup in the same folder.', '每个原视频都会在同一文件夹中另存一份备份。');
         actions.replaceChildren();
         while ((value = await status()) && value.state === 'running') await new Promise(resolve => setTimeout(resolve, 1500));
         const result = value?.result || {};
         heading.textContent = result.embedded ? t('Settings added to {embedded} videos', '已为 {embedded} 个视频补上生成设置', { embedded: result.embedded }) : t('No video was changed', '没有视频被改动');
         text.textContent = result.embedded
-            ? t('Drop them back onto FreeVideo to bring back the settings they were made with. Each original is kept as a backup.', '把它们拖回 FreeVideo，可以还原生成时的设置。每个原视频都另存了一份备份。')
+            ? t('Drop them back onto FreeVideo to bring back the settings they were made with. Each original is kept as a backup in the same folder.', '把它们拖回 FreeVideo，可以还原生成时的设置。每个原视频都已在同一文件夹中另存了一份备份。')
             : t('Videos that could not be checked safely were left as they were.', '无法安全确认的视频都保持原样。');
         if (result.failed) text.textContent += ' ' + t('{failed} videos were left unchanged and will be offered again.', '另有 {failed} 个视频未改动，之后会再次提示。', { failed: result.failed });
         const full = Math.min(Number.isSafeInteger(result.no_space) ? result.no_space : 0, result.failed || 0);
@@ -407,8 +407,8 @@ async function workflowBackfill(collection, t, before = null) {
     }
     if (value.state === 'running') { follow(); return; }
     heading.textContent = t('Add settings to earlier videos', '为之前的视频补上生成设置');
-    text.textContent = t('{count} earlier videos can get the settings they were made with, so dropping them back onto FreeVideo brings those settings back. Nothing changes before confirming, and each original is kept as a backup (about {size} GB).',
-        '有 {count} 个之前生成的视频可以补上生成时的设置；补上后，把它们拖回 FreeVideo 会还原这些设置。确认前不会改动任何文件，每个原视频都会另存一份备份（约 {size} GB）。', { count: value.count, size: gb(value.bytes) });
+    text.textContent = t('{count} earlier videos can get the settings they were made with, so dropping them back onto FreeVideo brings those settings back. Nothing changes before confirming, and each original is kept as a backup in the same folder (about {size} GB in all).',
+        '有 {count} 个之前生成的视频可以补上生成时的设置；补上后，把它们拖回 FreeVideo 会还原这些设置。确认前不会改动任何文件，每个原视频都会在同一文件夹中另存一份备份（共约 {size} GB）。', { count: value.count, size: gb(value.bytes) });
     const run = button(t('Add settings', '补上设置'), async () => {
         run.disabled = later.disabled = true;
         try { if (!(await post('run')).ok) throw new Error(); follow(); }
@@ -454,8 +454,8 @@ export function admittedFrames(width, height) {
     return admittedUpscaleFrames(path => api.fetchApi(path), width, height);
 }
 // About how long each upscale row takes here for a source of this size and length (upscale_offer.upscaleTimes).
-export function upscaleTimes(width, height, frames) {
-    return readUpscaleTimes(path => api.fetchApi(path), width, height, frames);
+export function upscaleTimes(width, height, frames, detailedFrames) {
+    return readUpscaleTimes(path => api.fetchApi(path), width, height, frames, detailedFrames);
 }
 // ``reuse`` is the creation panel's {now, apply}: given, Reuse settings fills that panel from a creation.
 export function openLibrary(t, options = {}) {
@@ -512,7 +512,7 @@ export function openLibrary(t, options = {}) {
     const castWords = [['Save as character', '存为角色'], ['Make a character from this image, then use @name in the prompt', '用这张图新建角色，之后可以在提示词里用 @名字 引用']];
     const saveCast = row => void saveAsCharacter({api, text: t, url: pictureURL(row), name: row.name || row.file});
     // The room has two shelves: creations, and the characters, scenes and props (cast_room.js).
-    title.className = 'fv-library-tabs'; title.setAttribute('role', 'tablist'); title.setAttribute('aria-label', t('Library', '资料库'));
+    title.className = 'fv-library-tabs'; title.setAttribute('role', 'tablist'); title.setAttribute('aria-label', t('Library', '作品库'));
     const tabWorks = button(t('Creations', '作品'), () => showTab('works'), 'fv-library-tab');
     const tabCast = button(t('Cast', '角色'), () => showTab('cast'), 'fv-library-tab');
     for (const tab of [tabWorks, tabCast]) tab.setAttribute('role', 'tab');
@@ -560,7 +560,7 @@ export function openLibrary(t, options = {}) {
 
     // --- The side bar: categories, tags, recently deleted ---
     const side = el('nav', null, 'fv-library-side');
-    side.setAttribute('aria-label', t('Library', '资料库'));
+    side.setAttribute('aria-label', t('Library', '作品库'));
     const sideGroup = (label, cls = '') => { const group = el('div', null, 'fv-library-side-group ' + cls); if (label) group.append(el('div', label, 'fv-library-side-label')); side.append(group); return group; };
     const places = sideGroup(null, 'fv-library-places');
     const placeButton = (key, name, glyph, use) => {
@@ -758,7 +758,7 @@ export function openLibrary(t, options = {}) {
             const key = selected && works.has(selected) ? selected : ordered().find(card => !card.hidden)?.dataset.key;
             if (key) { viewing = null; select(key, false); }
         } else {
-            exitFull(); stageWatch?.disconnect(); stageWatch = null; for (const media of viewer.querySelectorAll('video')) media.pause();
+            exitFull(); stageWatch?.disconnect(); stageWatch = null; rowWatch?.disconnect(); rowWatch = null; for (const media of viewer.querySelectorAll('video')) media.pause();
             dialog.append(viewer); viewer.hidden = true; viewer.replaceChildren(); viewing = null; comparedKey = '';
             unreadable.after(dock);
             notice.after(promptBox); promptBox.after(run); run.open = false;
@@ -775,7 +775,10 @@ export function openLibrary(t, options = {}) {
     // has deleted them, back when undone (freevideo-works-removed / -restored from image_works.js).
     const heldElsewhere = new Set();
     const dayHeadings = new Map();
-    const prompts = new Map();
+    // Each video's prompt as sent, and, where that does not name it, what the engine says to call it.
+    const prompts = new Map(), typedWords = new Map();
+    const keepPrompt = (id, body) => { prompts.set(id, body?.prompt || ''); if (body?.typed) typedWords.set(id, body.typed); };
+    const namedBy = id => typedWords.get(id) || prompts.get(id);
     // What each picture was made with (prompt, time), as the image view keeps it in this browser.
     const pictureFacts = createMetaStore();
     // Reuse settings works wherever the library was opened. From the creation panel it fills that panel in place;
@@ -885,7 +888,7 @@ export function openLibrary(t, options = {}) {
             ['.fv-share-trigger', t('Share', '分享'), t('Make an image or clip to share', '生成可分享的图片或短片')],
             ['.fv-action-report', t('Download report', '下载报告'), t('Save the diagnostic report of this run', '保存这次生成的诊断报告')],
             ['.fv-action-delete > summary', t('Delete', '删除'), t('Delete it; undo for 10 seconds', '删除这个作品，10 秒内可撤销')],
-            ['.fv-action-second-pass', t('Run second pass', '继续二采'), t('Finish the full-resolution video', '从预览继续生成全分辨率视频')],
+            ['.fv-action-second-pass', t('Run second pass', '继续第二遍'), t('Finish the full-resolution video', '从预览继续生成全分辨率视频')],
         ]) for (const node of root.querySelectorAll(selector)) if (!node.dataset.fvTipName) tip(node, name, use);
     }
     function pictureActions(row) {
@@ -982,8 +985,8 @@ export function openLibrary(t, options = {}) {
         for (const [label, value, scale, unit] of [
             [t('Generation', '生成用时'), row.sample_seconds, 1, t('s', '秒')],
             [t('Total time', '总用时'), row.request_seconds, 1, t('s', '秒')],
-            [t('Peak VRAM', '最高显存'), row.vram_peak_bytes, 2 ** 30, 'GiB'],
-            [t('Peak RAM', '最高内存'), row.ram_peak_bytes, 2 ** 30, 'GiB'],
+            [t('Peak VRAM', '最高显存'), row.vram_peak_bytes, 2 ** 30, 'GB'],
+            [t('Peak RAM', '最高内存'), row.ram_peak_bytes, 2 ** 30, 'GB'],
         ]) {
             const item = el('div', null, 'fv-stat');
             item.append(el('strong', number(value, scale, unit)), el('span', label)); stats.append(item);
@@ -991,7 +994,7 @@ export function openLibrary(t, options = {}) {
         // A preview's timings describe only its first pass; they stay in its report.
         stats.hidden = row.preview || ![row.sample_seconds, row.request_seconds, row.vram_peak_bytes, row.ram_peak_bytes].some(measured);
         budget.textContent = !row.preview && measured(row.gpu_budget_bytes)
-            ? `${t('VRAM budget', '可用显存预算')} ${number(row.gpu_budget_bytes, 2 ** 30, 'GiB')} · ${t('Device', '显卡总量')} ${number(row.gpu_total_bytes, 2 ** 30, 'GiB')}` : '';
+            ? `${t('VRAM budget', '可用显存预算')} ${number(row.gpu_budget_bytes, 2 ** 30, 'GB')} · ${t('Device', '显卡总量')} ${number(row.gpu_total_bytes, 2 ** 30, 'GB')}` : '';
         // Sound that could not be kept as it was: what it is stored as, and that the original stays.
         const stored = row.original_audio?.stored_as;
         sound.textContent = typeof stored === 'string' && stored ? `${t('Sound', '声音')} ${stored} · ${t('original kept', '原声已保留')}` : '';
@@ -1067,7 +1070,7 @@ export function openLibrary(t, options = {}) {
             await secondPassRunner()(row);
             if (!disposed && selected === workKey(row)) notice.textContent = t('Queued. It appears in "Creations" when done.', '已加入队列，完成后在“作品”里。');
         } catch (error) {
-            if (!disposed && selected === workKey(row)) fault(notice, userMessage(error, t, t('Could not start the second pass. Try again.', '未能开始二采，请重试。')), ['Second pass', '二采'], null, error);
+            if (!disposed && selected === workKey(row)) fault(notice, userMessage(error, t, t('Could not start the second pass. Try again.', '未能开始第二遍，请重试。')), ['Second pass', '第二遍'], null, error);
             throw error;
         }
     }
@@ -1076,7 +1079,11 @@ export function openLibrary(t, options = {}) {
         : reason === 'editor-in-use' ? t('Not deleted: these edits use it: ', '未删除：这些剪辑正在使用它：') + kept.join(', ')
         : reason === 'editor-unavailable' ? t('Not deleted: saved edits could not be checked. Try again in a moment.', '未删除：暂时无法检查已保存的剪辑，请稍后再试。')
         : reason === 'continuation-in-use' ? t('Not deleted: a video continuing from it is running or queued. Try again after it finishes.', '未删除：接在这条视频后面的生成正在运行或排队，请等它完成后再试。')
-        : reason === 'in-use' ? t('Not deleted: its second pass is running, or the video is still open. Try again in a moment.', '未删除：正在用它跑二采，或视频仍被占用，请稍后再试。')
+        : reason === 'in-use' ? t('Not deleted: its second pass is running, or the video is still open. Try again in a moment.', '未删除：正在用它跑第二遍，或视频仍被占用，请稍后再试。')
+        // Through a linked day folder: where it is saved, when that is another day of the library (the server names it).
+        : reason === 'linked-folder' ? (/^\d{4}-\d{2}-\d{2}$/.test(kept[0] || '')
+            ? t('Not deleted: it is shown here through a linked folder. Delete it under {date}, where it is saved.', '未删除：它是通过链接的文件夹显示在这里的，请到 {date} 下删除，那里是它实际保存的位置。', { date: dayName(kept[0]) })
+            : t('Not deleted: it is shown here through a linked folder. Delete it where it is saved.', '未删除：它是通过链接的文件夹显示在这里的，请到它实际保存的位置删除。'))
         : t('Could not delete this creation.', '无法删除这条作品。');
     // Delete from the detail: the same undoable batch as a selection, so it can be brought back for 10 seconds.
     // Throws a readable Error for the confirmation to show.
@@ -1147,7 +1154,7 @@ export function openLibrary(t, options = {}) {
         const videos = filter.kind === 'image' ? [] : [...works.values()].filter(row => row.kind !== 'image');
         const loadedVideos = [...works.values()].filter(row => row.kind !== 'image');
         const pics = filter.kind === 'video' ? [] : sort === 'new' && !everything ? inOrderPictures(pictureRows, loadedVideos, !!next) : pictureRows;
-        const context = {tagsOf: key => meta.tagsOf(key), promptOf: row => prompts.get(row.id) || ''};
+        const context = {tagsOf: key => meta.tagsOf(key), promptOf: row => [prompts.get(row.id), typedWords.get(row.id)].filter(Boolean).join('\n')};
         return sortRows([...videos, ...pics.filter(row => !pictureBin.holding(row.file) && !heldElsewhere.has(row.file))].filter(row => matches(row, filter, context)), sort);
     }
     const seconds = row => { const g = row.geometry || {}; return g.seconds || (g.frames && g.frames / (g.fps || 24)) || 0; };
@@ -1157,7 +1164,7 @@ export function openLibrary(t, options = {}) {
     const snippet = text => { const first = String(text || '').replace(/\s+/g, ' ').trim(); return first.length > 40 ? first.slice(0, 40) + '…' : first; };
     const clock = row => { const value = new Date(row.created_at); return Number.isNaN(value.getTime()) ? '' : `${String(value.getHours()).padStart(2, '0')}:${String(value.getMinutes()).padStart(2, '0')}`; };
     // A creation is named by its words (or by what it is), never by a date or a time; the line under it is its size.
-    const workName = row => row.agent?.label || snippet(row.kind === 'image' ? picturePrompt(row) : prompts.get(row.id)) || (row.kind === 'image' ? t('Image', '图片') : t('Video', '视频'));
+    const workName = row => row.agent?.label || snippet(row.kind === 'image' ? picturePrompt(row) : namedBy(row.id)) || (row.kind === 'image' ? t('Image', '图片') : t('Video', '视频'));
     function labelCard(key) {
         const row = works.get(key), card = cards.get(key);
         if (!row || !card) return;
@@ -1177,7 +1184,7 @@ export function openLibrary(t, options = {}) {
             const row = promptWanted.shift();
             try {
                 const response = await api.fetchApi('/freevideo/library/prompt?' + new URLSearchParams({id: row.id}), {signal: abort.signal});
-                prompts.set(row.id, response.ok ? (await response.json()).prompt || '' : '');
+                keepPrompt(row.id, response.ok ? await response.json() : null);
             } catch { if (disposed) break; prompts.set(row.id, ''); }
             const key = workKey(row);
             labelCard(key, sort === 'new' || sort === 'old');
@@ -1254,7 +1261,7 @@ export function openLibrary(t, options = {}) {
         favorite.hidden = !row.favorite; picture.append(favorite);
         if (row.kind === 'image') { const kind = el('span', null, 'fv-library-kind'); kind.append(line('picture')); picture.append(kind); }
         else { const kind = el('span', null, 'fv-library-kind'); kind.append(line('video')); picture.append(kind); }
-        if (row.preview) picture.append(el('span', t('First-pass preview', '一采预览'), 'fv-preview-badge'));
+        if (row.preview) picture.append(el('span', t('First-pass preview', '第一遍预览'), 'fv-preview-badge'));
         // Made by an AI agent: a mark on the corner, the shot's name on hover and as the card's title line.
         if (row.agent) {
             const badge = el('span', null, 'fv-agent-badge'); badge.append(line('spark'));
@@ -1339,9 +1346,9 @@ export function openLibrary(t, options = {}) {
         }
     }
     function emptyText() {
-        if (filter.query) return t('Nothing matches this search.', '没有符合搜索的作品。');
+        if (filter.query) return t('Nothing matches this search', '没有符合搜索的作品');
         if (filter.tag) return t('No creation has this tag yet. Select creations and press Tag.', '暂无带这个标签的作品。选中作品后点“标签”。');
-        if (filter.period !== 'any' || filter.source || filter.preview || filter.agent) return t('Nothing matches these filters.', '没有符合筛选条件的作品。');
+        if (filter.period !== 'any' || filter.source || filter.preview || filter.agent) return t('Nothing matches these filters', '没有符合筛选条件的作品');
         if (filter.favorites) return t("No favorite creations. Click the heart in a creation's details to add one.", '暂无收藏的作品。点作品详情中的爱心图标收藏。');
         if (filter.kind === 'image') return picturesState === 'failed' ? t('Images could not be read just now.', '图片暂时无法读取。') : t('Images made in the image view appear here.', '在图像视图里生成的图片会保存在这里。');
         return t('Finished videos and images appear here.', '生成完成的视频和图片会保存在这里。');
@@ -1400,7 +1407,7 @@ export function openLibrary(t, options = {}) {
         done.finished.finally(() => { grid.style.viewTransitionName = ''; });
     }
     function tagInput(placeholder, value, done) {
-        const input = el('input', null, 'fv-library-tag-input'); input.type = 'text'; input.maxLength = 40; input.value = value; input.placeholder = placeholder;
+        const input = el('input', null, 'fv-library-tag-input'); input.type = 'text'; input.value = value; input.placeholder = placeholder;
         input.setAttribute('aria-label', placeholder);
         let finished = false;
         const finish = keep => { if (finished) return; finished = true; done(keep ? input.value : null); };
@@ -1468,7 +1475,7 @@ export function openLibrary(t, options = {}) {
             filterMenu.append(menuItem(label, filter.source === key, () => { filter.source = key; drawFilterMenu(); applyFilter(); }));
         }
         filterMenu.append(el('div', null, 'fv-library-menu-sep'), el('div', t('Only', '只看'), 'fv-library-menu-label'));
-        filterMenu.append(menuItem(t('First-pass previews', '一采预览'), filter.preview, () => { filter.preview = !filter.preview; drawFilterMenu(); applyFilter(); }, 'menuitemcheckbox', t('Videos that still need a second pass', '尚未继续二采的视频')));
+        filterMenu.append(menuItem(t('First-pass previews', '第一遍预览'), filter.preview, () => { filter.preview = !filter.preview; drawFilterMenu(); applyFilter(); }, 'menuitemcheckbox', t('Videos that still need a second pass', '尚未继续第二遍的视频')));
         filterMenu.append(menuItem(t('Made by the assistant', '助手生成'), filter.agent, () => { filter.agent = !filter.agent; drawFilterMenu(); applyFilter(); }, 'menuitemcheckbox', t('Videos made by the assistant', '由助手生成的视频')));
         const clear = button(t('Clear filters', '清除筛选'), () => { filter.period = 'any'; filter.source = ''; filter.preview = filter.agent = false; drawFilterMenu(); applyFilter(); }, 'fv-library-menu-clear');
         clear.disabled = filter.period === 'any' && !filter.source && !filter.preview && !filter.agent;
@@ -1555,10 +1562,10 @@ export function openLibrary(t, options = {}) {
                 downloadOne(one);
             }});
             if (one.kind !== 'image') {
-                if (one.preview) items.push({id: 'second-pass', icon: 'history', label: ['Run second pass', '继续二采'],
+                if (one.preview) items.push({id: 'second-pass', icon: 'history', label: ['Run second pass', '继续第二遍'],
                     use: ['Finish the full-resolution video', '从预览继续生成全分辨率视频'],
-                    disabled: secondPassRunner() ? '' : ['Open the create view first, then run the second pass', '请先打开创作页，再继续二采'],
-                    run: () => secondPass(one).then(() => say(t('Queued. It appears in "Creations" when done.', '已加入队列，完成后在“作品”里。')), error => say(t('Could not start the second pass: ', '无法继续二采：') + error.message, true))});
+                    disabled: secondPassRunner() ? '' : ['Open the create view first, then run the second pass', '请先打开创作页，再继续第二遍'],
+                    run: () => secondPass(one).then(() => say(t('Queued. It appears in "Creations" when done.', '已加入队列，完成后在“作品”里。')), error => say(t('Could not start the second pass: ', '未能继续第二遍：') + error.message, true))});
                 // The quick 1.5× size and the 4K size by a small model, and the detailed 1.5× step where this computer can
                 // generate it: each shown on its own with about how long it takes, the same rows as the result's "⋯" (upscaleChoices).
                 if (defaultUpscaleWork) for (const choice of upscaleChoices(one, upscaleOffer)) {
@@ -1567,7 +1574,7 @@ export function openLibrary(t, options = {}) {
                             error => say(t(...UPSCALE_FAILED) + error.message, true))});
                 }
                 items.push({id: 'reuse', icon: 'reuse', label: ['Reuse settings', '复用设置'],
-                    disabled: one.preview ? ['A first-pass preview: finish it first', '这是一采预览，先继续二采'] : '',
+                    disabled: one.preview ? ['A first-pass preview: finish it first', '这是第一遍预览，先继续第二遍'] : '',
                     run: () => reuseSaved(one)});
                 items.push({id: 'extend', icon: 'arrow', label: ['Extend', '接着生成'], disabled: canExtend(one) ? '' : ['This video cannot be extended', '这条视频不能接着生成'],
                     run: () => extendSaved(one)});
@@ -1603,7 +1610,7 @@ export function openLibrary(t, options = {}) {
                 const result = await removeKeys(keys);
                 if (disposed) return;
                 undoNote = keptNote(keys.length, result.skipped);
-                undoFailure = result.failed ? t('Could not delete. Try again.', '未能删除，请重试。') : '';
+                undoWhere = DELETE_WHERE; undoFailure = result.failed ? t('Could not delete. Try again.', '未能删除，请重试。') : '';
                 for (const key of result.removed) picked.delete(key);
                 render(); showUndo();
             }});
@@ -1830,7 +1837,9 @@ export function openLibrary(t, options = {}) {
         }
         await removeSelected();
     }
-    let undoNote = null, undoFailure = '';
+    // Where a failure in the bottom bar is reported from: deleting or restoring, unless opening in the node view failed.
+    const DELETE_WHERE = ['Delete or restore creations', '删除或恢复作品'];
+    let undoNote = null, undoFailure = '', undoWhere = DELETE_WHERE;
     const NOTED = 'fv-library-undo-noted';
     // A short line in the dock (a favorite saved for many, a folder that could not open).
     let sayTimer = 0;
@@ -1851,14 +1860,14 @@ export function openLibrary(t, options = {}) {
             const target = keptOpen.open, open = button(t('Open edit', '打开剪辑'), () => openEdit(target), 'fv-quiet fv-library-open-edit');
             notes.splice(1, 0, open);
         }
-        if (undoFailure) notes.push(issueButton(t, () => ({where: ['Delete or restore creations', '删除或恢复作品'], message: undoFailure})));
+        if (undoFailure) notes.push(issueButton(t, () => ({where: undoWhere, message: undoFailure})));
         else if (undoNote && keptReport?.text === undoNote) {
             const {text, reasons} = keptReport;
             // The reasons travel as fixed codes in the report's summary: one per creation kept for a reason the user
             // cannot settle (those kept because they are in use are not reported).
             notes.push(issueButton(t, () => ({where: ['Delete or restore creations', '删除或恢复作品'], message: text, facts: {kept_reasons: reasons.join(',')}})));
         }
-        const settle = () => { if (undoRows().length || pictureBin.list().length) { showUndo(); return; } undoNote = null; undoFailure = ''; undoBar.replaceChildren(); undoBar.classList.remove(NOTED); undoBar.hidden = true; };
+        const settle = () => { if (undoRows().length || pictureBin.list().length) { showUndo(); return; } undoNote = null; undoFailure = ''; undoWhere = DELETE_WHERE; undoBar.replaceChildren(); undoBar.classList.remove(NOTED); undoBar.hidden = true; };
         // A line that can run to a second line (why some were kept) gets the selection bar's corners (library.css).
         undoBar.replaceChildren(); undoBar.classList.toggle(NOTED, notes.some(node => node.classList?.contains('fv-library-skipped'))); undoBar.hidden = !deletedCount && !notes.length;
         if (trash) drawTrash();
@@ -1896,7 +1905,7 @@ export function openLibrary(t, options = {}) {
         if (disposed) return;
         if (back) render();
         if (again.length) {
-            undoFailure = t('Could not undo. Try again.', '未能撤销，请重试。');
+            undoWhere = DELETE_WHERE; undoFailure = t('Could not undo. Try again.', '未能撤销，请重试。');
             showUndo();
             if (settled.length) load(false);
             return;
@@ -1931,7 +1940,7 @@ export function openLibrary(t, options = {}) {
         trashView.append(head);
         collection.dataset.empty = String(!blocks.length);
         if (!blocks.length) {
-            const quiet = el('div', null, 'fv-library-trash-empty'); quiet.append(line('trash'), el('span', t('Nothing to bring back.', '没有可以恢复的作品。')));
+            const quiet = el('div', null, 'fv-library-trash-empty'); quiet.append(line('trash'), el('span', t('Nothing to bring back', '没有可以恢复的作品')));
             trashView.append(quiet); return;
         }
         for (const block of blocks) {
@@ -1970,7 +1979,7 @@ export function openLibrary(t, options = {}) {
         if (asked === 1) {
             const row = skipped[0], said = row.reason === 'editor-in-use' ? editsText(t, row.edits, stamp) : null;
             if (said) { keptOpen = said; return said.text; }
-            if (['foreign-files', 'editor-in-use', 'editor-unavailable', 'continuation-in-use', 'in-use'].includes(row.reason)) return refusal(row.reason, row.kept || []);
+            if (['foreign-files', 'editor-in-use', 'editor-unavailable', 'continuation-in-use', 'in-use', 'linked-folder'].includes(row.reason)) return refusal(row.reason, row.kept || []);
         }
         return keptSummary(t, skipped, {selecting});
     }
@@ -2085,6 +2094,7 @@ export function openLibrary(t, options = {}) {
             // What was deleted keeps its Undo; only the part that is still selected is tried again.
             for (const key of removed) picked.delete(key);
             confirming = false;
+            undoWhere = DELETE_WHERE;
             undoFailure = removed.size
                 ? t('{size} could not be deleted. Try again.', '还有 {size} 个未能删除，请重试。', { size: picked.size })
                 : why || t('Could not delete. Try again.', '未能删除，请重试。');
@@ -2279,7 +2289,7 @@ export function openLibrary(t, options = {}) {
                 const row = wanted.shift();
                 try {
                     const response = await api.fetchApi('/freevideo/library/prompt?' + new URLSearchParams({id: row.id}), {signal: abort.signal});
-                    prompts.set(row.id, response.ok ? (await response.json()).prompt || '' : '');
+                    keepPrompt(row.id, response.ok ? await response.json() : null);
                 } catch { prompts.set(row.id, ''); }
                 labelCard(workKey(row), sort === 'new' || sort === 'old');
                 if (++changed % 12 === 0 && round === promptRound) render();
@@ -2301,7 +2311,7 @@ export function openLibrary(t, options = {}) {
     // line, the actions and the play bar fade after 2 s without the mouse or a key and come back with either.
     let viewerMuted = true, idleTimer = 0, infoOpen = false, menuClosedAt = 0;
     const viewerName = row => {
-        const words = String(row.agent?.label || (row.kind === 'image' ? picturePrompt(row) : prompts.get(row.id)) || '').replace(/\s+/g, ' ').trim();
+        const words = String(row.agent?.label || (row.kind === 'image' ? picturePrompt(row) : namedBy(row.id)) || '').replace(/\s+/g, ' ').trim();
         return words ? words.slice(0, 300) : row.kind === 'image' ? t('Image', '图片') : t('Video', '视频');
     };
     function wake() {
@@ -2350,8 +2360,8 @@ export function openLibrary(t, options = {}) {
         const extendButton = viewerAction(t('Extend', '接着生成'), canExtend(row) ? t('Make a longer video from its end', '从结尾继续生成更长的视频') : t('This video cannot be extended', '这条视频不能接着生成'), icon('extend'), () => { closeViewer(); extendSaved(row); });
         extendButton.disabled = !canExtend(row);
         const again = row.preview && secondPassRunner()
-            ? viewerAction(t('Run second pass', '继续二采'), t('Finish the full-resolution video', '从预览继续生成全分辨率视频'), icon('reuse'), () => { closeViewer(); secondPass(row); })
-            : viewerAction(t('Reuse settings', '复用设置'), row.preview ? t('A first-pass preview: finish it first', '这是一采预览，先继续二采') : t('Fill the creation panel with these settings', '把这次的设置填回创作面板'), icon('reuse'), () => { closeViewer(); reuseSaved(row); });
+            ? viewerAction(t('Run second pass', '继续第二遍'), t('Finish the full-resolution video', '从预览继续生成全分辨率视频'), icon('reuse'), () => { closeViewer(); secondPass(row); })
+            : viewerAction(t('Reuse settings', '复用设置'), row.preview ? t('A first-pass preview: finish it first', '这是第一遍预览，先继续第二遍') : t('Fill the creation panel with these settings', '把这次的设置填回创作面板'), icon('reuse'), () => { closeViewer(); reuseSaved(row); });
         if (row.preview && !secondPassRunner()) again.disabled = true;
         foot.append(download);
         // The work's own report, written out after Download as in the details and in Create, when the work kept one.
@@ -2408,7 +2418,7 @@ export function openLibrary(t, options = {}) {
     const fullChanged = () => { viewer.dataset.idle = 'false'; if (isFull()) wake(); };
     document.addEventListener('fullscreenchange', fullChanged);
     // The stage: the creation whole (contain), the next one fading in over the last within 120 ms, so it never flashes black.
-    let stageWatch = null, settled = null;
+    let stageWatch = null, rowWatch = null, settled = null;
     // The thumbnail already drawn for a creation (the rail's card), to stand in on the stage until the creation is in.
     const coverOf = key => { const image = cards.get(key)?.querySelector('.fv-library-picture > img'); return image?.complete && image.naturalWidth > 0 ? image.currentSrc || image.src : ''; };
     const dropLayer = layer => { const gone = layer.querySelector('video'); if (gone) { gone.pause(); gone.removeAttribute('src'); gone.load(); } layer.remove(); };
@@ -2416,7 +2426,7 @@ export function openLibrary(t, options = {}) {
         let ready = null;
         const row = works.get(key); if (!row) return;
         if (viewing === 'compare') { for (const media of viewer.querySelectorAll('video')) { media.pause(); media.removeAttribute('src'); media.load(); } viewer.replaceChildren(); }
-        stageWatch?.disconnect(); stageWatch = null;
+        stageWatch?.disconnect(); stageWatch = null; rowWatch?.disconnect(); rowWatch = null;
         // Only the last fully shown creation fades out; creations clicked past on the way (not yet fully in) go at once,
         // so fast clicks never bring one of them back.
         const old = settled?.isConnected ? settled : null;
@@ -2435,7 +2445,9 @@ export function openLibrary(t, options = {}) {
         close.classList.add('fv-library-viewer-close');
         const name = el('strong', viewerName(row), 'fv-library-viewer-name'); cutTip(name, name.textContent);
         const words = el('div', null, 'fv-library-viewer-words'); words.append(name, spec);
-        bottom.append(words, viewerActions(row, key), info, full, close);
+        // The keys that do not fit beside the name take their own line under it, together.
+        const keys = el('div', null, 'fv-library-viewer-keys'); keys.append(viewerActions(row, key), info, full, close);
+        bottom.append(words, keys);
         const main = el('div', null, 'fv-library-viewer-main'), stage = el('div', null, 'fv-library-viewer-stage');
         const layer = el('div', null, 'fv-layer'); layer.dataset.key = key;
         let media;
@@ -2495,11 +2507,16 @@ export function openLibrary(t, options = {}) {
         prev.classList.add('fv-library-viewer-prev'); nextButton.classList.add('fv-library-viewer-next');
         prev.hidden = at <= 0; nextButton.hidden = at < 0 || at >= list.length - 1;
         main.append(stage, prev, nextButton, bottom);
+        // The creation ends above the row, however many lines the row takes (a frame later, so the observers stay quiet).
+        rowWatch = new ResizeObserver(() => requestAnimationFrame(() => main.style.setProperty('--fv-viewer-row', `${bottom.offsetHeight}px`)));
+        rowWatch.observe(bottom);
         const panel = el('aside', null, 'fv-library-viewer-panel'); panel.setAttribute('aria-label', t('Info', '信息'));
         panel.append(promptBox, run); run.open = true; panel.hidden = !infoOpen;
         const hadFocus = viewer.contains(document.activeElement);
         viewer.replaceChildren(main, panel); viewer.hidden = false;
         toggleInfo(infoOpen);
+        // Set now too, so the first frame of the next creation is already sized for its row.
+        main.style.setProperty('--fv-viewer-row', `${bottom.offsetHeight}px`);
         if (hadFocus) (isFull() ? close : full).focus({preventScroll: true});
         if (row.kind !== 'image' && !compatView()) media.play().catch(() => {});
         wake();
@@ -2566,7 +2583,7 @@ export function openLibrary(t, options = {}) {
         const rowsOf = [
             [t('Size', '尺寸'), a.kind === 'image' ? pictureDimensions(a) : dimensions(a), b.kind === 'image' ? pictureDimensions(b) : dimensions(b)],
             ...settingRows,
-            [t('Prompt', '提示词'), snippet(prompts.get(a.id)) || '—', snippet(prompts.get(b.id)) || '—']];
+            [t('Prompt', '提示词'), snippet(namedBy(a.id)) || '—', snippet(namedBy(b.id)) || '—']];
         for (const [name, x, y] of rowsOf) {
             const tr = el('tr'); if (x !== y) tr.dataset.differs = 'true';
             // A level from a preview keeps its words in brackets together (holdNote).

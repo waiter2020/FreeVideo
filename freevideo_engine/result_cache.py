@@ -190,8 +190,7 @@ def request_key(prompt, seed, canvas, sampling_plan, extra, machine, resources, 
     try:
         root = Path(machine['root'])
         code = phase('code', lambda: {'engine': tree(Path(source) / 'freevideo_engine', code=True),
-                'vdn': tree(machine['vdn_root'], code=True),
-                'encoder': tree(Path(machine['comfy_root']) / 'comfy', code=True)})
+                'vdn': tree(machine['vdn_root'], code=True)})  # the text encoder is part of the engine tree
         models = phase('models', lambda: {key: tree(machine[key]) for key in ('cache', 'base', 'checkpoint')})
         from .model_components import selected_files, selected_identity
         from .model_components_generation import AUDIO_VAE, VIDEO_VAE

@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import signal
 import subprocess
+from .log_tail import tail as log_tail
 import sys
 import tempfile
 import time
@@ -71,7 +72,7 @@ def mps_client_device(pipe, log, device):
                             capture_output=True, text=True, timeout=180)
     if result.returncode:
         raise RuntimeError('An MPS client of ' + str(pipe) + ' could not start: '
-                           + (result.stderr or '')[-400:])
+                           + log_tail(result.stderr or '', 400))
     return result.stdout.strip().splitlines()[-1]
 
 def stop_process(proc):
@@ -244,7 +245,7 @@ def measure(args, command, descriptor):
     source_files = sorted((repo / 'freevideo_engine').glob('*.py')) + sorted((repo / 'scripts').glob('*.py'))
     source_files += sorted((repo / 'scripts').glob('*.sh'))
     source_files += sorted((repo / 'tests').glob('*.py'))
-    source_files += sorted((repo / 'comfy_nodes').rglob('*.py')) + sorted((repo / 'profiles').rglob('*.json'))
+    source_files += sorted((repo / 'profiles').rglob('*.json'))
     source_files += sorted((repo / 'freevideo_engine').glob('*.json'))
     plan['source_sha256'] = {}
     for path in source_files:

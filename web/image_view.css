@@ -51,7 +51,7 @@ dialog.fv-studio.fv-image:not([open]){display:none!important}
 :is(.fv-iv,.fv-work-column) .fv-iv-panel-head{flex:none;display:flex;align-items:center;gap:4px;height:52px;padding:0 8px 0 16px}
 :is(.fv-iv,.fv-work-column) .fv-iv-panel-title{margin:0;font-size:var(--fv-fs-3,16px);font-weight:600;color:var(--fv-fg);white-space:nowrap}
 :is(.fv-iv,.fv-work-column) .fv-iv-count{margin-left:8px;font-size:var(--fv-fs-1,12px);color:var(--fv-fg3)}
-.fv-iv .fv-iv-panel-scroll{flex:1;min-height:0;overflow:auto;overscroll-behavior:contain;scrollbar-width:thin;scrollbar-color:var(--fv-line2) transparent}
+.fv-iv .fv-iv-panel-scroll{flex:1;min-height:0;overflow:auto;overscroll-behavior:contain;scrollbar-width:thin;scrollbar-color:var(--fv-scroll) transparent}
 /* The create column never scrolls sideways: its rows shrink, wrap or keep icons only. */
 .fv-iv .fv-iv-left .fv-iv-panel-scroll{overflow-x:hidden}
 :is(.fv-iv,.fv-work-column) .fv-iv-panel-foot{flex:none;padding:8px 16px 16px;border-top:1px solid var(--fv-line)}
@@ -161,7 +161,7 @@ dialog.fv-studio.fv-image:not([open]){display:none!important}
 :is(.fv-iv,.fv-work-column,.fv-sc-col) .fv-iv-prompt-bar .fv-iv-enhance-tool[aria-pressed=true]{color:var(--fv-accent-ink)}
 /* While the count shows (from 1600 characters) the row's keys keep their icons only (their hover cards name them), so
    the count, Clear and Expand fit on the row's one line. */
-:is(.fv-iv,.fv-work-column,.fv-sc-col) .fv-iv-prompt-bar:is([data-compact=true],[data-hx-cnt]) .fv-iv-text-btn .fv-iv-btn-label{display:none}
+:is(.fv-iv,.fv-work-column,.fv-sc-col) .fv-iv-prompt-bar[data-compact=true] .fv-iv-text-btn .fv-iv-btn-label{display:none}
 /* the helper's status line (with its report button) only while the helper is on */
 .fv-iv .fv-image-enhance:not([data-hx-chk],[data-reverse=true]) .fv-enhance-status{display:none}
 .fv-iv .fv-image-enhance[data-off=true] :is(.fv-enhance-bar,.fv-enhance-status,.fv-enhance-install){display:none}
@@ -180,8 +180,6 @@ dialog.fv-studio.fv-image:not([open]){display:none!important}
 :is(.fv-iv,.fv-work-column,.fv-sc-col) .fv-iv-prompt-bar .fv-ed-expand:active{transform:scale(.96);transition-duration:0s}
 :is(.fv-iv,.fv-work-column,.fv-sc-col) .fv-iv-prompt-bar .fv-iv-enhance-tool:not([aria-pressed=true]){color:var(--fv-fg2)}
 :is(.fv-iv,.fv-work-column,.fv-sc-col) .fv-iv-prompt-bar .fv-iv-text-btn{height:28px;padding:0 8px;font-size:var(--fv-fs-1,12px);color:var(--fv-fg3)}
-/* The count (shown from 1600 characters) stays on one line at its full width; the empty space before it gives way first. */
-.fv-iv .fv-iv-prompt-count{flex:none;white-space:nowrap;font-size:var(--fv-fs-1,12px);color:var(--fv-fg3);font-variant-numeric:tabular-nums}
 
 /* references */
 .fv-iv .fv-iv-refs{display:grid;grid-template-columns:repeat(6,1fr);gap:4px;margin-top:8px}
@@ -277,7 +275,7 @@ dialog.fv-studio.fv-image:not([open]){display:none!important}
 :is(.fv-iv,.fv-work-column) .fv-iv-slot .fv-iv-icon{width:15px;height:15px}
 .fv-iv .fv-iv-slot-tx{flex:1;min-width:0;overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;line-height:16px}
 .fv-iv .fv-iv-slot[data-whole]{height:auto;min-height:40px;padding-top:8px;padding-bottom:8px;align-items:flex-start}
-.fv-iv .fv-iv-slot[data-whole] .fv-iv-slot-tx{display:block;-webkit-line-clamp:unset;-webkit-user-select:text;user-select:text}
+.fv-iv .fv-iv-slot[data-whole] .fv-iv-slot-tx{display:block;text-wrap:pretty;-webkit-line-clamp:unset;-webkit-user-select:text;user-select:text}
 .fv-iv .fv-iv-slot[data-kind=note]{background:rgb(var(--fv-solid3))}
 .fv-iv .fv-iv-folder-say,.fv-iv .fv-iv-folder-path{display:block}
 .fv-iv .fv-iv-folder-path{overflow-wrap:anywhere}
@@ -450,7 +448,7 @@ dialog.fv-studio.fv-image:not([open]){display:none!important}
 :is(.fv-iv,.fv-work-column) .fv-iv-chips{flex:none;display:flex;flex-wrap:wrap;gap:4px 8px;padding:0 12px 8px}
 :is(.fv-iv,.fv-work-column) .fv-iv-chips::-webkit-scrollbar{display:none}
 :is(.fv-iv,.fv-work-column) .fv-iv-works>.fv-iv-menu{right:48px;top:92px}
-:is(.fv-iv,.fv-work-column) .fv-iv-works-body{flex:1;min-height:0;display:flex;flex-direction:column;overflow:auto;overscroll-behavior:contain;padding:0 12px 12px;scrollbar-width:thin;scrollbar-color:var(--fv-line2) transparent}
+:is(.fv-iv,.fv-work-column) .fv-iv-works-body{flex:1;min-height:0;display:flex;flex-direction:column;overflow:auto;overscroll-behavior:contain;padding:0 12px 12px;scrollbar-width:thin;scrollbar-color:var(--fv-scroll) transparent}
 :is(.fv-iv,.fv-work-column) .fv-iv-day{position:sticky;top:0;z-index:2;display:flex;align-items:center;gap:8px;height:32px;margin:0 -12px;padding:0 12px;font-size:var(--fv-fs-1,12px);font-weight:600;color:var(--fv-fg3);
   background:linear-gradient(rgb(var(--fv-tint) / .92) 70%,rgb(var(--fv-tint) / 0))}
 :root[data-glass=solid] .fv-iv .fv-iv-day,:root.lite .fv-iv-day{background:rgb(var(--fv-solid2))}
@@ -579,7 +577,8 @@ dialog.fv-studio.fv-image:not([open]){display:none!important}
 :is(.fv-iv,.fv-work-column) .fv-iv-qthumb .fv-iv-icon{width:16px;height:16px}
 :is(.fv-iv,.fv-work-column) .fv-iv-qtx{min-width:0;display:flex;flex-direction:column;gap:4px}
 :is(.fv-iv,.fv-work-column) .fv-iv-qtx b{font-size:var(--fv-fs-2,13px);font-weight:500;color:var(--fv-fg);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-:is(.fv-iv,.fv-work-column) .fv-iv-qtx small{font-size:var(--fv-fs-1,12px);color:var(--fv-fg3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+:is(.fv-iv,.fv-work-column) .fv-iv-qtx small{font-size:var(--fv-fs-1,12px);color:var(--fv-fg3)}
+:is(.fv-iv,.fv-work-column) .fv-iv-qpart{display:inline-block;max-width:100%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;vertical-align:top}
 :is(.fv-iv,.fv-work-column) .fv-iv-qrow[data-status=failed] .fv-iv-qtx small,:is(.fv-iv,.fv-work-column) .fv-iv-qrow[data-status=interrupted] .fv-iv-qtx small{color:var(--fv-warn)}
 :is(.fv-iv,.fv-work-column) .fv-iv-qrow[data-status=running] .fv-iv-qtx small{color:var(--fv-accent-ink)}
 :is(.fv-iv,.fv-work-column) .fv-iv-qbar{position:absolute;left:68px;right:12px;bottom:4px;height:2px;border-radius:var(--fv-r-xs);background:var(--fv-line2);overflow:hidden}
@@ -681,7 +680,7 @@ dialog.fv-studio.fv-image:not([open]){display:none!important}
 :is(.fv-image,.fv-video-model-menu) .fv-iv-mopt{position:relative;display:flex;align-items:center;gap:8px;min-height:48px;padding:4px 8px;border-radius:var(--fv-rad-ctl,12px);cursor:pointer;outline:none}
 :is(.fv-image,.fv-video-model-menu) .fv-iv-mopt:hover,:is(.fv-image,.fv-video-model-menu) .fv-iv-mopt:focus-visible,:is(.fv-image,.fv-video-model-menu) .fv-iv-mopt:focus{background:var(--fv-ctl-hover)}
 :is(.fv-image,.fv-video-model-menu) .fv-iv-mopt[aria-disabled=true]{opacity:.5;cursor:default}
-:is(.fv-image,.fv-video-model-menu) .fv-iv-mopt-mark{width:16px;height:16px;flex:none;color:var(--fv-accent-ink);visibility:hidden}
+:is(.fv-image,.fv-video-model-menu) .fv-iv-mopt-mark{width:16px;height:16px;flex:none;color:var(--fv-accent-ink);visibility:hidden;display:grid;place-items:center}
 :is(.fv-image,.fv-video-model-menu) .fv-iv-mopt[aria-selected=true] .fv-iv-mopt-mark{visibility:visible}
 :is(.fv-image,.fv-video-model-menu) .fv-iv-mopt-tx{flex:1;min-width:0;display:flex;flex-direction:column;gap:0}
 :is(.fv-image,.fv-video-model-menu) .fv-iv-mopt-tx b{font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -691,7 +690,7 @@ dialog.fv-studio.fv-image:not([open]){display:none!important}
 :is(.fv-image .fv-iv-mlist,.fv-video-model-menu) .fv-iv-mopt-act{min-height:0;height:28px;padding:0 12px;border:0;border-radius:var(--fv-r-sm);background:var(--fv-accent-soft);color:var(--fv-accent-ink);font:600 var(--fv-fs-1,12px)/1 var(--fv-font,system-ui);cursor:pointer}
 :is(.fv-image .fv-iv-mlist,.fv-video-model-menu) .fv-iv-mopt-act:hover{filter:brightness(1.15)}
 :is(.fv-image .fv-iv-mlist,.fv-video-model-menu) .fv-iv-icon{fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
-:is(.fv-image,.fv-video-model-menu) .fv-iv-mopt .fv-iv-mpick-bar{left:32px;right:12px;bottom:4px}
+.fv-video-model-menu .fv-iv-mopt .fv-iv-mpick-bar{left:32px;right:12px;bottom:4px}
 @media(max-width:720px){:is(.fv-iv,.fv-video-model-picker) .fv-iv-mpick{height:44px}:is(.fv-iv,.fv-video-model-picker) .fv-iv-mpick-act{min-height:0;height:32px}:is(.fv-image,.fv-video-model-menu) .fv-iv-mopt{min-height:52px}:is(.fv-image .fv-iv-mlist,.fv-video-model-menu) .fv-iv-mopt-act{height:44px}}
 :is(.fv-iv,.fv-video-model-picker) .fv-iv-mpick:is([data-state=missing],[data-state=failed]) .fv-iv-mpick-status span{display:none}
 .fv-video-model-picker{min-width:0}
@@ -702,6 +701,12 @@ dialog.fv-studio.fv-image:not([open]){display:none!important}
 .fvs-chip.fv-video-model-picker .fv-iv-mpick{height:100%;min-width:0}
 .fv-studio.fv-create .fv-sc-section .fv-video-model-picker.fvs-chip{display:block;height:auto;max-width:none}
 .fv-sc-section .fv-video-model-picker.fvs-chip .fv-iv-mpick{height:40px}
+.fv-image .fv-iv-mopt-state{width:16px;height:16px;flex:none;display:grid;place-items:center;color:var(--fv-fg3)}
+.fv-image .fv-iv-mopt-state>*{display:block;width:16px;height:16px}
+.fv-image .fv-iv-mopt[data-state=ready] .fv-iv-mopt-state{color:var(--fv-ok,#4fd39a)}
+.fv-image .fv-iv-mopt[data-state=failed] .fv-iv-mopt-state{color:var(--fv-warn)}
+.fv-image .fv-iv-mopt[data-state=downloading] .fv-iv-mopt-state{color:var(--fv-accent-ink)}
+.fv-image .fv-iv-mopt .fv-iv-mpick-bar{left:56px;right:12px;bottom:4px}
 /* visual alignment: one inner edge per column, boxed small tools, centred empty states, a ring that keeps the column */
 :is(.fv-iv,.fv-work-column) .fv-iv-works-tools>.fv-iv-icon-btn{background:var(--fv-ctl-bg);box-shadow:inset 0 0 0 1px var(--fv-line)}
 :is(.fv-iv,.fv-work-column) .fv-iv-works-tools>.fv-iv-icon-btn:hover{background:var(--fv-ctl-hover)}
@@ -823,11 +828,7 @@ dialog.fv-studio.fv-image:not([open]){display:none!important}
 .fv-iv-lbar .fv-iv-lbox-input{position:static;flex:1;width:auto;height:44px;margin:0;box-shadow:none;padding:0 12px;border:1px solid var(--fv-line,rgb(255 255 255 / .16));
   border-radius:var(--fv-r-sm,8px);background:var(--fv-ctl-bg,transparent);color:inherit;font:inherit;font-size:16px}
 .fv-iv-lbar-done{flex:none;min-width:64px;height:44px;border:0;border-radius:var(--fv-r-sm,8px);background:var(--fv-accent,#4c8dff);color:#fff;font:inherit;font-weight:600}
-.fv-iv-lhint{position:fixed;z-index:2147483000;padding:4px 8px;border-radius:var(--fv-r-sm,8px);background:var(--fv-shell-bg,#0b121c);color:var(--fv-fg,#fff);font-size:var(--fv-fs-1,12px);
-  box-shadow:0 4px 14px rgb(0 0 0 / .3);pointer-events:none;animation:fv-iv-lhint 1.6s ease forwards}
-@keyframes fv-iv-lhint{0%,70%{opacity:1}100%{opacity:0}}
-@media(prefers-reduced-motion:reduce){.fv-iv-lhint{animation:none}}
-:root[data-theme=light] .fv-iv-lbar,:root[data-theme=light] .fv-iv-lhint{box-shadow:0 4px 14px rgb(30 40 60 / .18)}
+:root[data-theme=light] .fv-iv-lbar{box-shadow:0 4px 14px rgb(30 40 60 / .18)}
 /* Prompt from a picture or video: the key beside Expand (24 px wide, two closer to the row so the words of References, Sketch and Enhance still fit in Chinese); Stop while it runs; grey while the queue runs. */
 .fv-iv .fv-iv-prompt-bar .fv-iv-reverse-tool{flex:none;width:24px;height:28px;min-width:24px;margin-left:-2px;color:var(--fv-fg2)}
 .fv-iv .fv-iv-prompt-bar .fv-iv-reverse-tool[aria-disabled=true]{opacity:.4;cursor:not-allowed}

@@ -1,6 +1,6 @@
 """Agent discovery and admission for installed local image packages."""
 from ..image_gen import image_model, image_pack
-from ..image_gen.service import H3_MAX_AREA, H3_MAX_SIDE, MAX_IMAGES, MOSS_MAX_SIDE
+from ..image_gen.service import H3_MAX_IMAGES, MAX_IMAGES
 from ..model_packages import valid_package_id
 
 
@@ -15,11 +15,41 @@ def dimensions(family, spec):
     return image_model.at_least_four_megapixels(family, width, height)
 
 
+def preferred_family(spec):
+    """Prefer a family that can honor the request without downscaling or dropping inputs."""
+    if spec.get('people') or spec.get('mask') or spec.get('loras'):
+        return image_model.QWEN
+    if (len(spec.get('images') or ()) > MAX_IMAGES
+            or spec['width'] * spec['height'] > image_model.MOST_PIXELS[image_model.QWEN]):
+        return image_model.H3
+    return None
+
+
+def family_for(port, spec, selected=None):
+    """Use the same family when planning an image and when dispatching it."""
+    from .jobs import IMAGE_ERRORS, JobError
+    if selected is not None:
+        return selected['family']
+    preferred = preferred_family(spec)
+    model = port.image_model(spec.get('model'), prefer=preferred)
+    if model == image_model.MOSS and not spec.get('model') and (preferred == image_model.QWEN or spec.get('images')):
+        # MOSS-Image takes text alone. A reference picture needs one of the other installed families.
+        for other in (image_model.QWEN,) if preferred == image_model.QWEN else (image_model.H3, image_model.QWEN):
+            model = port.image_model(None, prefer=other)
+            if model != image_model.MOSS:
+                break
+        else:
+            raise JobError('pack_missing', IMAGE_ERRORS['pack_missing'])
+    if (spec.get('mask') or spec.get('loras') and not spec.get('model')) and model != image_model.QWEN:
+        raise JobError('pack_missing', IMAGE_ERRORS['pack_missing'])
+    return model
+
+
 def _limits(family):
     qwen = family == image_model.QWEN
-    max_side = {image_model.H3: H3_MAX_SIDE, image_model.MOSS: MOSS_MAX_SIDE, image_model.QWEN: 2048}[family]
-    return dict(max_references=0 if family == image_model.MOSS else MAX_IMAGES,
-                min_side=256, max_side=max_side, compose_people=qwen, loras=qwen,
+    references = {image_model.H3: H3_MAX_IMAGES, image_model.MOSS: 0, image_model.QWEN: MAX_IMAGES}
+    return dict(max_references=references[family], min_side=256, max_side=image_model.MOST_SIDE,
+                max_pixels=image_model.MOST_PIXELS[family], compose_people=qwen, loras=qwen, mask=qwen,
                 tiers=['standard', 'high'] if not qwen else [])
 
 
@@ -65,16 +95,13 @@ def _incompatible(row, spec):
         return '/people', 'an image package supporting people composition'
     if spec.get('loras') and not limits['loras']:
         return '/loras', 'an image package supporting LoRAs'
+    if spec.get('mask') and not limits['mask']:
+        return '/mask', 'a Qwen image package for masked editing'
     if (isinstance(metadata, dict) and metadata.get('cast_card') and metadata.get('cast_part') == 'back'
             and family != image_model.QWEN):
         return '/model_selection', 'a Qwen image package for a character back view'
     if len(spec['images']) > limits['max_references']:
         return '/images', 'at most %d reference images for this package' % limits['max_references']
-    width, height = dimensions(family, spec)
-    if not all(limits['min_side'] <= side <= limits['max_side'] for side in (width, height)):
-        return '/model_selection', 'an image package supporting the requested dimensions'
-    if family == image_model.H3 and width * height > H3_MAX_AREA * 1.05:
-        return '/model_selection', 'an image package supporting the requested area'
     return None
 
 
@@ -97,7 +124,9 @@ def resolve(port, spec):
         candidates = [item for item in rows if item['ready'] and _incompatible(item, spec) is None]
         if not candidates:
             fail('/model_selection', 'a ready local image package that supports this request')
-        row = min(candidates, key=lambda item: (not item['active'], FAMILY_ORDER.index(item['family']), item['id']))
+        preferred = preferred_family(spec)
+        row = min(candidates, key=lambda item: (item['family'] != preferred, not item['active'],
+                                                FAMILY_ORDER.index(item['family']), item['id']))
     if selection.get('revision', row['revision']) != row['revision']:
         fail('/model_selection/revision', 'the current revision of the selected image package; refresh the model catalog or plan')
     return used(row['id'], row['family'], row['revision'])

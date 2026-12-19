@@ -25,19 +25,20 @@ import { createPreviewScene } from './preview_scene.js?v=20261115-still';
 import { animateDetails, closeDialog } from './motion.js';
 import { openLibrary, setDefaultUpscale, setDefaultUpscaleWork, videoThumbnailURL, admittedFrames, upscaleTimes } from './library.js';
 import { createUpscaleOffer, upscaleChoices, UPSCALE_USE, UPSCALE_QUEUED, UPSCALE_FAILED } from './upscale_offer.js';
+import { attachRunDevice, deviceTaskSent } from './run_device.js';
 import { createStudioQueue, randomSeed, turnNodeOn } from './studio_queue.js';
 import { isNetworkTypeError, connectionLostText, wrappedFetchOnly } from './browser_extension.js';
-import { newEngineExit, engineExitText, watchEngineExit, refreshLoopStalls } from './engine_exit.js';
+import { newEngineExit, engineExitText, watchEngineExit, refreshLoopStalls, stoppedFromLauncher, stoppedFromLauncherText } from './engine_exit.js';
 import { attachReferencePicker, referenceItems, enhancementMedia, syncReferencePrompt, referenceInputs, mentionAt, handleNames, mediaRows, withoutReferenceGaps, requestRow } from './prompt_references.js';
 import { attachTermSuggest } from './prompt_terms.js';
 import { problem as timedProblem, timedText, parse as timedParse } from './timed_prompt.js';
-import { castInRows, expandCast, mentionHandle, mentionState, mentionedIds, restoreCast, withCharacter, MAX_PICTURES_EACH } from './cast_mention.js';
+import { castInRows, castLeftOut, expandCast, mentionHandle, mentionState, mentionedIds, restoreCast, withCharacter, MAX_PICTURES_EACH } from './cast_mention.js';
 import { attachMentionOverlay } from './cast_overlay.js';
 import { openCastLibrary } from './cast_source.js';
 import { uploadMedia } from './media_upload.js';
 import { reconcileLoraTriggers, promptLines } from './lora_triggers.js';
 import { batchMedia, AT_WORD } from './batch_line_media.js';
-import { createVerdicts, describeVerdict, feedbackDraft } from './lora_check.js';
+import { createVerdicts, describeVerdict, feedbackDraft, identify } from './lora_check.js';
 import { FAST_EFFORT, FAST_OPTION_TEXT, continuationUpscale, createSamplingEffort, effortFor, effortsFrom, fastAnswered, fastOfferOf, fastUnavailableText, passSwitch, stepCacheOf, upscaleOf, withFastLevel } from './sampling_effort.js';
 import { fastPackControl } from './fast_pack.js';
 import { createPanelShell } from './panel_shell.js';
@@ -59,7 +60,7 @@ import { createPromptEnhancer, queueBusyWhy } from './prompt_enhance.js';
 import { requestText, shownRewrite } from './prompt_sections.js';
 import { createRequestAssets, enabledLoras, referenceFiles } from './request_assets.js';
 import { promptDraftTrouble, rememberPromptDraft, restorePromptDraft, savePromptDraft, trackPromptDraft, watchPromptDraftTrouble } from './prompt_draft.js';
-import { canvasDimensions, imageSizeSelection } from './studio_size.js';
+import {canvasDimensions, imageSizeSelection, fittedDimensions, shapeWithoutImage} from './studio_size.js';
 import { aboutTime, createCapabilityView, capabilityContext, setupNote } from './capability_view.js';
 import { createOtherUsageNotice } from './other_usage.js';
 import { openEditorView } from './editor_loader.js';
@@ -69,7 +70,7 @@ const studioShapes = t => [...frameShapes(t), ...[[4, 3], [3, 4], [3, 2], [2, 3]
 import { createFirstRunGuide, createFirstStart } from './first_run_guide.js';
 import { SHOWCASE_SCENE } from './entry_showcase.js';
 import { registerTourWorkspace, triggerFeatureTour, offerVersionTour } from './feature_tour.js';
-import { createStudioLength, savedSeconds } from './studio_length.js?v=20261011-length';
+import { createStudioLength, savedSeconds } from './studio_length.js?v=20261208-limit2';
 import { firstFrameRow } from './first_frame_row.js';
 import { createReplacePerson, swapMissingText } from './replace_person.js';
 import { swapState, swapMissing, effectiveRows, prepareSwapLora, releaseSwapLora, peopleOf, swapLoraNames } from './replace_state.js';
@@ -78,6 +79,7 @@ import { createStudioChain, chainPosition, chainParts, chainSplit, composePartTe
 import { activeOriginal, checkOriginal, lockMark, blockOriginal, originalBlocked, usesOriginal, referenceRow, partsNeedTwoPassText } from './audio_original.js';
 import { joiningText, waitingText } from './chain_support.js';
 import { createExtendState, extendText, extendSourceProblem, extendSourceState, readExtendRecord, extendSnapshot, mountExtendThumbnail, videoUnavailableText } from './studio_extend.js';
+import { missingFrom, nextAfterGone } from './stage_gone.js';
 import { topDialog, isolateDialogKeys, listenDialogKey, routeDialogKey } from './dialog_keys.js';
 import { createPassMode } from './pass_mode.js';
 import { createConsole, durationStepper, tip, glyph } from './studio_console.js';
@@ -225,7 +227,7 @@ function createChainPartList(t, save, {onShow = () => {}, onHide = () => {}, red
         if (editing) finish(editing, true);
         editing = row; clearTimeout(timers.get(row.part.id)); timers.delete(row.part.id); tag(row, '');
         const editor = row.editor = el('textarea', null, 'fv-chain-part-editor');
-        editor.maxLength = 20000; editor.value = row.draft = row.part.text;
+        editor.value = row.draft = row.part.text;
         editor.setAttribute('aria-label', t('Part {part} prompt', '第 {part} 段提示词', { part: row.part.index + 1 }));
         editor.addEventListener('input', () => { row.draft = editor.value; });
         listenDialogKey(editor, 'keydown', event => {
@@ -525,7 +527,7 @@ export function loraPanel(node, panel, {promptNode = null} = {}) {
                 { const said = strengthSaid.get(index); if (said.name !== row.name || said.value !== Number(row.strength ?? 1)) { said.text = ''; said.name = row.name; } }
                 const {input: strength, mark: strengthMark, restore: restoreStrengthNote} = loraStrengthBox(row.strength ?? 1, () => { if (strength.value !== '') { row.strength = Number(strength.value); write(rows); } }, strengthSaid.get(index));
                 strength.setAttribute('aria-label', t('LoRA strength', 'LoRA 强度'));
-                const trigger = el('input', null, 'fv-lora-trigger'); trigger.type = 'text'; trigger.maxLength = 300;
+                const trigger = el('input', null, 'fv-lora-trigger'); trigger.type = 'text';
                 trigger.dataset.name = row.name;
                 trigger.placeholder = t('Trigger words', '触发词'); trigger.setAttribute('aria-label', trigger.placeholder);
                 trigger.value = drafts.get(row.name) ?? triggerEntry(row.name).data?.words ?? '';
@@ -562,7 +564,8 @@ export function loraPanel(node, panel, {promptNode = null} = {}) {
                 };
                 let marked = null;
                 const mark = verdict => {
-                    const stamp = JSON.stringify(verdict);
+                    // The size and hash arrive when the details are opened; they change nothing shown, so they redraw nothing.
+                    const stamp = JSON.stringify({...verdict, file: undefined});
                     if (stamp === marked) return;
                     marked = stamp;
                     const described = describeVerdict(verdict, t);
@@ -582,7 +585,9 @@ export function loraPanel(node, panel, {promptNode = null} = {}) {
                         const draft = feedbackDraft(row.name, verdict, described, t);
                         window.open(feedbackIssueURL(draft.text, productVersion(), draft.diagnostics, draft.title), '_blank', 'noopener');
                     });
+                    if (described.missing) { problem.replaceChildren(el('p', t('Cannot be used: ', '不能使用：') + described.reason)); if (row.enabled !== false) queueMicrotask(() => disableUnusable(row.name)); return; }
                     fold.append(el('summary', t('Details', '详情')), why, report);
+                    fold.ontoggle = () => { if (fold.open) identify((path, options) => api.fetchApi(path, options), row.name, verdict, report); };
                     problem.replaceChildren(el('p', (verdict.reason === 'int8-unmergeable' ? '' : t('Cannot be used: ', '不能使用：')) + described.reason), fold);
                     if (row.enabled !== false) queueMicrotask(() => disableUnusable(row.name));
                 };
@@ -837,7 +842,8 @@ export function openStudio(node, {extendFrom = null} = {}) {
         const foldLeft = fold('left'); body.foldLeft = foldLeft; body.settingsRail = settingsRail; works.append(worksRail);
         body.dataset.cols = '3';
         controls.classList.add('fv-glass', 'fv-g2'); works.classList.add('fv-glass', 'fv-g2');
-        panelShell.api = createPanelShell({body, left: controls, right: works, stage: output, panels, save: () => writeLocal('freevideo.studio.panels', panels)});
+        panelShell.api = createPanelShell({body, left: controls, right: works, stage: output, panels, save: () => writeLocal('freevideo.studio.panels', panels),
+            dockLeftFrom: 960});
         panelShell.api.paint();
         body.studioPanels = panelShell.api;
     }
@@ -866,8 +872,7 @@ export function openStudio(node, {extendFrom = null} = {}) {
     const castAssets = () => { const owner = upstream(node, 'media'); const field = owner && widget(owner, 'assets'); return field ? {owner, field} : null; };
     // The library's own upload of a picture goes to the same streaming upload the media panel uses.
     const castUpload = file => uploadMedia(api, file);
-    const castBlocked = reason => ({people: t('Up to 3 characters', '最多 3 个角色'), props: t('Up to 2 props', '最多 2 个道具'), full: t('Up to 32 references', '参考素材最多 32 个'),
-        continued: t('No room left when extending', '接续段位置已满')}[reason] || '');
+    const castBlocked = reason => ({full: t('Up to 32 references', '参考素材最多 32 个')}[reason] || '');
     const castPending = new Map();
     // The feature tour's "try it": one example into this panel's media list, prompt and settings.
     const canTryTour = entry => !busy && !queued && !capturing && (!entry.prompt || !linked(node, 'text'))
@@ -901,7 +906,7 @@ export function openStudio(node, {extendFrom = null} = {}) {
         const {applyTourExample} = await import('./tour_try.js');
         const target = castAssets();
         const result = await applyTourExample({node, api, cn, rows: () => mediaRows(node), canApply: canTryTour,
-            setPrompt: text => { set(node, 'text', text); prompt.value = text; placeholder(); castOverlay.refresh(); },
+            setPrompt: text => { set(node, 'text', text); prompt.value = text; placeholder(); castOverlay.refresh(); announceCast(); },
             // Two-pass and preview settle into one pass mode, whichever of the two the example lists first.
             setSetting: (name, input) => {
                 if (['quality', 'two_pass', 'preview', 'base_steps'].includes(name)) holdPreview(false);
@@ -950,7 +955,7 @@ export function openStudio(node, {extendFrom = null} = {}) {
         const places = (sceneLibrary?.list() || []).map(card => ({...card, kind: 'setting'}));
         const objects = (propLibrary?.list() || []).map(card => ({...card, kind: 'prop'}));
         return [...castLibrary.list(), ...places, ...objects].filter(card => card.name).map(card => {
-            const state = mentionState(rows, card, Math.min(MAX_PICTURES_EACH, Number(card.images) || 0), {continued: Boolean(extension.source)});
+            const state = mentionState(rows, card, Math.min(MAX_PICTURES_EACH, Number(card.images) || 0));
             return {id: card.id, name: card.name, handle: mentionHandle(rows, card, castPending), thumb: card.thumbnail?.file ? view(card.thumbnail.file) : card.thumbnail?.url || '',
                 ...(card.kind === 'setting' ? {setting: true} : card.kind === 'prop' ? {prop: true} : {}), blocked: state.ok ? '' : castBlocked(state.reason) || true};
         });
@@ -961,13 +966,13 @@ export function openStudio(node, {extendFrom = null} = {}) {
         if (castInRows(mediaRows(node)).some(entry => entry.id === person.id)) return true;
         const library = person.setting ? sceneLibrary : person.prop ? propLibrary : castLibrary;
         if (!library) return false;
-        if (!mentionState(mediaRows(node), {id: person.id, ...(person.setting ? {kind: 'setting'} : person.prop ? {kind: 'prop'} : {})}, 1, {continued: Boolean(extension.source)}).ok) return false;
+        if (!mentionState(mediaRows(node), {id: person.id, ...(person.setting ? {kind: 'setting'} : person.prop ? {kind: 'prop'} : {})}, 1).ok) return false;
         const typed = person.handle || person.name;
         castPending.set(person.id, typed);
         library.get(person.id).then(card => {
             if (disposed) return;
             const rows = mediaRows(node), target = castAssets();
-            if (!target || !mentionState(rows, card, undefined, {continued: Boolean(extension.source)}).ok) return;
+            if (!target || !mentionState(rows, card).ok) return;
             target.field.value = JSON.stringify(withCharacter(rows, card, typed));
             target.owner.graph?.change?.();
             window.dispatchEvent(new CustomEvent('freevideo-media', {detail: target.owner.id}));
@@ -1012,15 +1017,26 @@ export function openStudio(node, {extendFrom = null} = {}) {
     const terms = attachTermSuggest(prompt, {t, host: dialog, suppressed: () => !!mentionAt(prompt.value, prompt.selectionStart, prompt.selectionEnd, handleNames(castChoices()))});
     cleanup.push(() => terms.dispose());
     const castOverlay = attachMentionOverlay(prompt, {people: () => castInRows(mediaRows(node))});
+    // A mentioned card that does not come along whole says so under the box.
+    const castNote = el('p', '', 'fv-prompt-cast-note'); castNote.hidden = true; castNote.setAttribute('role', 'status');
+    promptTools.before(castNote);
+    const showCastNote = () => {
+        const {voices} = castLeftOut(prompt.value, mediaRows(node), {continued: Boolean(extension.source)});
+        const said = voices.length ? t('A request takes up to 3 character voices, so the voice of {names} is not used this time.', '一次请求最多带 3 个角色的声音，{names} 的声音这次不使用。', {names: voices.join(t(', ', '、'))}) : '';
+        if (castNote.textContent !== said) castNote.textContent = said;
+        castNote.hidden = !said;
+    };
     // The library's entry row rings the characters this prompt uses.
     let castShown = '';
     const announceCast = () => {
+        showCastNote();
         const ids = mentionedIds(prompt.value, mediaRows(node));
         if (ids.join() !== castShown) { castShown = ids.join(); window.dispatchEvent(new CustomEvent('freevideo-cast-mentioned', {detail: ids})); }
     };
     prompt.addEventListener('input', announceCast);
     const castChanged = event => { if (String(event.detail) === String(mediaNode?.id)) { castOverlay.refresh(); references.refresh(); announceCast(); } };
     window.addEventListener('freevideo-media', castChanged);
+    showCastNote();
     node.freevideoContinues = () => Boolean(extension.source);
     // Time lines are read for one video made in a single run; parts of a long video keep the typed text.
     const timedRun = () => !extension.source && (lengthControl?.plan ? lengthControl.plan.count === 1 : Number(value(node, 'seconds')) <= 15);
@@ -1134,7 +1150,7 @@ export function openStudio(node, {extendFrom = null} = {}) {
         pixels = next;
         if (![...mp.options].some(option => Number(option.value) === pixels)) { const option = el('option', `${pixels.toFixed(2)} MP`); option.value = pixels; mp.append(option); }
         mp.value = String(pixels);
-        try { applySize(); if (pixels !== 1) legacyOption?.remove(); status.dataset.error = 'false'; }
+        try { status.textContent = applySize(); if (pixels !== 1) legacyOption?.remove(); status.dataset.error = 'false'; }
         catch (error) { pixels = previous; mp.value = String(previous); syncResolutionLabel(); status.dataset.error = 'true'; status.textContent = userMessage(error, t, t('Could not change the resolution. Try again.', '未能更改清晰度，请重试。')); }
     }
     for (const preset of PRESET_PIXELS) {
@@ -1193,10 +1209,10 @@ export function openStudio(node, {extendFrom = null} = {}) {
     const passControl = createPassMode({t, onChoose: mode => choosePassMode(mode), listen: listenDialogKey});
     const passMode = passControl.element;
     cleanup.push(passControl.dispose);
-    const fastRowWords = () => fastParts() ? t('Each part runs a second pass', '每段使用二采') : t('Fast uses one pass', '极速档一次生成');
+    const fastRowWords = () => fastParts() ? t('Each part runs a second pass', '每段使用第二遍') : t('Fast uses one pass', '极速档一次生成');
     const previewPassHint = t('Stops at a lower-resolution preview. Choose "Run second pass" in the result when it looks right; the video matches a direct run.',
-        '先出低分辨率预览，满意后在结果里点“继续二采”，成片与直接生成一致。');
-    twoPassLabel.append(el('span', t('Second pass', '二采')), twoPassStatus, passMode);
+        '先出低分辨率预览，满意后在结果里点“继续第二遍”，成片与直接生成一致。');
+    twoPassLabel.append(el('span', t('Second pass', '第二遍')), twoPassStatus, passMode);
     let effortEstimate = {}, effortEstimateKey = '', effortEstimateTimer = null, effortEstimateRequest = null, lengthControl = null, chainController = null;
     // What the time beside Generate said for the current plan ({estimate_seconds | estimate_range, estimate_parts?}),
     // kept with the request so its report can set it beside the time the video took. null while none is shown.
@@ -1295,7 +1311,7 @@ export function openStudio(node, {extendFrom = null} = {}) {
     const samplingSettings = el('div', null, 'fv-sampling-settings');
     // A preview is the first of two passes, which run only with 8 first-pass steps (two_pass.TWO_PASS_BASE_STEPS): a workflow
     // saved with two-pass and other steps makes the video without one.
-    const previewNeedsSteps = () => t('Preview first needs 8 first-pass steps', '先出预览需一采 8 步');
+    const previewNeedsSteps = () => t('Preview first needs 8 first-pass steps', '先出预览需第一遍 8 步');
     const previewStepsWrong = () => twoPass.checked && !extension.source && !linked(node, 'base_steps') && Number(baseSteps.value) !== 8;
     // A saved Preview first that these steps cannot use waits in the workflow. It returns only when the steps are brought
     // back to 8 in this panel; a one-pass level, a filled-in preset or example, or a choice of what to generate ends the wait.
@@ -1542,8 +1558,8 @@ export function openStudio(node, {extendFrom = null} = {}) {
     samplingWarning.style.color = 'var(--fv-warning)';
     // Steps past their range become its end, and the line under the field says so (no browser bubble).
     for (const [input, name, label, fallback, maximum] of [
-        [baseSteps, 'base_steps', t('First-pass steps', '一采步数'), 8, 32],
-        [refineSteps, 'refine_steps', t('Second-pass steps', '二采步数'), 3, 31],
+        [baseSteps, 'base_steps', t('First-pass steps', '第一遍步数'), 8, 32],
+        [refineSteps, 'refine_steps', t('Second-pass steps', '第二遍步数'), 3, 31],
     ]) {
         input.type = 'number'; input.min = '1'; input.max = String(maximum); input.step = '1'; input.required = true;
         input.value = value(node, name) ?? fallback;
@@ -1590,7 +1606,7 @@ export function openStudio(node, {extendFrom = null} = {}) {
         const onePassLevel = !twoPass.checked && !baseLinked && Boolean(effortFor(Number(baseSteps.value), false, Number(refineSteps.value), stepCacheNow(), effort.levels()));
         const unavailable = Number(baseSteps.value) !== 8 && !twoPass.checked && !onePassLevel;
         twoPass.disabled = fixedSampling || Boolean(extension.source) || unavailable || linked(node, 'two_pass') || !widget(node, 'two_pass');
-        twoPassStatus.textContent = fastOn() ? fastRowWords() : Number(baseSteps.value) !== 8 && !onePassLevel ? t('Needs 8 first-pass steps', '一采需 8 步') : '';
+        twoPassStatus.textContent = fastOn() ? fastRowWords() : Number(baseSteps.value) !== 8 && !onePassLevel ? t('Needs 8 first-pass steps', '第一遍需 8 步') : '';
         twoPassLabel.classList.toggle('fv-two-pass-unavailable', unavailable);
         // A preview stops after the first pass, so it needs two-pass sampling.
         // Steps half typed decide nothing; the two-pass rule above is applied to them once they are committed.
@@ -1610,9 +1626,9 @@ export function openStudio(node, {extendFrom = null} = {}) {
         baseSteps.min = twoPass.checked ? '2' : '1';
         refineSteps.max = baseLinked ? '31' : String(Math.max(3, Math.min(31, Number(baseSteps.value || 8) - 1)));
         refineSteps.setCustomValidity(twoPass.checked && !baseLinked && !refineSteps.disabled && Number(refineSteps.value) !== 3 && Number(refineSteps.value) >= Number(baseSteps.value)
-            ? t('Use 3 second-pass steps, or fewer than the first-pass steps.', '二采步数须为 3，或少于一采步数。') : '');
+            ? t('Use 3 second-pass steps, or fewer than the first-pass steps.', '第二遍步数须为 3，或少于第一遍步数。') : '');
         if (twoPass.checked) refineSteps.removeAttribute('title');
-        else refineSteps.title = t('Turn on the faster second pass to use this setting.', '开启二采加速后生效。');
+        else refineSteps.title = t('Turn on the faster second pass to use this setting.', '开启第二遍加速后生效。');
         for (const [input, name] of [[baseSteps, 'base_steps'], [refineSteps, 'refine_steps']]) {
             if (!input.disabled && input.checkValidity() && Number(input.value) !== value(node, name)) {
                 set(node, name, Number(input.value));
@@ -1767,7 +1783,7 @@ export function openStudio(node, {extendFrom = null} = {}) {
         const estimate = effortEstimate[mode]?.[`${steps}${cache ? ':' + cache : ''}${twoPassPlan && factor !== 2 ? 'x' + factor : ''}`];
         // A previewed level always refines three steps; the current plan may not.
         if (estimate?.status !== 'estimated' || (mode === 'two_pass' && !arguments.length && Number(refineSteps.value) !== 3)) {
-            effort.setEstimate('', t('No estimate is available for these settings.', '当前设置暂无预计用时。'));
+            effort.setEstimate('', t('No estimate is available for these settings', '当前设置暂无预计用时'));
             return;
         }
         const minutes = estimate.high_seconds + rewriting >= 90, scale = minutes ? 60 : 1;
@@ -2046,7 +2062,7 @@ export function openStudio(node, {extendFrom = null} = {}) {
         if (g.width && g.height) parts.push({key: 'size', text: `${g.width} × ${g.height}`});
         if (length) parts.push({key: 'length', text: t('{seconds} s', '{seconds} 秒', { seconds: Number(length).toFixed(1) })});
         // The work's own size and length; the level is the console's (a first-pass preview is still named).
-        if (r?.preview) parts.push({key: 'level', text: t('First-pass preview', '一采预览')});
+        if (r?.preview) parts.push({key: 'level', text: t('First-pass preview', '第一遍预览')});
         return asParts ? parts : parts.map(part => part.text).join(' · ');
     }
     cleanup.push(hideProgress);
@@ -2420,6 +2436,29 @@ export function openStudio(node, {extendFrom = null} = {}) {
         compareButton.dataset.fvTipWhy = compareButton.disabled ? t('Needs a second video in the history', '历史里还要有另一条视频') : '';
         if (!compareButton.disabled) delete compareButton.dataset.fvTipWhy;
     }
+    // The work on the stage left (deleted in FreeVideo, or its file deleted outside it): nothing keeps it to show again
+    // (this node's last result, ComfyUI's output of the node, the panel's memory), and the next work in the column takes
+    // its place, or the stage is empty as on a first open.
+    const goneVideos = new Set();
+    function workLeft(video, order = worksColumn.rows()) {
+        if (!video || disposed) return;
+        if (node.freevideoLastResult?.video === video) node.freevideoLastResult = null;
+        if (lastShown.get(node)?.video === video) lastShown.delete(node);
+        if (app.nodeOutputs?.[node.id]?.freevideo_summary?.[0]?.video === video) {
+            const outputs = {...app.nodeOutputs}; delete outputs[node.id]; app.nodeOutputs = outputs;
+        }
+        forgetShown(video);
+        if (result?.video !== video) { goneVideos.add(video); return; }
+        const next = nextAfterGone(order, video, goneVideos);
+        goneVideos.add(video);
+        if (compare.active) compare.close();
+        if (next) { showResult(next, {chosen: true}); return; }
+        result = null; worksColumn.setShown(null);
+        for (const old of stageMedia.querySelectorAll('video')) old.pause();
+        playerBar?.detach(); playerBar = null;
+        stageMedia.replaceChildren();
+        syncHistory();
+    }
     function stepHistory(delta) {
         const rows = worksColumn.rows(), index = worksColumn.index(), row = rows[index + delta];
         if (row) showResult(row, {chosen: true});
@@ -2561,6 +2600,14 @@ export function openStudio(node, {extendFrom = null} = {}) {
                 stageMedia.replaceChildren(el('p', videoUnavailableText(t), 'fv-note fv-video-problem'));
                 actionsUnavailable(links.querySelector('.fv-actions'));
                 if (r.preview) stageMedia.append(previewBadge(r, t));
+                // A saved work is looked for in the library once more: gone from it (its file deleted outside
+                // FreeVideo), it leaves the stage as a deleted one does; still listed, the sentence stays.
+                if (!r.preview && /^FreeVideo\/\d{4}-\d{2}-\d{2}\/[0-9a-f]{32}\/video\.mp4$/.test(r.video)) {
+                    const order = worksColumn.rows();  // its place, before the column reads the library without it
+                    worksColumn.refresh().then(rows => {
+                        if (!disposed && result === r && missingFrom(rows, r.video, worksColumn.limit, worksColumn.readFailed())) workLeft(r.video, order.some(row => row?.video === r.video) ? order : worksColumn.rows());
+                    }).catch(() => {});
+                }
             }
         }, {once: true});
         // A preview is marked on the picture itself; its timings describe only
@@ -2584,7 +2631,7 @@ export function openStudio(node, {extendFrom = null} = {}) {
         const unified = r.memory_model === 'unified';
         metricLabels[2].textContent = unified ? t('Unified memory', '统一内存总量') : t('Peak VRAM', '最高显存');
         metricLabels[3].textContent = unified ? t('Process peak RAM', '进程最高内存') : t('Peak RAM', '最高内存');
-        const shown = [number(r.sample_seconds), number(r.request_seconds), number(unified ? r.unified_total_bytes : r.vram_peak_bytes, 2 ** 30, 'GiB'), number(r.ram_peak_bytes, 2 ** 30, 'GiB')]; metrics.forEach((e, i) => { e.textContent = shown[i]; e.parentElement.hidden = shown[i] === '—'; });
+        const shown = [number(r.sample_seconds), number(r.request_seconds), number(unified ? r.unified_total_bytes : r.vram_peak_bytes, 2 ** 30, 'GB'), number(r.ram_peak_bytes, 2 ** 30, 'GB')]; metrics.forEach((e, i) => { e.textContent = shown[i]; e.parentElement.hidden = shown[i] === '—'; });
         // Cells without a number are left out, and the rest share the width; none at all hides the strip.
         const present = shown.filter(value => value !== '—').length;
         stats.dataset.count = String(present);
@@ -2593,8 +2640,8 @@ export function openStudio(node, {extendFrom = null} = {}) {
         visible.forEach((box, i) => box.toggleAttribute('data-wide', present % 2 === 1 && i === visible.length - 1));
         if (!present) stats.hidden = true;
         budget.textContent = r.result_cache_hit || r.preview ? '' : unified
-            ? (Number.isFinite(r.unified_reserve_bytes) ? `${t('Reserved unified memory', '预留统一内存')} ${number(r.unified_reserve_bytes, 2 ** 30, 'GiB')}` : '')
-            : (Number.isFinite(r.gpu_budget_bytes) ? `${t('VRAM budget', '可用显存预算')} ${number(r.gpu_budget_bytes, 2 ** 30, 'GiB')} · ${t('Device', '显卡总量')} ${number(r.gpu_total_bytes, 2 ** 30, 'GiB')}` : '');
+            ? (Number.isFinite(r.unified_reserve_bytes) ? `${t('Reserved unified memory', '预留统一内存')} ${number(r.unified_reserve_bytes, 2 ** 30, 'GB')}` : '')
+            : (Number.isFinite(r.gpu_budget_bytes) ? `${t('VRAM budget', '可用显存预算')} ${number(r.gpu_budget_bytes, 2 ** 30, 'GB')} · ${t('Device', '显卡总量')} ${number(r.gpu_total_bytes, 2 ** 30, 'GB')}` : '');
         // One report entry: the diagnostic export joins the report menu once a result exists.
         progress.report.dataset.covered = 'true';
         // While a run is under way, an older video picked from the list keeps the run's progress (and its report) as it
@@ -2626,7 +2673,7 @@ export function openStudio(node, {extendFrom = null} = {}) {
         }
     }
     const runbar = el('div', null, 'fv-runbar');
-    let busy = false, queued = false, cancelling = false, activePrompt = null, capturing = false;
+    let busy = false, queued = false, cancelling = false, activePrompt = null, capturing = false, railFraction = 0, submitStarted = false;
     // What the bar under the picture says while a video is being made: its size and length.
     let runningSummary = '';
     // The queue lists only this page's own requests. A video started elsewhere (another tab, a
@@ -2656,6 +2703,8 @@ export function openStudio(node, {extendFrom = null} = {}) {
         },
     }));
     const queueController = studioQueues.get(node);
+    // What Generate changed about the size: the progress events keep it on the status line until the size changes.
+    let sentSizeNote = '';
     let chainWasActive = false, stopNote = '';
     chainController = createStudioChain({api, node, onProgress: (message, chain) => {
             const position = chainPosition(chain, message);
@@ -2725,7 +2774,7 @@ export function openStudio(node, {extendFrom = null} = {}) {
         });
         b.dataset.mode = id; modeButtons.push(b); optionsPanel.append(b);
     }
-    const count = el('input'); count.type = 'number'; count.required = true; count.min = '2'; count.max = '100'; count.step = '1';  // disabled unless a batch uses it
+    const count = el('input'); count.type = 'number'; count.required = true; count.min = '2'; count.step = '1';  // disabled unless a batch uses it
     count.value = node.properties?.freevideo_batch_count ?? 4;
     count.setAttribute('aria-label', t('Number of videos', '生成数量'));
     const countField = field(t('Number of videos', '生成数量'), count); optionsPanel.append(countField);
@@ -2804,7 +2853,7 @@ export function openStudio(node, {extendFrom = null} = {}) {
         }
         updateRunButton();
     };
-    // A count past 2–100 becomes that end, and the line under the field says so.
+    // A count past either end becomes that end, and the line under the field says so.
     const countNote = fieldNote(count, {t, place: () => countField}); fieldNotes.set(count, countNote);
     count.onchange = () => { if (countNote.settle()) count.oninput(); };
     runOptions.append(optionsToggle, optionsPanel);
@@ -2816,7 +2865,7 @@ export function openStudio(node, {extendFrom = null} = {}) {
     // Generate reads as one key: what it does, and under it about how long the video takes (the quality's estimate).
     const keyLabel = el('span', null, 'fvs-key-label'), keyEta = el('span', null, 'fvs-key-eta');
     // keyRewrite: the estimate's own tip when it counts a prompt rewrite ("Includes about … to rewrite the prompt").
-    let keyShowsEta = false, keySetup = false, keyRewrite = '';
+    let keyShowsEta = false, keySetup = false, keyRewrite = '', runDevice = null, paintRail = () => {};
     // A one-time note (the first build) is not a standing line: it goes to the key's hover card instead.
     const plainWords = text => text.replace(/\u2060/g, '').replace(/\u00a0/g, ' ').replace(/^ · /, '').trim(), setupWords = plainWords(setupNote(t));
     const setupPart = part => plainWords(part) === setupWords;
@@ -2829,11 +2878,14 @@ export function openStudio(node, {extendFrom = null} = {}) {
         const pi = piMode(), piSeconds = pi ? piInfo(pi).seconds : null;
         const estimate = !keyShowsEta ? '' : pi ? (piSeconds > 0 ? aboutTime(piSeconds, t) : '')
             : !comfyH3Model && !(previewFirst.checked && !previewFirst.disabled) ? parts.filter(part => !setupPart(part)).join(' · ') : '';
+        // With a choice of device the line says which one (run_device.js); with none it is as it always was.
+        if (runDevice?.paint(estimate)) return;
         if (keyEta.textContent !== estimate) keyEta.textContent = estimate;
         const partCount = estimate ? effort?.element?.querySelector('.fv-effort-estimate')?.dataset.parts : undefined;
         if (partCount) { if (keyEta.dataset.parts !== partCount) keyEta.dataset.parts = partCount; } else delete keyEta.dataset.parts;
         // Kept in place when empty (not hidden), so the label above it never moves.
         keyEta.dataset.empty = String(!estimate);
+        paintRail();
     };
     const paintKey = (label, eta) => {
         if (generate.firstChild !== keyLabel || generate.lastChild !== keyEta) generate.replaceChildren(keyLabel, keyEta);
@@ -2854,17 +2906,53 @@ export function openStudio(node, {extendFrom = null} = {}) {
     });
     const keyMenuWhy = el('p', null, 'fv-key-why'); keyMenuWhy.hidden = true; keyMenu.append(keyMenuWhy);
     keyMore.append(keyMoreToggle, keyMenu);
-    liftMenu(keyMore, keyMenu);
+    liftMenu(keyMore, keyMenu, {startAt: () => generate});
     const syncKeyMore = () => {
         const state = passState();
         // Batch and loop take the choice as well: each video they add is a preview when it is chosen.
-        keyMore.hidden = videoMissing || fixedVideoSampling() || Boolean(state.hidden.preview || extension.source);
+        const noPassChoice = videoMissing || fixedVideoSampling() || Boolean(state.hidden.preview) || Boolean(extension.source);
+        // The same menu holds the run device, shown even without that choice.
+        keyMore.hidden = noPassChoice && !runDevice?.active();
+        for (const b of keyChoices) b.hidden = noPassChoice;
         for (const b of keyChoices) setAttr(b, 'aria-pressed', String((b.dataset.choice === 'preview') === (state.mode === 'preview')));
         keyChoices[1].disabled = state.disabled.preview && !(state.mode === 'preview');
         keyMenuWhy.hidden = !fastOn() && !previewStepsWrong(); keyMenuWhy.textContent = fastOn() ? fastRowWords() : previewStepsWrong() ? previewNeedsSteps() : '';
         if (keyMore.hidden) keyMore.open = false;
     };
     runrow.append(generate, runOptions, keyMore);
+    runDevice = attachRunDevice({t, key: generate, line: keyEta, more: keyMore, menu: keyMenu, row: runrow, nameOnly: () => Boolean(borrowed),
+        refresh: () => { if (runButtonReady) updateRunButton(); }});
+    cleanup.push(() => runDevice.dispose());
+    // In windows 720 to 959 px wide both columns rest as rails: the settings rail ends in a Generate key (panel_shell.css shows it
+    // only there). It starts the same generation as the main button; when that cannot start, or a run is going, it opens the settings.
+    {
+        const key = railButton('fv-iv-icon-btn fv-sc-rail-generate', {iconName: 'play'}), ns = 'http://www.w3.org/2000/svg';
+        const ring = document.createElementNS(ns, 'svg'); ring.setAttribute('class', 'fv-sc-rail-ring'); ring.setAttribute('viewBox', '0 0 36 36'); ring.setAttribute('aria-hidden', 'true');
+        for (const cls of ['bg', 'fg']) { const c = document.createElementNS(ns, 'circle'); c.setAttribute('class', cls); c.setAttribute('cx', '18'); c.setAttribute('cy', '18'); c.setAttribute('r', '15.5'); ring.append(c); }
+        const circumference = 2 * Math.PI * 15.5; ring.lastChild.setAttribute('stroke-dasharray', circumference.toFixed(2));
+        key.append(ring);
+        const running = () => busy || queued || capturing || Boolean(queueState?.submitting) || Boolean(chainController?.active);
+        paintRail = () => {
+            const on = running(), name = on ? t('Generating', '正在生成') : keyLabel.textContent, use = on ? '' : keyEta.textContent;
+            if (!on) railFraction = 0;
+            const label = [name, use].filter(Boolean).join(' · ');
+            if (key.dataset.fvTipName !== name) key.dataset.fvTipName = name;
+            if (key.dataset.fvTipUse !== use) key.dataset.fvTipUse = use;
+            if (key.getAttribute('aria-label') !== label) key.setAttribute('aria-label', label);
+            const state = on ? 'running' : 'idle';
+            if (key.dataset.state !== state) key.dataset.state = state;
+            ring.lastChild.setAttribute('stroke-dashoffset', (circumference * (1 - Math.min(1, Math.max(0, railFraction)))).toFixed(2));
+        };
+        key.addEventListener('click', async () => {
+            const openSettings = target => { body.studioPanels.setPanel('left', true); requestAnimationFrame(() => target.scrollIntoView({block: 'center'})); };
+            if (running() || generate.disabled) { openSettings(generate); return; }
+            await submitDraft();
+            if (disposed || submitStarted) return;
+            // Not started: the reason is on the settings column (the empty-prompt notice, a field's note or the status line).
+            openSettings(controls.querySelector('.fv-empty-prompt') ? prompt : [...dialog.querySelectorAll('input:not(:disabled)')].find(e => !e.form && !e.checkValidity()) || generate);
+        });
+        body.settingsRail.append(key); paintRail();
+    }
     runButtonReady = true;
     // An installation with MiniMax H3 Image alone: the main button adds the video model instead of generating.
     let videoMissing = false;
@@ -2885,12 +2973,6 @@ export function openStudio(node, {extendFrom = null} = {}) {
     const queueDetails = el('details', null, 'fv-queue-details');
     const queueToggle = el('summary'), queueList = el('div', null, 'fv-queue-list');
     queueDetails.append(queueToggle, queueList);
-    // Stopping asks first (the floating window's confirm, anchored on this button); leaving the view never stops.
-    const cancelCurrent = button(t('Cancel current', '取消当前'), async () => {
-        if (cancelling || !await confirmStop(cancelCurrent, {kind: 'video'})) return;
-        await cancelGeneration();
-    }, 'fv-quiet');
-    tip(cancelCurrent, t('Cancel current', '取消当前'), t('Stop this video; the queue goes on', '停止这一条，排队的照常进行'));
     const resumeChain = button(t('Continue generating', '继续生成'), async () => {
         resumeChain.disabled = true; failure.clear();
         try { await chainController.resume(); } catch (error) { showQueueError(error); }
@@ -2903,14 +2985,17 @@ export function openStudio(node, {extendFrom = null} = {}) {
         catch (error) { showQueueError(error); }
         finally { stopLoop.disabled = false; }
     }, 'fv-quiet');
+    const stopAdding = button(t('Stop adding', '停止添加'), () => queueController.stopAdding(), 'fv-quiet'); stopAdding.hidden = true;
+    tip(stopAdding, t('Stop adding', '停止添加'), t('Videos already added stay in the queue.', '已添加的视频会留在队列里。'));
+    let addingSince = 0;
     // The queue (each video with its place, Move to front, Remove) and Cancel are in the top bar's task panel
-    // (topbar.js); under the picture only a loop's stop and a stopped long video's Continue remain, while they apply.
-    queueActions.append(stopLoop, resumeChain);
+    // (topbar.js); under the picture only the stops and a stopped long video's Continue remain, while they apply.
+    queueActions.append(stopAdding, stopLoop, resumeChain);
     tip(stopLoop, t('Stop after this video', '完成当前后停止'), t('Finish this one, then start no more', '做完这一个就不再继续'));
     tip(queueToggle, t('Queue', '队列'), t('See, reorder or remove waiting videos', '查看、调整或移除排队的视频'));
     syncResume = () => {
         resumeChain.hidden = !['cancelled', 'failed', 'interrupted'].includes(chainController?.state?.state) || partList.resumes();
-        queueActions.hidden = stopLoop.hidden && resumeChain.hidden;
+        queueActions.hidden = stopAdding.hidden && stopLoop.hidden && resumeChain.hidden;
     };
     const otherUsage = createOtherUsageNotice(runbar, t, api.fetchApi.bind(api));
     cleanup.push(() => otherUsage.dispose());
@@ -2929,10 +3014,19 @@ export function openStudio(node, {extendFrom = null} = {}) {
         chain_resume_failed: t('Could not continue. Refresh the page and try again.', '未能继续生成，请刷新页面后再试。'),
     }[error?.message] || (error?.said ? t(...error.said) : null) || userMessage(error, t));
     let lastQueueError = null, connectionNotice = false;
+    // What the page knows of a run in progress when the queue read fails: the phase and step it last showed and the settings of the
+    // request it sent. Nothing when no run is shown, so an empty report still means nothing was running.
+    const runFacts = () => node.freevideoProgress && !node.freevideoProgress.chain && node.freevideoRunSnapshot
+        ? {snapshot: node.freevideoRunSnapshot, progress: node.freevideoProgress} : node.freevideoProgress ? {progress: node.freevideoProgress} : {};
+    let engineLost = false;
     watchEngineExit(api).catch(() => {});
     refreshLoopStalls(api);
     function showQueueError(error) {
         if (disposed) return;
+        // The user stopped FreeVideo in the launcher: one neutral line, no failure card.
+        if (stoppedFromLauncher() && (isNetworkTypeError(error) || ['loop_stopped', 'queue_unavailable'].includes(error?.message))) {
+            status.dataset.error = 'false'; status.textContent = stoppedFromLauncherText(t); engineLost = true; return;
+        }
         status.dataset.error = 'true';
         // Polling and loop shutdown must not replace the original exception
         // with a generic "loop stopped" notice or reopen a dismissed dialog.
@@ -2948,12 +3042,18 @@ export function openStudio(node, {extendFrom = null} = {}) {
         const identity = error?.schema === 'freevideo.error-report' ? error : error?.loopStopped ? `${error.message} (loop stopped)` : error?.message || error;
         if (lastQueueError === identity) return;
         lastQueueError = identity;
-        const report = failure.show(error, error?.schema === 'freevideo.error-report', {stage: 'queue', node, graph: app.graph});
+        const report = failure.show(error, error?.schema === 'freevideo.error-report', {stage: 'queue', node, graph: app.graph, ...runFacts()});
         node.freevideoFailureReport = report; node.freevideoFailure = errorText(report);
         connectionNotice = isNetworkTypeError(error) && (!report.browser_extension || wrappedFetchOnly(report.browser_extension));
+        if (isNetworkTypeError(error)) engineLost = true;
     }
     // The queue read works again: take the lost-connection notice down. A failure card for anything else stays.
     function clearConnectionNotice() {
+        if (engineLost && status.textContent === stoppedFromLauncherText(t)) status.textContent = '';
+        // The engine answers again after being lost: read why it stopped now, so the next report carries it.
+        if (engineLost) { engineLost = false; newEngineExit(api).then(record => {
+            if (record && !disposed && !connectionNotice && !status.textContent) status.textContent = engineExitText(record, t);
+        }).catch(() => {}); }
         if (!connectionNotice) return;
         connectionNotice = false;
         if (node.freevideoFailureReport?.stage !== 'queue') return;
@@ -2969,7 +3069,7 @@ export function openStudio(node, {extendFrom = null} = {}) {
     function showChainActionError(error) {
         if (disposed) return;
         lastQueueError = null;
-        const report = failure.show(error?.cause || error, false, {stage: 'queue', node, graph: app.graph});
+        const report = failure.show(error?.cause || error, false, {stage: 'queue', node, graph: app.graph, ...runFacts()});
         node.freevideoFailureReport = report; node.freevideoFailure = errorText(report);
     }
     // A part that stopped is one sentence on the status line; what ComfyUI said goes in the card, as a generation failure.
@@ -3017,7 +3117,7 @@ export function openStudio(node, {extendFrom = null} = {}) {
         // Planning the parts and adding a batch are different waits; a count is only shown when the queue really has one.
         const adding = installingPi ? t('Installing pi-H3…', '正在安装 pi-H3…') : queueState?.batch ? t('Adding {current}/{total}…',
             '正在添加 {current}/{total}…', { current: Math.min(queueState.batch.done + 1, queueState.batch.total), total: queueState.batch.total })
-            : capturing ? t('Planning segments…', '正在规划分段…') : t('Adding…', '正在添加…');
+            : capturing ? (lengthControl.preparing ? t('Preparing…', '正在准备…') : t('Planning segments…', '正在规划分段…')) : t('Adding…', '正在添加…');
         // With a preview chosen in the key's menu every mode's label names previews: a batch or loop sends the choice with each video it adds.
         const previews = !borrowed && previewFirst.checked && !previewFirst.disabled;
         const label = submitting ? adding
@@ -3030,6 +3130,7 @@ export function openStudio(node, {extendFrom = null} = {}) {
         syncKeyMore();
         if (borrowed) generate.disabled = borrowed.disabled?.() ?? false;
         else if (videoMissing) { paintKey(addVideoLabel(t), false); generate.disabled = false; }
+        if (runDevice.blocked()) generate.disabled = true;
         // The hover card names what the button does now (its own label), and when it is greyed, why and how to free it.
         const lineUse = enhancer.element.dataset.enabled === 'true'
             ? t('Each line is one video, sent as written without enhancement', '每行生成一个视频，按原文发送，不做描述增强')
@@ -3044,6 +3145,7 @@ export function openStudio(node, {extendFrom = null} = {}) {
             : !comfyH3Model && previewHeld() && previewStepsWrong() ? previewNeedsSteps()
             : (borrowed ? borrowed.previews?.() : previewFirst.checked && !previewFirst.disabled) ? t(...TIPS['studio.twoPass.preview'].use) : t(...TIPS['studio.generate'].use);
         const why = !generate.disabled ? ''
+            : runDevice.blocked() ? runDevice.notice()
             : submitting ? t('Adding to the queue. One moment.', '正在加入队列，请稍候')
             : chainWait ? t('Parts are generating. Wait, or cancel them in the queue.', '分段视频生成中，完成或在队列里取消后可再生成')
             : enhancer.reversing ? t('Writing the prompt. One moment.', '正在生成提示词，请稍候')
@@ -3061,6 +3163,7 @@ export function openStudio(node, {extendFrom = null} = {}) {
         for (const [field, value] of Object.entries(words)) {
             if (value) { if (generate.dataset[field] !== value) generate.dataset[field] = value; } else delete generate.dataset[field];
         }
+        runDevice.tip();
         if (generate.title) generate.title = '';
         for (const b of modeButtons) { const on = String(b.dataset.mode === runMode); if (b.getAttribute('aria-pressed') !== on) b.setAttribute('aria-pressed', on); }
         { const word = {single: t('Single', '单次'), batch: t('Batch', '批量'), loop: t('Loop', '循环')}[runMode] || ''; if (optionsLabel.textContent !== word) optionsLabel.textContent = word; }
@@ -3096,12 +3199,13 @@ export function openStudio(node, {extendFrom = null} = {}) {
                     '某一行用 @ 引用了素材时，这一行只用被引用的素材；其他行使用全部已启用的素材。') : ''].filter(Boolean).join(t(' ', ''))
             : t('Same settings, a new seed for each video.', '用当前设置，每个视频换一个种子。'));
         // With one video per GPU each running row carries its own Cancel; "current" would be ambiguous.
-        put(cancelCurrent, 'hidden', !chainController?.active && (!queueState?.running || Boolean(queueState?.running_all)));
-        put(cancelCurrent, 'disabled', Boolean(cancelling));
-        put(cancelCurrent, 'textContent', cancelling ? t('Cancelling…', '正在取消…') : t('Cancel current', '取消当前'));
         put(stopLoop, 'hidden', !queueState?.looping);
-        put(queueActions, 'hidden', stopLoop.hidden && resumeChain.hidden);
+        // A batch that takes a while to add can be stopped; a short one is in before the button would show.
+        addingSince = queueState?.batch ? addingSince || Date.now() : 0;
+        put(stopAdding, 'hidden', !addingSince || Date.now() - addingSince < 1000);
+        put(queueActions, 'hidden', stopAdding.hidden && stopLoop.hidden && resumeChain.hidden);
         updateExtendButton();
+        paintRail();
     }
     function updateExtendButton() {
         const button = links.querySelector('.fv-action-extend');
@@ -3287,8 +3391,12 @@ export function openStudio(node, {extendFrom = null} = {}) {
         value(mediaNode, 'assets'), value(loraNode, 'adapters'), referenceItems(node), extension.source?.video]);
 
     async function submitDraft(options) {
+        // Keyboard shortcuts reach here too: with no device to run on, nothing is sent.
+        if (runDevice.blocked()) return;
+        deviceTaskSent();
         // Generating again shows the generation again, as going back to the run does.
         returnToRun();
+        submitStarted = false;
         // Borrowed by the editor: its Generate runs the editor's own submission (editor_bar.js), with this bar's values.
         if (borrowed) {
             const lending = borrowed, videoChoice = lending.videoModelChoice?.();
@@ -3349,8 +3457,8 @@ export function openStudio(node, {extendFrom = null} = {}) {
                 const message = new Map([[seconds, t('Fill in the duration.', '请填写时长。')],
                     [width, t('Fill in the width.', '请填写宽度。')], [height, t('Fill in the height.', '请填写高度。')],
                     [seed, t('Fill in the seed.', '请填写种子。')], [count, t('Fill in the number of videos.', '请填写生成数量。')],
-                    [baseSteps, t('Fill in the first-pass steps.', '请填写一采步数。')],
-                    [refineSteps, t('Fill in the second-pass steps.', '请填写二采步数。')]]).get(invalid)
+                    [baseSteps, t('Fill in the first-pass steps.', '请填写第一遍步数。')],
+                    [refineSteps, t('Fill in the second-pass steps.', '请填写第二遍步数。')]]).get(invalid)
                     || t('Check the settings, then generate.', '请检查设置后再生成。');
                 // On the field's own row when the opened tray shows it; the status line would be under the tray.
                 const row = fieldNotes.get(invalid);
@@ -3389,7 +3497,6 @@ export function openStudio(node, {extendFrom = null} = {}) {
         const chosenMode = runMode, texts = byLine() ? lineTexts() : null;
         const batchCount = texts ? texts.length : chosenMode === 'batch' ? Number(count.value) : 1;
         if (texts && !texts.length) { status.dataset.error = 'true'; status.textContent = t('Write one prompt per line, then add them.', '每行写一条提示词后再添加。'); prompt.focus(); return; }
-        if (texts && texts.length > 100) { status.dataset.error = 'true'; status.textContent = t('At most 100 lines at a time; there are {count}.', '一次最多 100 行，现在有 {count} 行。', { count: texts.length }); prompt.focus(); return; }
         if (texts && timedParse(texts.join('\n'))[1].length) { status.dataset.error = 'true'; status.textContent = t('Timed lines cannot be split into separate videos. Turn off One prompt per line.', '带时间的台词不能拆成多个视频，请关闭“每行一条提示词”。'); return; }
         const mediaProblem = texts ? lineMediaProblem(texts) : '';
         if (mediaProblem) { status.dataset.error = 'true'; status.textContent = mediaProblem; prompt.focus(); return; }
@@ -3414,7 +3521,7 @@ export function openStudio(node, {extendFrom = null} = {}) {
                 return;
             }
         }
-        let lineNote = '';
+        let lineNote = '', stopped = null;
         const originalSeed = value(node, 'seed'), seedMode = mode.value;
         // A request that is not accepted leaves the node mode as the user had it; a retry turns it on again.
         // Once the server has taken a request it stays taken; only a request it never took is undone.
@@ -3424,7 +3531,7 @@ export function openStudio(node, {extendFrom = null} = {}) {
         const onAccepted = () => { accepted = true; neverGenerated = false; paintExamples(); };
         try {
             stopNote = ''; lastQueueError = null; failure.clear(); node.freevideoFailure = ''; node.freevideoFailureReport = null;
-            capturing = true; updateRunButton(); status.dataset.error = 'false'; runOptions.open = false;
+            capturing = true; updateRunButton(); status.dataset.error = 'false'; runOptions.open = false; sentSizeNote = '';
             if (!fixedSampling) lengthControl.freeze();
             // Lines are sent as written: an enhanced rewrite would merge them into one description.
             // While a task runs, the rewrite goes with the request and is made when its turn comes (queuedRewrite).
@@ -3434,8 +3541,8 @@ export function openStudio(node, {extendFrom = null} = {}) {
                 if (!queuedEnhance && await enhancer.beforeGenerate() === false) return;
             }
             if (disposed) return;
-            if (selected === 'input' && !dimensionsLinked) await inputRatio(true);
-            const lengthPlan = fixedSampling ? null : await lengthControl.ready();
+            const sizeNote = selected !== 'input' || dimensionsLinked ? '' : mediaPicture() ? await inputRatio(true) || '' : matchWithoutImage();
+            const lengthPlan = fixedSampling ? null : await lengthControl.ready(batchCount);
             if (disposed || (!fixedSampling && lengthControl.blocked)) return;
             // A video made in parts has its own descriptions per part: it is rewritten (or not) now, as before.
             if (queuedEnhance && lengthPlan?.count > 1) { queuedEnhance = null; if (await enhancer.beforeGenerate() === false) return; }
@@ -3497,6 +3604,8 @@ export function openStudio(node, {extendFrom = null} = {}) {
             if (queuedEnhance) Object.assign(snapshot.output[node.id].inputs, {text: queuedEnhance.original,
                 freevideo_enhance: {...queuedEnhance, subjects: rewriteSubjects.map(subject => ({handle: subject.handle ?? subject.name}))}});
             const seedIndex = node.widgets.findIndex(w => w.name === 'seed');
+            // The request this node last sent, for a queue-stage report: its settings are read from it (the report keeps only numbers and fixed words).
+            node.freevideoRunSnapshot = snapshot;
             capturing = false;
             for (const section of controls.querySelectorAll('.fv-section')) section.inert = false;
             if (lengthPlan?.count > 1) {
@@ -3507,15 +3616,16 @@ export function openStudio(node, {extendFrom = null} = {}) {
                 if (!chain) { if (source) throw new Error(extendText(t, 'unavailable')); lengthControl.fallback(); if (!durationNote.settle()) return;
                     // The time shown was the parts' total; no time was shown for the one run made instead.
                     snapshot = withShownEstimate(snapshot, node.id, null);
-                    await queueController.start(snapshot, {count: batchCount, repeat: chosenMode === 'loop', seedIndex, onAccepted}); }
+                    stopped = await queueController.start(snapshot, {count: batchCount, repeat: chosenMode === 'loop', seedIndex, onAccepted}); }
             } else {
                 const lines = texts ? lineRequests(snapshot, texts) : null;
                 if (lines?.problem) { status.dataset.error = 'true'; status.textContent = lines.problem; prompt.focus(); return; }
                 if (lines?.note) lineNote = t('Some reference images come from connected nodes, so every line uses all reference images in this batch; @ does not choose images.',
                     '部分参考图来自连接的节点，这一批每行都会使用全部参考图，@ 不会按行挑选图片。');
-                await queueController.start(snapshot, {count: batchCount, repeat: chosenMode === 'loop', seedIndex, onAccepted,
+                stopped = await queueController.start(snapshot, {count: batchCount, repeat: chosenMode === 'loop', seedIndex, onAccepted,
                     ...(lines ? {texts: lines.texts, textIndex: node.widgets.findIndex(w => w.name === 'text'), media: lines.media, saved: lines.saved} : {})});
             }
+            if (stopped) lineNote = [t('{added} of {total} videos were added; the rest were not.', '已添加 {added}/{total} 个视频，其余未添加。', stopped), lineNote].filter(Boolean).join(' ');
             if (queuedEnhance && accepted) enhancer.noteQueued();
             // Preserve draft changes made while the POST was in flight.
             if (chosenMode === 'single' && !linked(node, 'seed') && value(node, 'seed') === originalSeed) {
@@ -3526,13 +3636,15 @@ export function openStudio(node, {extendFrom = null} = {}) {
                 set(node, 'seed', next); seed.value = next;
             }
             if (!queueController.state().error) {
+                sentSizeNote = sizeNote;
                 status.textContent = [held
-                    ? t('The FreeVideo node was off in Nodes view. It has been turned back on.', 'FreeVideo 节点在节点视图里是关闭的，已自动打开。') : '', lineNote].filter(Boolean).join(' ');
-                if (lineNote) holdAt(status);
+                    ? t('The FreeVideo node was off in Nodes view. It has been turned back on.', 'FreeVideo 节点在节点视图里是关闭的，已自动打开。') : '', sizeNote, lineNote].filter(Boolean).join(' ');
+                if (lineNote || sizeNote) holdAt(status);
             }
         } catch (error) { showQueueError(createErrorReport(error, {stage: 'submission', snapshot, node, graph: app.graph})); }
         finally {
             if (accepted) held?.done(); else held?.restore();
+            submitStarted = accepted;
             // A prompt that was generated goes to the top of the history, with the size, length and level it used.
             if (accepted && prompt.value.trim()) rememberPrompt({text: prompt.value, w: Number(value(node, 'width')), h: Number(value(node, 'height')),
                 seconds: Number(seconds.value), level: nativeModel ? null : levelNow()?.name || null});
@@ -3583,10 +3695,12 @@ export function openStudio(node, {extendFrom = null} = {}) {
         updateCanvas();
     }
     function applySize() {
-        if (dimensionsLinked || extension.source) return;
-        const [w, h] = canvasDimensions(pixels, ratio);
-        if (w < 256 || h < 256 || w > 4096 || h > 4096) throw new Error(t('This aspect ratio and resolution are out of range. Use a custom width and height.', '这个比例和清晰度超出范围，请改用自定义宽高。'));
+        if (dimensionsLinked || extension.source) return '';
+        sentSizeNote = '';
+        const {width: w, height: h, clamped} = fittedDimensions(pixels, ratio);
         set(node, 'width', w); set(node, 'height', h); node.properties.freevideo_aspect = selected; node.properties.freevideo_pixels = pixels; syncCanvasSize();
+        if (studioShapes(t).some(([id]) => id === selected)) node.properties.freevideo_last_shape = selected;
+        return clamped ? t('This aspect ratio and resolution are out of range, so the size was adjusted to {width} × {height}.', '这个比例和清晰度超出范围，已调整为 {width} × {height}。', {width: w, height: h}) : '';
     }
     // Whether Media has a picture for "Match image" to follow (the same choice inputRatio makes).
     function mediaPicture() {
@@ -3603,10 +3717,18 @@ export function openStudio(node, {extendFrom = null} = {}) {
         try { await image.decode(); } catch { if (disposed) return; throw unreadable(); }
         if (disposed) return;
         if (!image.naturalWidth || !image.naturalHeight) throw unreadable();
-        if (selected === 'input') { ratio = image.naturalWidth / image.naturalHeight; applySize(); }
+        if (selected === 'input') { ratio = image.naturalWidth / image.naturalHeight; return applySize(); }
+    }
+    // Generating with "Match image" and no image goes ahead in another shape; the choice itself stays.
+    function matchWithoutImage() {
+        if (extension.source) return '';
+        const [shape, , aspect] = shapeWithoutImage(node.properties.freevideo_last_shape, studioShapes(t));
+        ratio = aspect; pixels = Number(mp.value);
+        const adjusted = applySize();
+        return [t('There is no image in Media to match, so this video uses {shape}.', '素材里没有图片可跟随，这次按 {shape} 生成。', {shape}), adjusted].filter(Boolean).join(' ');
     }
     for (const [id, label, r] of [...studioShapes(t), ['input', t('Match image', '跟随图片'), null]]) {
-        const b = button('', async () => { const previous = selected; try { selected = id; pixels = Number(mp.value); if (id === 'input') await inputRatio(true); else { ratio = r; applySize(); } status.textContent = ''; status.dataset.error = 'false'; } catch (error) { selected = previous; updateCanvas(); status.dataset.error = 'true'; status.textContent = error.message; } }, 'fv-shape');
+        const b = button('', async () => { const previous = selected; try { selected = id; pixels = Number(mp.value); let note = ''; if (id === 'input') note = await inputRatio(true); else { ratio = r; note = applySize(); } status.textContent = note || ''; status.dataset.error = 'false'; } catch (error) { selected = previous; updateCanvas(); status.dataset.error = 'true'; status.textContent = error.message; } }, 'fv-shape');
         b.dataset.ratio = id; b.setAttribute('aria-label', label); b.disabled = dimensionsLinked;
         b.append(el('span', null, 'fv-shape-icon'), el('span', label)); shapes.append(b);
     }
@@ -3655,7 +3777,11 @@ export function openStudio(node, {extendFrom = null} = {}) {
             else if (change.source === 'size') choosePixels(change.pixels);
             // Typed width × height and the lock go through the panel's own fields, so their rules stay in one place.
             else if (change.source === 'lock') { if (shapeKept !== change.locked) keepShape.click(); }
-            else if (change.source === 'empty') { emptySide = change.side; (change.side === 'height' ? height : width).value = ''; }
+            else if (change.source === 'empty') {
+                // A side typed while the other stands empty is kept: it goes into the workflow now.
+                if (change.typed) { const input = change.typed === 'height' ? height : width; input.value = String(change[change.typed]); input.onchange(); }
+                emptySide = change.side; (change.side === 'height' ? height : width).value = '';
+            }
             else if (change.source === 'dimensions') { const input = change.side === 'height' ? height : width; input.value = String(change[change.side === 'height' ? 'height' : 'width']); input.onchange(); }
             updateCanvas(); showNext();
         },
@@ -3663,7 +3789,7 @@ export function openStudio(node, {extendFrom = null} = {}) {
         onPreview: frame => { if (framePicker?.pop.dataset.open === 'true') showNext(frame); }});
     shapes.hidden = true; sizeTicks.hidden = true;
     resolutionField.hidden = true;
-    mp.onchange = () => { try { pixels = Number(mp.value); applySize(); if (pixels !== 1) legacyOption?.remove(); } catch (error) { status.dataset.error = 'true'; status.textContent = error.message; } };
+    mp.onchange = () => { try { pixels = Number(mp.value); status.textContent = applySize(); if (pixels !== 1) legacyOption?.remove(); } catch (error) { status.dataset.error = 'true'; status.textContent = error.message; } };
     // The note describes the request just sent; once the draft changes it could read as the new one.
     const addedNote = t('Added to the queue. It starts when the current video finishes.', '已加入队列，当前视频完成后自动开始。');
     const clearAddedNote = () => { if (status.textContent === addedNote) status.textContent = ''; };
@@ -3707,7 +3833,7 @@ export function openStudio(node, {extendFrom = null} = {}) {
             if (lengthControl.commit()) updateCanvas();
         }
     }
-    const mediaChanged = async e => { if (String(e.detail) !== String(mediaNode?.id)) return; syncOriginalAudio(); refreshEffortEstimate(true); framePicker?.set({unavailable: {input: mediaPicture() ? '' : t('Add an image in Media first', '先在素材里添加图片')}}); if (selected !== 'input') return; try { await inputRatio(); } catch (error) { status.textContent = error.message; } };
+    const mediaChanged = async e => { if (String(e.detail) !== String(mediaNode?.id)) return; syncOriginalAudio(); refreshEffortEstimate(true); framePicker?.set({unavailable: {input: mediaPicture() ? '' : t('Add an image in Media first', '先在素材里添加图片')}}); if (selected !== 'input') return; try { const note = await inputRatio(); if (note) status.textContent = note; } catch (error) { status.textContent = error.message; } };
     const lorasChanged = e => { if (String(e.detail) === String(loraNode?.id)) refreshEffortEstimate(true); };
     window.addEventListener('freevideo-loras', lorasChanged);
     cleanup.push(() => window.removeEventListener('freevideo-loras', lorasChanged));
@@ -3720,10 +3846,11 @@ export function openStudio(node, {extendFrom = null} = {}) {
     cleanup.push(() => { window.removeEventListener('freevideo-media', mediaChanged); window.removeEventListener('freevideo-result', resultChanged); window.removeEventListener('freevideo-audio-blocked', originalBlockChanged); });
     const listen = (type, handler) => { api.addEventListener(type, handler); cleanup.push(() => api.removeEventListener(type, handler)); };
     listen('status', () => { syncQueue().catch(() => {}); });
-    listen('executing', e => { const id = typeof e.detail === 'object' ? e.detail?.node : e.detail; if (String(id) === String(node.id)) { if (chainController.active) { chainController.refresh(); return; } failure.clear(); node.freevideoFailure = ''; node.freevideoFailureReport = null; liveProgressAt = Date.now(); busy = true; queued = false; updateRunButton(); showProgress(node.freevideoProgress || {label: t('Preparing your video', '正在准备视频'), reset: true, new_request: true}); status.textContent = ''; } syncQueue().catch(() => {}); });
+    listen('executing', e => { const id = typeof e.detail === 'object' ? e.detail?.node : e.detail; if (String(id) === String(node.id)) { if (chainController.active) { chainController.refresh(); return; } failure.clear(); node.freevideoFailure = ''; node.freevideoFailureReport = null; liveProgressAt = Date.now(); busy = true; queued = false; updateRunButton(); showProgress(node.freevideoProgress || {label: t('Preparing your video', '正在准备视频'), reset: true, new_request: true}); status.textContent = sentSizeNote; } syncQueue().catch(() => {}); });
     const progressChanged = e => {
         if (String(e.detail.node) !== String(node.id)) return;
         if (e.detail.task_id && activePrompt && e.detail.task_id !== activePrompt) return;
+        if (Number.isFinite(e.detail.overall?.fraction)) { railFraction = e.detail.overall.fraction; paintRail(); }
         if (chainController.progress(e.detail)) return;
         progress.updateReport(e.detail);
         if (['failed', 'cancelled'].includes(e.detail.phase) || e.detail.result) {
@@ -3739,7 +3866,7 @@ export function openStudio(node, {extendFrom = null} = {}) {
         liveRemaining = Number.isFinite(left) ? {seconds: left, at: Date.now(), task} : liveRemaining?.task === task ? liveRemaining : null;
         enhancer.refresh();
         if (cancelling) return;
-        status.textContent = '';
+        status.textContent = sentSizeNote;
         showProgress(e.detail);
     };
     window.addEventListener('freevideo-progress', progressChanged);
@@ -3912,6 +4039,7 @@ export function openStudio(node, {extendFrom = null} = {}) {
     function syncExtension() {
         releaseExtendThumbnail(); extendMount.replaceChildren();
         const source = extension.source;
+        showCastNote();
         extendMount.hidden = !source; mediaMount.classList.toggle('fv-extend-active', Boolean(source)); blockOriginal('extend', Boolean(source), {text: ['"Use as is" is not available while extending a video. Remove "Extends this video" first.', '接在视频之后时不能“原样使用”，请先移除“接在这条视频后面”。']});
         if (source) runMode = 'single';
         canvasLock.hidden = !source;
@@ -3948,6 +4076,7 @@ export function openStudio(node, {extendFrom = null} = {}) {
         syncExtension();
     };
     const sourceDeleted = event => {
+        workLeft(event.detail?.video);
         if (event.detail?.video === result?.video) links.querySelector('.fv-action-extend')?.remove();
         if (event.detail?.video === extension.source?.video) { extension.remove(); syncExtension(); }
     };

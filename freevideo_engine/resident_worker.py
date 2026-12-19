@@ -13,8 +13,27 @@ import types
 from .resident_process import serve
 
 
+def _rss_bytes():
+    """Anonymous memory of this process (Linux): resident pages minus file-backed ones, which free memory already counts.
+    None where /proc is absent."""
+    try:
+        with open('/proc/self/statm') as handle:
+            fields = handle.read().split()
+        return max(0, int(fields[1]) - int(fields[2])) * os.sysconf('SC_PAGE_SIZE')
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def worker_snapshot(bank, allocator):
+    """What the planner may credit: the bank's idle models plus this process's own memory."""
+    result = bank.snapshot() if bank is not None else dict(reclaimable_gpu_bytes=0, reclaimable_ram_bytes=0, gpu_uuid=None, models=[])
+    return dict(result, allocator_config=allocator, process_rss_bytes=_rss_bytes(),
+                capabilities=['encoder-weight-preload', 'engine-preload'])
+
+
 def preload(request, bank, torch):
     """A warm-up's video model with the last video's settings (see engine_preload); nothing is sampled."""
+    from . import engine_preload
     from .engine_preload import place
     from .monitoring import save
     from .runtime import Engine
@@ -23,11 +42,29 @@ def preload(request, bank, torch):
     allocation = request['gpu_budget_bytes']
     if request.get('sampling_gpu_limit_bytes'):
         allocation = min(allocation, request['sampling_gpu_limit_bytes'])
+    cancel = Path(request['cancel']) if request.get('cancel') else None
+    # A picture or a video that needs the card touches this file: the load stops between two blocks, not after all.
+    stopping = dict(should_stop=cancel.exists) if cancel is not None else {}
     factory = lambda: Engine(request['cache'], input_cache_dir=request.get('input_cache_dir'),
-                             gpu_allocation_bytes=int(allocation),
+                             gpu_allocation_bytes=int(allocation), **stopping,
                              **dict(request['engine_options'], canvas=request.get('geometry')))
     free = torch.cuda.mem_get_info()[0] + torch.cuda.memory_reserved() - torch.cuda.memory_allocated()
-    result = place(request, bank, factory, free_bytes=free, host_fits=bank.ram_fits)
+    stopped = None
+    try:
+        result = place(request, bank, factory, free_bytes=free, host_fits=bank.ram_fits)
+    except engine_preload.LoadCancelled as error:
+        stopped = error
+        result = dict(state='cancelled', reason=str(error))
+    if stopped is not None:
+        import gc
+        from .failure_cleanup import release_exception_frames
+        from .torch_compat import empty_host_cache
+        release_exception_frames(stopped)
+        del stopped
+        gc.collect()
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
+        empty_host_cache(torch)
     print(json.dumps(dict(event='video_model_preload', **result)), flush=True)
     save(Path(request['metrics']), dict(result, success=True))
 
@@ -46,8 +83,7 @@ def main():
     allocator = None
 
     def snapshot():
-        result = bank.snapshot() if bank is not None else dict(reclaimable_gpu_bytes=0, reclaimable_ram_bytes=0, gpu_uuid=None, models=[])
-        return dict(result, allocator_config=allocator, capabilities=['encoder-weight-preload', 'engine-preload'])
+        return worker_snapshot(bank, allocator)
 
     def run(message):
         nonlocal bank, allocator
@@ -139,6 +175,8 @@ def main():
             except BaseException as error:
                 if diagnostics is not None:
                     diagnostics.finish(False)
+                from .app_control import annotate
+                annotate(error)
                 traceback.print_exc()
                 from .adaptive import classify_failure, commit_exhausted, commit_limited_allocation, cuda_runtime_error
                 failure = classify_failure(error)
@@ -237,6 +275,12 @@ def main():
             torch = sys.modules.get('torch')
             if torch is not None and torch.cuda.is_initialized():
                 torch.cuda.empty_cache()
+            # Freed host memory goes back to the system: glibc keeps it, and an idle worker would hold gigabytes.
+            try:
+                import ctypes
+                ctypes.CDLL('libc.so.6').malloc_trim(0)
+            except (OSError, AttributeError):
+                pass
         return 0
     serve(args.endpoint, run, snapshot, trim)
 

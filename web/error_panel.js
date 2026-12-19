@@ -5,10 +5,11 @@ import {pageRepair, repairAction, repairButton} from './repair_hint.js';
 import {detectBrowserExtension, browserExtensionAdvice, extensionSteps, isNetworkTypeError, connectionLostText, engineNotRunning, engineNotRunningText, engineNotResponding, engineNotRespondingText, isRequestTimeout, requestTimeoutText, requestTimeoutAction} from './browser_extension.js';
 import {SAMPLING_EFFORTS, STEP_CACHES, UPSCALE_FACTORS, tableLevel} from './sampling_effort.js';
 import {failureIssue, failureStage} from './failure_issue.js';
-import {knownEngineExit, knownLoopStalls} from './engine_exit.js';
+import {engineExitForReport, knownLoopStalls, stoppedFromLauncher, stoppedFromLauncherText, awayForKind, awayText} from './engine_exit.js';
 import {BUSY_TASKS, ownBusyTask} from './busy_tasks.js';
 import {focusReportTip, hideReportTip, reportIssue, showReportTip, reportFetchError, saveReport, REPORT_GONE} from './report_issue.js';
 import { skin } from './glass/library.js';
+import {MEDIA_ROW_OPTIONS, NODE_OPTIONS} from './node_options.js';
 const reports = new WeakSet();
 const captured = new WeakMap();
 const diagnosticReports = new WeakSet();
@@ -23,8 +24,8 @@ const PLAIN_ERRORS = [
         summary: ['Try again when it finishes. If nothing else is running, close duplicate FreeVideo instances, then try again.',
             '请在它完成后重试。若没有其他任务在进行，请关闭重复运行的 FreeVideo 后重试。']},
     {key: 'continuation-missing', message: 'The previous video lacks the data needed to extend it. Generate it again with this version of FreeVideo.',
-        title: ['This video cannot be extended', '这个视频暂时不能接续'],
-        summary: ['Generate the previous video again, then extend it.', '请重新生成上一段视频，再接续。']},
+        title: ['This video cannot be extended', '这个视频暂时不能接着生成'],
+        summary: ['Generate the previous video again, then extend it.', '请重新生成上一段视频，再接着生成。']},
     {key: 'continuation-short', message: 'The previous video is too short to extend; it needs to be at least 1.7 s long.',
         title: ['The previous video is too short', '上一段视频太短'],
         summary: ['Choose a video that is at least 1.7 seconds long.', '请选择至少 1.7 秒的视频。']},
@@ -38,24 +39,24 @@ const PLAIN_ERRORS = [
         title: ['The two videos have different aspect ratios', '两段视频的画面比例不同'],
         summary: ['Choose a video size with the same aspect ratio as the previous video.', '请选择与上一段视频比例相同的画面大小。']},
     {key: 'continuation-route', message: 'Extend from video cannot be used with these settings. Extending a video needs an NVIDIA GPU or a Mac. To make a new video, clear "Extend from video".',
-        title: ['This computer can\'t extend a video', '这台电脑无法接续视频'],
-        summary: ['Extending a video needs an NVIDIA GPU or a Mac. To make a new video, clear "Extend from video".', '接续视频需要 NVIDIA 显卡或 Mac。要生成新视频，请清空“接着生成”。']},
+        title: ['This computer can\'t extend a video', '这台电脑无法接着生成视频'],
+        summary: ['Extending a video needs an NVIDIA GPU or a Mac. To make a new video, clear "Extend from video".', '接着生成视频需要 NVIDIA 显卡或 Mac。要生成新视频，请清空“接着生成”。']},
     {key: 'continuation-passes', message: 'Extend from video cannot be used with these settings. Turn on "Faster second pass" and turn off the first-pass preview.',
-        title: ['Extending needs the faster second pass', '接续需要二采加速'],
-        summary: ['Turn on "Faster second pass" and turn off the first-pass preview.', '请打开“二采加速”，并关闭先出预览。']},
+        title: ['Extending needs the faster second pass', '接着生成需要第二遍加速'],
+        summary: ['Turn on "Faster second pass" and turn off the first-pass preview.', '请打开“第二遍加速”，并关闭先出预览。']},
     {key: 'continuation-refine', message: 'Extend from video cannot be used with these settings. Clear either "Second pass of preview" or "Extend from video".',
-        title: ['An extended part is made in full', '接续会完整生成这一段'],
-        summary: ['Clear either "Second pass of preview" or "Extend from video".', '请清空“继续二采”或“接着生成”其中一项。']},
-    {key: 'continuation-media', message: 'Extend from video cannot be used with these settings. Connect up to 3 images as references, and remove video, audio and pre-encoded inputs.',
-        title: ['An extended part takes image references only', '接续段只能用图片参考'],
-        summary: ['Connect up to 3 images as references, and remove video, audio and pre-encoded inputs.', '最多接 3 张图片作为参考图，并移除视频、音频参考和预编码输入。']},
+        title: ['An extended part is made in full', '接着生成时会完整生成这一段'],
+        summary: ['Clear either "Second pass of preview" or "Extend from video".', '请清空“继续第二遍”或“接着生成”其中一项。']},
+    {key: 'continuation-media', message: 'Extend from video cannot be used with these settings. Use images as references, and remove video, audio and pre-encoded inputs.',
+        title: ['An extended part takes image references only', '接着生成时只能用图片参考'],
+        summary: ['Use images as references, and remove video, audio and pre-encoded inputs.', '参考素材只用图片，请移除视频、音频参考和预编码输入。']},
     // Only the Mac engine still refuses keyframes next to references; elsewhere they become still guides.
     {key: 'media-mixed-layout', message: 'Reference and first/last keyframe layouts cannot be mixed in one request on this Mac; keep one of the two',
         title: ['Use references or first and last frames', '参考素材与首尾帧请选其一'],
         summary: ['On a Mac, keep one of the two: turn off the media cards or inputs you are not using, then generate again.', '在 Mac 上请保留其中一种：关闭本次不用的素材卡片或输入，再重新生成。']},
     {key: 'audio-original-passes', prefixes: ['audio_original_passes:'],
-        title: ['This audio needs the faster second pass', '这段音频需要二采加速'],
-        summary: ['Turn on "Faster second pass" or set the audio to "Reference".', '请打开“二采加速”，或把音频改选“参考”。']},
+        title: ['This audio needs the faster second pass', '这段音频需要第二遍加速'],
+        summary: ['Turn on "Faster second pass" or set the audio to "Reference".', '请打开“第二遍加速”，或把音频改选“参考”。']},
     {key: 'audio-original-route', prefixes: ['audio_original_route:'],
         title: ['"Use as is" is not available here', '这里还不能用“原样使用”'],
         summary: ['Set the audio to "Reference".', '请把音频改选“参考”。']},
@@ -85,6 +86,11 @@ const PLAIN_ERRORS = [
             'Unsupported LoRA tensor (no patches are ignored): ', 'Adapter contains no LoRA factors', 'Expected matching 2-D LoRA factors', 'Incomplete LoRA pair'],
         title: ['This LoRA cannot be used', '此 LoRA 无法使用'],
         summary: ['This LoRA is not made for the FreeVideo model. Turn it off or remove it, then generate again.', '此 LoRA 不适用于 FreeVideo 的模型。请关闭或移除后重新生成。']},
+    {key: 'lora-missing', message: 'This LoRA is not in your ComfyUI loras folders.', prefixes: ['The LoRA "', 'The selected LoRA file is not in your ComfyUI loras folders', 'The selected LoRA file is not a .safetensors file'],
+        aliases: ['Select an available safetensors LoRA from your ComfyUI model folders'],
+        title: ['The selected LoRA file could not be found', '未能找到所选的 LoRA 文件'],
+        summary: ['The LoRA file was removed, renamed or is not a .safetensors file. Choose another LoRA or turn this one off, then generate again.',
+            '该 LoRA 文件已被移除、改名，或不是 .safetensors 格式。请选择其他 LoRA，或关闭这一项后重新生成。']},
     {key: 'lora-acceleration', message: 'This acceleration LoRA was made for the original model and cannot be used. The FreeVideo model is already accelerated and does not need one.',
         title: ['This LoRA cannot be used', '此 LoRA 无法使用'],
         summary: ['The FreeVideo model is already accelerated and does not need an acceleration LoRA. Turn this LoRA off or remove it, then generate again.',
@@ -156,19 +162,6 @@ function missingMedia(detail) {
     }
     return null;
 }
-
-// When a diagnostic report exists the card hides Export report; the same advice
-// then names Download report in the preview or node panel.
-const DOWNLOAD_ADVICE = ['If it still fails, use Download report in the preview and send it to us.',
-    '仍然失败时，可点预览区的“下载报告”，发给我们。'];
-const EXPORT_TO_DOWNLOAD = [
-    ['Export the report if it still fails.', DOWNLOAD_ADVICE[0]],
-    ['If it still fails, export the report and send it to us.', DOWNLOAD_ADVICE[0]],
-    ['仍失败时请导出报告。', DOWNLOAD_ADVICE[1]],
-    ['仍然失败时，请导出报告并发给我们。', DOWNLOAD_ADVICE[1]],
-    ['If it still fails, export the report.', DOWNLOAD_ADVICE[0]],
-    ['仍然失败时，请导出报告。', DOWNLOAD_ADVICE[1]],
-];
 
 // Precomputed tables installed with the video model: missing, truncated or damaged.
 export const modelTableDamaged = text => /AdaLN table integrity failure|AdaLN table (?:schedule length|shape or dtype) mismatch|(?:Truncated|Invalid) AdaLN tensor|Truncated or oversized AdaLN tensor payload|(?:Incomplete|Nonfinite) AdaLN model asset/i
@@ -268,6 +261,99 @@ const pathRemoved = (path, posix) => {
     const words = name ? last.slice(name.index + name[0].length) : '';
     return '<PATH REMOVED>' + ((posix ? WORDS_AFTER_FILE_POSIX : WORDS_AFTER_FILE).test(words) ? words : '');
 };
+// A picture, clip or sound a person named (long_paths.media_names_removed): in the report its kind and the reason stay,
+// the name does not. The files FreeVideo writes itself keep theirs.
+const MEDIA_EXT = '(?:png|jpe?g|webp|gif|bmp|tiff?|heic|heif|avif|mp4|m4v|mov|mkv|webm|avi|flv|wmv|wav|mp3|flac|m4a|aac|ogg|opus)';
+const OWN_MEDIA_STEM = /^(?:video|first|last|preview|audio|output|frame[_-]?\d+|reference-\d{2}|part-\d+)$/i;
+const mediaName = (stem, ext) => !stem || OWN_MEDIA_STEM.test(stem) ? stem + ext : '<FILE>' + ext;
+// A list is taken from "[" to the next "]" on its line and then looked into: one pattern that does both at once takes
+// the cube of the length of a long line with many "[" and no "]" (long_paths.file_lists_removed does the same).
+const BRACKETED = /\[[^\]\n]*\]?/g;
+const LISTED_MEDIA = new RegExp('\\.' + MEDIA_EXT + '[\'"]', 'i');
+const removeFileLists = text => text.replace(BRACKETED, list => list.endsWith(']') && LISTED_MEDIA.test(list) ? '[<FILES REMOVED>]' : list);
+const INVALID_MEDIA_FILE = /(\bInvalid (?:image|audio|video|media|input) file: )[^\n]+/gi;
+// A quote ends a name only as itself ("Bob's cat.png" is one name); the pairs of long_paths._QUOTES.
+const QUOTED_MEDIA_NAMES = [['"', '"', '[^"\\n<>]'], ["'", "'", "(?:[^'\\n<>]|(?<=[\\p{L}\\p{N}_])'(?=[\\p{L}\\p{N}_]))"], ['`', '`', '[^`\\n<>]'],
+    ['“', '”', '[^“”\\n<>]'], ['‘', '’', '[^‘\\n<>]'], ['«', '»', '[^«»\\n<>]'], ['„', '[“”]', '[^„“”\\n<>]'],
+    ['「', '」', '[^「」\\n<>]'], ['『', '』', '[^『』\\n<>]'], ['《', '》', '[^《》\\n<>]'], ['＂', '＂', '[^＂\\n<>]']]
+    .map(([open, close, inside]) => new RegExp('(' + open + '\\s?)(' + inside + '{1,200}?)(\\.' + MEDIA_EXT + ')(\\s?' + close + ')', 'giu'));
+// FreeVideo's own sentences around a name (long_paths.MEDIA_AFTER_SENTENCE and the two beside it).
+const MEDIA_AFTER_SENTENCE = new RegExp('(\\b(?:No such media file|Upload the media file first|Local file not found|Not a relative path|Path leaves the folder|File not found): )'
+    + '(?![/\\\\<]|[A-Za-z]:|\\.{1,2}[/\\\\])([^"\\n<>:]{1,300}?)(\\.' + MEDIA_EXT + ')(?=[ \\t]*(?:$|["\'}\\]),;]))', 'gim');
+const MEDIA_CANNOT_READ = new RegExp('(\\bCannot read (?:image )?)([^"\\n<>/\\\\]{1,200}?)(\\.' + MEDIA_EXT + ')(?=:)', 'gi');
+// What a log writes before its sentence: a time, a level.
+const LINE_START = '(?:\\[?(?:\\d{4}-\\d\\d-\\d\\d[ T])?\\d\\d:\\d\\d:\\d\\d(?:[.,]\\d{1,9})?Z?\\]? )?'
+    + '(?:\\[?(?:DEBUG|INFO|WARNING|WARN|ERROR|CRITICAL)\\]?:? )?';
+const MEDIA_BEFORE_SENTENCE = new RegExp('((?:^[ \\t]*|(?<=["\']))' + LINE_START + '(?:(?:[A-Za-z_][\\w.]*(?:Error|Exception)|Error|invalid_media): )*)'
+    + '([^"\\n<>/\\\\]{1,200}?)(\\.' + MEDIA_EXT + ')(?= (?:has no (?:video|audio) stream|contains no frames|is not an? (?:image|video|audio) file)\\b)', 'gim');
+// The upload's refusal of a file type (web/media_upload.js; long_paths.MEDIA_REFUSED).
+const MEDIA_REFUSED = new RegExp(String.raw`(FreeVideo (?:cannot use \\?"|kann „|no puede usar \\?"|ne peut pas utiliser «\s?|tidak dapat menggunakan “|`
+    + String.raw`не может использовать «|не може використати «|“)|O FreeVideo não pode usar \\?"|无法使用“|無法使用「)([^\n]{1,300}?)`
+    + String.raw`(?=\\?": (?:this file type|este tipo)|“ nicht verwenden|\s?»\s?: ce type|”: jenis|»: (?:этот|цей) тип|` + '”'
+    + String.raw` dosyasını|”：不支持|」：不支援)`, 'g');
+// A file under folders (a/b.mp4): the folders are the person's too. One run of path characters at a time, so a long
+// unbroken blob costs no more than its length (long_paths.PATH_TOKEN).
+const PATH_TOKEN = /[^\s"`<>:|*?\[\]{},;=]+/g;
+const LAST_MEDIA = new RegExp('^.*\\.' + MEDIA_EXT + '(?![\\p{L}\\p{N}_-])', 'iu');
+// Where an absolute or ./ path begins: what follows it on its line may be the rest of it (long_paths.PATH_START).
+const PATH_START = /(?<![^\s"'`(=:\[])(?:[\\/](?![\s/])|\.{1,2}[\\/])|(?<![A-Za-z])[A-Za-z]:[\\/]|\\\\|<PATH/g;
+// Whether the last part of a path is a name with an extension. Read from the end: as one pattern it took the square of a long folder name.
+const namedFileInFolder = path => {
+    const slash = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\')), dot = path.lastIndexOf('.');
+    return slash >= 0 && dot > slash && /^\w+$/.test(path.slice(dot + 1)) && /[^.]/.test(path.slice(slash + 1, dot));
+};
+// Whether such a path begins between the last line break or quote before a place and that place. For places asked in
+// rising order: the text is read once, where a fresh search per place took the square of a line with many paths.
+const pathBefore = text => {
+    const breaks = text.matchAll(/[\n"]/g);
+    let upcoming = breaks.next().value, start = 0, found, end = 0;
+    return at => {
+        while (upcoming && upcoming.index < at) { start = upcoming.index + 1; upcoming = breaks.next().value; }
+        if (found === undefined || (found && found.index < start)) {
+            PATH_START.lastIndex = start;
+            found = PATH_START.exec(text);
+            end = PATH_START.lastIndex;
+        }
+        return found !== null && end <= at;
+    };
+};
+const relativeMedia = begunBefore => (all, offset, text) => {
+    const token = all.replace(/^[(']+/, ''), lead = all.slice(0, all.length - token.length);
+    if (!/[\\/]/.test(token) || /^(?:[\\/]|\.{1,2}[\\/])/.test(token) || text[offset - 1] === '>') return all;
+    const found = LAST_MEDIA.exec(token)?.[0];
+    if (!found || !namedFileInFolder(found)) return all;
+    if (begunBefore(offset)) return all;
+    return lead + wholeName(found) + token.slice(found.length);
+};
+const wholeName = name => {
+    const base = name.split(/[\\/]/).pop(), dot = base.lastIndexOf('.');
+    const shown = mediaName(base.slice(0, dot), base.slice(dot));
+    return base !== name && shown === base ? '<PATH>/' + base : shown;
+};
+// Before the rules for paths, which would take the slash of "婚礼/a.png" and leave the folder's name.
+const removeMediaReferences = text => {
+    for (const pattern of [MEDIA_AFTER_SENTENCE, MEDIA_CANNOT_READ, MEDIA_BEFORE_SENTENCE])
+        text = text.replace(pattern, (_, lead, stem, ext) => lead + wholeName(stem + ext));
+    text = text.replace(MEDIA_REFUSED, (_, lead, name) => lead + '<FILE>' + (/\.[A-Za-z0-9]{1,10}$/.exec(name)?.[0] ?? ''));
+    for (const pattern of QUOTED_MEDIA_NAMES)
+        text = text.replace(pattern, (all, open, stem, ext, close) => {
+            const name = stem + ext;
+            // The rules for paths end one at a quote mark, so one inside a quoted path would leave the rest of a name.
+            if (open.startsWith("'") && name.includes("'") && /^(?:[\\/]|[A-Za-z]:[\\/]|\.{1,2}[\\/])/.test(name))
+                return open + '<PATH REMOVED>' + close;
+            return !/[\\/]/.test(name) || /^(?:[\\/<]|[A-Za-z][\w+.-]*:|\.{1,2}[\\/])/.test(name) ? all : open + wholeName(name) + close;
+        });
+    return text.replace(PATH_TOKEN, relativeMedia(pathBefore(text)));
+};
+// The same symbols and emoji as SYMBOL_CHARS in freevideo_engine/long_paths.py.
+const NAME_CHARS = '\\p{L}\\p{N}\\p{M}\\u00a9\\u00ae\\u200d\\u203c\\u2049\\u2122\\u2139\\u2190-\\u2bff\\u3030\\u303d\\u3297\\u3299\\ufe0f\\u{1f000}-\\u{1faff}_';
+// The second branch takes the rest of a run that holds no name, so that no later place in it is tried again: the time
+// stays in step with the length. Any name found from a later place would have been found from the first.
+const BARE_MEDIA_NAME = new RegExp('(?<![' + NAME_CHARS + '<>/\\\\.@-])(?:([' + NAME_CHARS + '%+~,-][' + NAME_CHARS + '%+~,.()-]*(?: \\([^()\\n]{1,40}\\))?)(\\.' + MEDIA_EXT + ')(?![' + NAME_CHARS + '-])|[' + NAME_CHARS + '%+~,-][' + NAME_CHARS + '%+~,.()-]*)', 'giu');
+const removeBareNames = text => text.replace(BARE_MEDIA_NAME, (run, stem, ext) => ext ? mediaName(stem, ext) : run);
+const removeMediaNames = text => removeBareNames(QUOTED_MEDIA_NAMES.reduce(
+    (done, pattern) => done.replace(pattern, (_, open, stem, ext, close) => open + mediaName(stem, ext) + close),
+    removeFileLists(removeMediaReferences(text)).replace(INVALID_MEDIA_FILE, '$1<FILE>')));
 const windowsPath = path => /^(?:[A-Za-z]:[\\/]|\\\\)/.test(path);
 // A traceback's source file in a path: its name ends a path (keeping "<PATH>/setup.py") when a line number, a quote
 // or the end of the line follows it, and the line goes on after it. A folder such as "node.js projects" is no source.
@@ -324,11 +410,31 @@ function hideShortInput(text, secret) {
     return result + text.slice(from);
 }
 
+// Both start a word only once, so a very long word takes time in step with its length, not with its square.
+const JWT = /\beyJ[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b)?/g;
+const NAMED_SECRET = /(["']?(?:(?<![\w-])[\w-]*(?:token|password|secret|credential|api[_-]?key)|cookie|username|hostname|computer_name)["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;}]+)/gi;
+// The steps a test holds against the patterns they replaced.
+export const longTextSteps = {
+    jwt: text => text.replace(JWT, (found, signed) => signed ? '<CREDENTIAL REMOVED>' : found),
+    namedSecret: text => text.replace(NAMED_SECRET, '$1<REDACTED>'),
+    fileLists: removeFileLists,
+    bareNames: removeBareNames,
+    namedFileInFolder,
+    pathBefore,
+};
+
+// A fixed option standing in its own field is the program's word, not the user's: removed as an input, it would also
+// go from the engine's sentences ("reference", "none"). The same word in any other field is removed like any other.
+const isOption = (options, field, value) => Object.hasOwn(options, field) && options[field].includes(value);
+const isNodeOption = (type, input, value) => Object.hasOwn(NODE_OPTIONS, type)
+    && isOption(NODE_OPTIONS[type], input, Array.isArray(value) && value.length === 1 ? value[0] : value);
+
 function reportRedactor(detail, context) {
     // Input values are used only to remove echoed private content. They are
     // never included in the report, nor are workflow/inputs/extra_info objects.
     const hidden = new Set(), seen = new WeakSet();
-    function remember(value) {
+    // rows: the value is a Media node's list of files, so each row's own fields may hold one of its options.
+    function remember(value, rows = false) {
         if (typeof value === 'string' && value) {
             hidden.add(value);
             hidden.add(JSON.stringify(value).slice(1, -1));
@@ -336,45 +442,61 @@ function reportRedactor(detail, context) {
                 .replace(/\r/g, '\\r').replace(/\n/g, '\\n').replace(/\t/g, '\\t'));
             for (const line of value.split(/\r?\n/)) if (line.trim()) hidden.add(line.trim());
             if (/^\s*[\[{]/.test(value)) {
-                try { remember(JSON.parse(value)); } catch { /* ordinary prompt text */ }
+                try { remember(JSON.parse(value), rows); } catch { /* ordinary prompt text */ }
             }
         } else if (value && typeof value === 'object' && !seen.has(value)) {
             seen.add(value);
-            for (const item of Object.values(value)) remember(item);
+            if (Array.isArray(value)) for (const item of value) remember(item, rows);
+            else for (const [field, item] of Object.entries(value))
+                if (!(rows && isOption(MEDIA_ROW_OPTIONS, field, item))) remember(item);
         }
     }
-    remember(detail?.current_inputs);
+    const rememberInput = (type, input, value) => {
+        if (!isNodeOption(type, input, value)) remember(value, type === 'FreeVideoMedia' && input === 'assets');
+    };
+    const rememberWidgets = node => {
+        for (const widget of list(node?.widgets)) {
+            // ComfyUI adds this control beside a seed, so its options are in the widget itself, not in our definitions.
+            if (widget.name === 'control_after_generate' && list(widget.options?.values).includes(widget.value)) continue;
+            rememberInput(scalar(node.comfyClass || node.type), widget.name, widget.value);
+        }
+    };
+    for (const [input, value] of Object.entries(record(detail?.current_inputs)))
+        rememberInput(scalar(detail.node_type), input, value);
     for (const row of Object.values(record(context.snapshot?.output)))
-        for (const input of Object.values(record(row?.inputs))) {
+        for (const [name, input] of Object.entries(record(row?.inputs))) {
             // API links contain node IDs, not private input text.
             if (Array.isArray(input) && input.length === 2 && Number.isInteger(input[1])) continue;
-            remember(input);
+            rememberInput(scalar(row.class_type), name, input);
         }
     for (const node of list(context.graph?._nodes)) {
         remember(node.properties?.freevideo_prompt_versions?.original);
         remember(node.properties?.freevideo_prompt_versions?.rewritten);
         remember(node.properties?.freevideo_prompt_versions?.model);
-        for (const widget of list(node.widgets)) remember(widget.value);
+        rememberWidgets(node);
     }
     remember(context.node?.properties?.freevideo_prompt_versions?.original);
     remember(context.node?.properties?.freevideo_prompt_versions?.rewritten);
     remember(context.node?.properties?.freevideo_prompt_versions?.model);
-    for (const widget of list(context.node?.widgets)) remember(widget.value);
+    rememberWidgets(context.node);
     for (const node of Object.values(record(detail?.response?.node_errors ?? detail?.node_errors)))
-        for (const reason of list(node?.errors)) remember(reason?.extra_info?.received_value);
+        for (const reason of list(node?.errors))
+            rememberInput(scalar(node?.class_type), reason?.extra_info?.input_name, reason?.extra_info?.received_value);
     const values = [...hidden].sort((a, b) => b.length - a.length);
     const removeInputs = value => {
         let text = scalar(value);
         for (const secret of values) {
             // Short values (under 4 characters) must not erase fragments of the
-            // engine's own sentences or numbers ("2.00 GiB"): see hideShortInput.
+            // engine's own sentences or numbers ("2.00 GB"): see hideShortInput.
             if (secret.length >= 4 || NO_WORD_BOUNDARY.test(secret)) text = text.split(secret).join('<INPUT REMOVED>');
             else if (/[\p{L}\p{N}]/u.test(secret)) text = hideShortInput(text, secret);
         }
         return text;
     };
-    const redact = value => {
+    // keepLoras: the text the failure card shows names the LoRA file; the report and its issue keep the reason, not the name.
+    const redact = (value, {keepLoras = false} = {}) => {
         let text = removeInputs(value);
+        if (!keepLoras) text = text.replace(/(\bThe LoRA \\*")[^\n]*?(\\*" is (?:not in your ComfyUI loras folders|not a \.safetensors file))/g, '$1<LoRA file>$2');
         // A local file written as a URL first (file:///C:/Users/..., file:/C:/..., file:C:/..., %-escaped): to the end of
         // its line like any path, spaces included, so no part of a user name is left after it.
         text = text.replace(FILE_URL, (_, prefix, path) => prefix + pathRemoved(path || '', !windowsPath(path || '')))
@@ -384,15 +506,17 @@ function reportRedactor(detail, context) {
             .replace(AUTHORIZATION, '$1$2$3<CREDENTIAL REMOVED>')
             .replace(/\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi, '<CREDENTIAL REMOVED>')
             .replace(/\b(?:hf_|sk-|gh[pousr]_|github_pat_)[A-Za-z0-9_-]{8,}\b/g, '<CREDENTIAL REMOVED>')
-            .replace(/\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/g, '<CREDENTIAL REMOVED>')
-            .replace(/(["']?(?:[\w-]*(?:token|password|secret|credential|api[_-]?key)|cookie|username|hostname|computer_name)["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;}]+)/gi, '$1<REDACTED>')
+            .replace(JWT, (found, signed) => signed ? '<CREDENTIAL REMOVED>' : found)
+            .replace(NAMED_SECRET, '$1<REDACTED>')
             .replace(/(["']?(?:prompt|negative_prompt|prompt_text|text)["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')/gi, '$1<INPUT REMOVED>')
             .replace(EMAIL, '<EMAIL REMOVED>')
             .replace(/\b(?:\d{1,3}\.){3}\d{1,3}\b/g, '<ADDRESS REMOVED>');
         // Keep traceback source basenames and line numbers, never drive names,
         // home directories or private media filenames (removePaths).
         // A path right after a colon ("Error:C:\\Users\\...", "error:/home/...") counts, not a URL's "://".
+        if (!keepLoras) text = removeMediaReferences(text);
         text = removePaths(text);
+        if (!keepLoras) text = removeMediaNames(text);
         text = text.replace(/data:[^\s"'<>]+/gi, '<DATA REMOVED>');
         return text;
     };
@@ -472,6 +596,9 @@ export function createErrorReport(detail, context = {}) {
             redacted: ['known input text', 'absolute paths', 'URLs', 'email addresses', 'common credentials'],
             note: 'Review the report before sharing. It contains the reported error, not a full installation diagnostic bundle.'},
     };
+    // What the card shows names a LoRA file; the report, its download and its issue carry the placeholder (not enumerable, so never serialized).
+    Object.defineProperty(report, 'shown', {value: {message: clean(message, {keepLoras: true}),
+        error_details: clean(scalar(response.error?.details) || scalar(detail?.details), {keepLoras: true}), details: clean(errorText(detail), {keepLoras: true})}});
     reports.add(report);
     const failedNode = graphNode || (String(context.node?.id) === nodeId ? context.node : null);
     const reportId = failedNode?.freevideoReportId || context.progress?.report_id;
@@ -481,12 +608,17 @@ export function createErrorReport(detail, context = {}) {
     return report;
 }
 
+/** The plan failure's advice when the planner named what fits now. The failure dialog keeps only its first sentence (Iris 12-17: the line
+    says what to do, the rest repeats it); a card without the line keeps the other advice as before. */
+const PLAN_FITS = ['This computer can make {sizes} right now. Change the duration or resolution and generate again; closing other programs that use the GPU also frees memory.',
+    '现在可以生成：{sizes}。请调整时长或清晰度后重新生成；关闭其他占用显卡的程序也可以腾出显存。'];
+
 // Failures of turning a reference video into depth (freevideo_engine/depth_reference.py), most specific first.
-const RETRY_REPORT = ['Try again. If it happens again, choose "Report a problem" to send us the report.', '请重试。再次出现时，请点击“提交问题”，把报告发给我们。'];
+const RETRY_REPORT = ['Try again. Send us the report and we\'ll tune FreeVideo for your device.', '请重试。把报告发给我们，我们会针对你的设备专门优化。'];
 // The engine's refusal of a preview with other first-pass steps (preview.validate_flags).
 const PREVIEW_STEPS = [/A preview uses two-pass generation, which runs only with 8 first-pass steps/,
-    'preview-steps', ['Preview first needs 8 first-pass steps', '先出预览需一采 8 步'], ['', ''],
-    ['Set the first-pass steps to 8, or turn off Preview first, then generate again.', '请将一采步数改为 8，或关闭“先出预览”，再重新生成。']];
+    'preview-steps', ['Preview first needs 8 first-pass steps', '先出预览需第一遍 8 步'], ['', ''],
+    ['Set the first-pass steps to 8, or turn off Preview first, then generate again.', '请将第一遍步数改为 8，或关闭“先出预览”，再重新生成。']];
 // A redo whose name was already used with other settings (chain_errors.py redo_request_changed): what happened and where
 // to look first, instead of a plain "try again".
 const REDO_CHANGED = [/This redo was already submitted with the earlier settings\./,
@@ -522,7 +654,7 @@ const REFERENCE_FAILURES = [
         'reference-gpu', ['The GPU is not available for depth', '暂时无法用显卡提取深度'],
         // Raised when the depth step starts on a computer set up for the GPU, but the graphics driver offers none to it.
         ['When depth extraction started, the graphics driver did not make the GPU available.', '开始提取深度时，显卡驱动未提供可用的显卡。'],
-        ['Restart FreeVideo and try again. If it happens again, choose "Report a problem" to send us the report.', '请重启 FreeVideo 后重试。再次出现时，请点击“提交问题”，把报告发给我们。']],
+        ['Restart FreeVideo and try again. Send us the report and we\'ll tune FreeVideo for your device.', '请重启 FreeVideo 后重试。把报告发给我们，我们会针对你的设备专门优化。']],
     [/(?:Depth|Line) reference worker exited with|Depth reference worker exited with code|Depth reference cache unexpectedly contains|Depth reference output dimensions|Depth model returned invalid|Depth reference device must be/i,
         'reference-failed', ['The reference video could not be converted', '参考视频未能转换'],
         ['Converting the reference video stopped unexpectedly.', '参考视频转换时意外中止。'], RETRY_REPORT],
@@ -548,8 +680,8 @@ export function failureAdvice(value, t, known = knownError(value)) {
         const also = available.map((i, at) => at === available.length - 1 ? t('{level}', '“{level}”档', { level: t(...levels[i]) }) : t('{level}', '“{level}”', { level: t(...levels[i]) }));
         const list = also.length < 2 ? also[0] || '' : also.slice(0, -1).join(t(', ', '、')) + t(' or ', '或') + also.at(-1);
         const bytes = known.missing_bytes;
-        // As launcher_copy.size_text: one decimal for GiB, whole MiB; decimal units on macOS.
-        let size = bytes >= 2**30 ? (bytes / 2**30).toFixed(1) + ' GiB' : Math.floor(bytes / 2**20) + ' MiB';
+        // As launcher_copy.size_text: one decimal for GB, whole MB; decimal units on macOS.
+        let size = bytes >= 2**30 ? (bytes / 2**30).toFixed(1) + ' GB' : Math.floor(bytes / 2**20) + ' MB';
         if (known.decimal_sizes) {
             const unit = [[1e12, 'TB', 2], [1e9, 'GB', 2], [1e6, 'MB', 1]].find(([scale]) => bytes >= scale);
             size = unit ? Number((bytes / unit[0]).toFixed(unit[2])) + ' ' + unit[1] : Math.round(bytes / 1e3) + ' KB';
@@ -599,9 +731,16 @@ export function failureAdvice(value, t, known = knownError(value)) {
             }).join(t(', or ', '，或 '));
             return row('resources', ['Not enough GPU memory', '显存不足'],
                 ['Generation needs more GPU memory than is currently available.', '生成所需显存超过当前可用量。'],
-                ['This computer can make {sizes} right now. Change the duration or resolution and generate again; closing other programs that use the GPU also frees memory.',
-                 '现在可以生成：{sizes}。请调整时长或清晰度后重新生成；关闭其他占用显卡的程序也可以腾出显存。', { sizes }]);
+                [...PLAN_FITS, { sizes }]);
         }
+        // Nothing smaller fits: what to free, from the planner's own numbers. A smaller size would not help here.
+        const short = /Free VRAM needed: about ([\d.]+) GiB; free now: ([\d.]+) GiB of ([\d.]+) GiB/.exec(text);
+        if (short)
+            return row('resources', ['Not enough GPU memory', '显存不足'],
+                ['This GPU has {free}\u00a0GB of {total}\u00a0GB memory free. A generation needs about {needed}\u00a0GB to start.',
+                 '这块显卡共 {total}\u00a0GB 显存，当前空闲 {free}\u00a0GB，开始生成需要约 {needed}\u00a0GB。', { needed: short[1], free: short[2], total: short[3] }],
+                ['Other programs are using the GPU memory. Close games, other AI tools or other FreeVideo windows, then retry.',
+                 '显存正被其他程序占用。请关闭游戏、其他 AI 工具或其他 FreeVideo 窗口后重试。']);
         return row('resources', ['The request exceeds available memory', '当前任务的可用内存不足'],
             ['Generation did not start because there is not enough available RAM or GPU memory.', '可用内存或显存不足，本次生成未开始。'],
             ['Close memory-heavy applications, or lower the resolution or duration, then retry.', '可关闭占用内存较多的程序，或调低分辨率、缩短时长后重试。']);
@@ -618,18 +757,18 @@ export function failureAdvice(value, t, known = knownError(value)) {
             ['Choose a lower resolution or a shorter duration and retry.', '请降低分辨率或缩短时长后重试。']);
     // The start-of-request check does not depend on the settings, so lowering them is no advice here.
     if (/Native generation needs at least .* unified memory/i.test(text)) {
-        // The engine states what it saw ("2.2 GiB of 8.0 GiB is available and 4.0 GiB is required"); an older report has no numbers.
+        // The engine states what it saw ("2.2 GB of 8.0 GB is available and 4.0 GB is required"); an older report has no numbers.
         const seen = /(\d+(?:\.\d)?) GiB of (\d+(?:\.\d)?) GiB is available and (\d+(?:\.\d)?) GiB is required/.exec(text);
         return row('unified-memory', ['Not enough unified memory', '统一内存不足'],
-            seen ? ['This Mac has {free}\u00a0GiB of {total}\u00a0GiB memory available. A generation needs at least {needed}\u00a0GiB to start.',
-                    '这台 Mac 共 {total}\u00a0GiB 内存，当前可用 {free}\u00a0GiB，开始生成至少需要 {needed}\u00a0GiB。', { free: seen[1], total: seen[2], needed: seen[3] }]
+            seen ? ['This Mac has {free}\u00a0GB of {total}\u00a0GB memory available. A generation needs at least {needed}\u00a0GB to start.',
+                    '这台 Mac 共 {total}\u00a0GB 内存，当前可用 {free}\u00a0GB，开始生成至少需要 {needed}\u00a0GB。', { free: seen[1], total: seen[2], needed: seen[3] }]
                 : ['This Mac does not have enough free memory right now to start this generation.', '这台 Mac 当前可用的内存不足以开始这次生成。'],
-            ['Close other memory-heavy applications and retry. Export the report if it still fails.', '请关闭其他占用内存较多的程序后重试。仍然失败时，请导出报告。']);
+            ['Close other memory-heavy applications and retry. Send us the report and we\'ll tune FreeVideo for your device.', '请关闭其他占用内存较多的程序后重试。把报告发给我们，我们会针对你的设备专门优化。']);
     }
     if (/MPS backend out of memory|MPS (?:generation|encoding|decoding) reached|No unified-memory allowance/i.test(text))
         return row('unified-memory', ['Not enough unified memory', '统一内存不足'],
             ['Generation needed more memory than was available.', '生成所需内存超过当时可用量。'],
-            ['Close memory-heavy applications, or lower the resolution or duration, then retry. Export the report if it still fails.', '可关闭占用内存较多的程序，或调低分辨率、缩短时长后重试。仍然失败时，请导出报告。']);
+            ['Close memory-heavy applications, or lower the resolution or duration, then retry. Send us the report and we\'ll tune FreeVideo for your device.', '可关闭占用内存较多的程序，或调低分辨率、缩短时长后重试。把报告发给我们，我们会针对你的设备专门优化。']);
     if (/CUDA out of memory|torch\.OutOfMemoryError|cudaErrorMemoryAllocation/i.test(text))
         return row('vram', ['GPU memory unavailable', '显存暂不可用'],
             ['', ''],
@@ -638,20 +777,26 @@ export function failureAdvice(value, t, known = knownError(value)) {
     if (ramReasons.includes('system_or_commit_pressure') && !ramReasons.includes('working_memory_budget'))
         return row('ram', ['System memory headroom is too low', '系统可用内存不足'],
             ['Generation stopped because available memory was too low.', '可用内存不足，生成已停止。'],
-            ['Close memory-heavy applications and duplicate FreeVideo windows, then retry. Export the report if it still fails.', '关闭占用内存较多的程序及重复运行的 FreeVideo 后重试。仍失败时请导出报告。']);
+            ['Close memory-heavy applications and duplicate FreeVideo windows, then retry. Send us the report and we\'ll tune FreeVideo for your device.', '关闭占用内存较多的程序及重复运行的 FreeVideo 后重试。把报告发给我们，我们会针对你的设备专门优化。']);
     if (ramReasons.includes('working_memory_budget') && !ramReasons.includes('system_or_commit_pressure'))
         return row('ram', ['Memory limit reached', '已达到内存上限'],
             ['This generation exceeded the configured memory limit.', '本次生成超过了设置的内存上限。'],
-            ['Check the memory limit in Settings, or switch back to automatic. Export the report if it still fails.', '请在设置里检查内存上限，或改回自动。仍然失败时，请导出报告。']);
+            ['Check the memory limit in Settings, or switch back to automatic. Send us the report and we\'ll tune FreeVideo for your device.', '请在设置里检查内存上限，或改回自动。把报告发给我们，我们会针对你的设备专门优化。']);
     if (/RAM guard:|crossed its RAM budget|Insufficient currently available memory/i.test(text))
         return row('ram', ['Memory is low or its limit was reached', '内存不足或已达到上限'],
             ['Generation stopped because memory was low or its configured limit was reached.', '内存不足或已达到设置的上限，生成已停止。'],
             ['Close memory-heavy applications and retry. If you set a memory limit, remove or raise it. Copy the details below if it still fails.', '关闭占用内存较多的程序后重试；设置过内存上限的，请取消或调高。仍然失败时，可复制下方详情。']);
+    // The engine's own folder cannot be read (paths.py INSTALL_UNREADABLE). Its trace says PermissionError, so this
+    // stands before the output-folder card.
+    if (/INSTALL_FOLDER_UNREADABLE:/.test(text))
+        return row('dependencies', ['A runtime component could not load', '运行组件无法加载'],
+            ['A component needed to run FreeVideo could not load.', 'FreeVideo 所需的运行组件未能加载。'],
+            repairAction());
     if (outputNotWritable(text))
         return row('output-folder', ['The output folder cannot be written to', '输出目录不可写'],
             ['The video could not be saved.', '视频未能保存。'],
             ['Check that the output folder can be written to, then retry.', '请检查输出文件夹的写入权限后重试。']);
-    if (/ENCODER_MODEL_MISSING:|Model in folder ['"]text_encoders['"] with filename ['"][^\r\n]+?['"] not found\./i.test(text)
+    if (/ENCODER_MODEL_MISSING:|MODEL_MANIFEST_MISSING:|Model in folder ['"]text_encoders['"] with filename ['"][^\r\n]+?['"] not found\./i.test(text)
             || /manifest\.json/i.test(text) && /No such file|FileNotFoundError|\[Errno 2\]/i.test(text))
         return row('model-files', ['The model is not fully installed', '模型没有装全'],
             ['Some of the model files FreeVideo needs are missing.', 'FreeVideo 需要的部分模型文件缺失。'],
@@ -670,10 +815,10 @@ export function failureAdvice(value, t, known = knownError(value)) {
     if (/The (?:4K )?upscale model (?:could not be downloaded|failed its size\/SHA-256 check)/.test(text))
         return row('upscale-download', ['The upscale model could not be downloaded', '放大模型未能下载'],
             ['Upscaling uses a small model (about 5 MB), which could not be downloaded or verified this time.', '放大要用一个约 5 MB 的小模型，这次未能下载，或下载后校验未通过。'],
-            ['Check the network connection or choose another download source in Settings, then try again. If it happens again, choose "Report a problem" to send us the report.',
-             '请检查网络，或在设置里换一个下载源，然后重试。再次出现时，请点击“提交问题”，把报告发给我们。']);
+            ['Check the network connection or choose another download source in Settings, then try again. Send us the report and we\'ll tune FreeVideo for your device.',
+             '请检查网络，或在设置里换一个下载源，然后重试。把报告发给我们，我们会针对你的设备专门优化。']);
     // A video the upscale refuses (frame_upscale.REASONS): the engine's own code picks the cause and the next step.
-    const refused = /Cannot upscale this video \((outside|missing|no_request|unfinished|preview|fps|streams|size_step|size_4k)\)/.exec(text)?.[1];
+    const refused = /Cannot upscale this video \((outside|missing|no_request|unfinished|preview|streams|size_step|size_4k)\)/.exec(text)?.[1];
     if (refused) {
         const why = {
             outside: ['It is not in the FreeVideo output folder.', '它不在 FreeVideo 的输出文件夹里。'],
@@ -681,7 +826,6 @@ export function failureAdvice(value, t, known = knownError(value)) {
             no_request: ['A merged or imported video can only be upscaled to the largest size.', '合并或导入的视频只能放大到最大尺寸。'],
             unfinished: ['Its generation did not finish.', '它未能生成完成。'],
             preview: ['It is a preview.', '它是预览视频。'],
-            fps: ['It is not 24 fps.', '它不是 24 fps。'],
             streams: ["This video's format cannot be upscaled.", '这个视频的格式不能放大。'],
             size_step: ['Its size can only be upscaled to the largest size.', '它的尺寸只能放大到最大尺寸。'],
             size_4k: ['It is already the largest size.', '它已经是最大的尺寸。']}[refused];
@@ -691,7 +835,6 @@ export function failureAdvice(value, t, known = knownError(value)) {
             no_request: ['Choose the largest “Upscale to” option in the menu, or upscale each clip before merging.', '请在菜单里选“放大到”最大的那一项，或先放大各个片段再合并。'],
             unfinished: ['Choose a finished video from Creations.', '请从作品库里选择已完成的视频。'],
             preview: ['Generate the full video first, then upscale it.', '请先生成完整视频，再放大。'],
-            fps: ['Only 24 fps videos can be upscaled. Choose another video.', '只有 24 fps 的视频可以放大，请另选一个视频。'],
             streams: ['Choose a video generated by FreeVideo.', '请选择 FreeVideo 生成的视频。'],
             size_step: ['Choose the largest “Upscale to” option in the menu.', '请在菜单里选“放大到”最大的那一项。'],
             size_4k: ['', '']}[refused];
@@ -708,6 +851,11 @@ export function failureAdvice(value, t, known = knownError(value)) {
         return row('upscale-memory', ['Not enough GPU memory to upscale', '显存不足，放大未能完成'],
             ['Upscaling needs about 1.5 GB of free GPU memory, and other programs were using it.', '放大需要约 1.5 GB 空闲显存，当时被其他程序占用。'],
             ['Close other programs that use the GPU, then try again.', '请关闭其他占用显卡的程序，然后重试。']);
+    // freevideo_engine/decoded_pixels.py and macos_decode.py: the decoder returned values that are not numbers.
+    if (/video decoder produced (?:invalid|nonfinite) pixels/i.test(text))
+        return row('decode-pixels', ['The video could not be decoded', '视频未能解码'],
+            ['Decoding produced invalid frames, so no video was saved.', '解码出的画面无效，本次没有保存视频。'],
+            ['Try again. Send us the report and we\'ll tune FreeVideo for your device.', '请重试。把报告发给我们，我们会针对你的设备专门优化。']);
     if (/No space left on device|WinError 112|disk (?:is )?full/i.test(text))
         return row('disk', ['Disk space is insufficient', '磁盘空间不足'],
             ['FreeVideo could not write a required file.', 'FreeVideo 无法写入所需文件。'],
@@ -717,21 +865,33 @@ export function failureAdvice(value, t, known = knownError(value)) {
         const names = /Required packages cannot be installed on this computer: ([^\r\n]+?)\.(?:\r?\n|$)/.exec(text);
         return row('package-resolution', ['No version of the required packages is available for this computer', '所需的软件包没有适用于这台电脑的版本'],
             names ? [names[1], names[1]] : ['', ''],
-            ['Switching the download source or connection mode gives the same result. Choose "Export report", then "Report a problem", and attach the report.',
-             '更换下载源或连接方式后结果相同。请先点击“导出报告”，再点击“提交问题”并附上报告。']);
+            ['Switching the download source or connection mode gives the same result. Send us the report and we\'ll tune FreeVideo for your device.',
+             '更换下载源或连接方式后结果相同。把报告发给我们，我们会针对你的设备专门优化。']);
     }
     if (/Model download paused|unexpected-transfer-size|ConnectionError|ConnectTimeout|ReadTimeout|Every download source failed|All Git sources failed|All package sources failed|curl-28/i.test(text))
         return row('download', ['Download needs attention', '下载未完成'],
             ['A transfer failed or its received data did not match the expected file.', '传输中断，或收到的数据与预期文件不一致。'],
             ['Choose another download source in Settings and retry; download progress is kept.', '可在设置中切换下载源后重试，下载进度会保留。']);
+    // Windows application control refused a file (the code is added by app_control.py in any system language).
+    // Reinstalling changes nothing, so this stands before the Repair card; the words are the launcher's.
+    if (/WinError 4551|Application Control policy has blocked/.test(text)) {
+        const advice = row('app-control', ['Windows blocked some runtime files', 'Windows 拦截了运行组件'],
+            ['Smart App Control in Windows blocked files that FreeVideo needs, so FreeVideo cannot run on this computer.',
+             'Windows 的“智能应用控制”拦截了 FreeVideo 需要的文件，FreeVideo 无法在这台电脑上运行。'],
+            ['Smart App Control cannot make an exception for one program. FreeVideo can run only if it is turned off: search Windows for "Smart App Control" and open its settings.',
+             '智能应用控制不能为单个程序设置例外。只有关闭它，FreeVideo 才能运行：在 Windows 搜索中输入“智能应用控制”，打开它的设置。']);
+        advice.action += '\n' + t("Turning it off lowers Windows' protection against unknown programs. On some versions of Windows, it can be turned on again only by resetting Windows.",
+            '关闭后，Windows 对未知程序的防护会降低；在部分 Windows 版本上，关闭后只有重置 Windows 才能重新打开。');
+        return advice;
+    }
     // torchvision says this when its native library did not load: a missing or changed file, or a torchvision that
     // does not match the installed PyTorch. Repair compares the versions and puts the pinned files back.
     if (/ModuleNotFoundError|No module named|DLL load failed|operator torchvision::\w+ does not exist/i.test(text))
         return row('dependencies', ['A runtime component could not load', '运行组件无法加载'],
             ['A component needed to run FreeVideo could not load.', 'FreeVideo 所需的运行组件未能加载。'],
-            ['Select "Repair" in the launcher under Settings > Environment. If it still fails, export the report and send it to us.', '可在启动器“设置 → 环境”里点“修复”。仍然失败时，请导出报告并发给我们。']);
+            ['Select "Repair" in the launcher under Settings > Environment. Send us the report and we\'ll tune FreeVideo for your device.', '可在启动器“设置 → 环境”里点“修复”。把报告发给我们，我们会针对你的设备专门优化。']);
     // Multi-GPU executors stopped: every one of them, or twice under the same task
-    // (freevideo_engine/comfy_front.py NO_EXECUTOR, EXITED_AGAIN).
+    // (freevideo_engine/tasks/engine_pool.py NO_EXECUTOR, EXITED_AGAIN).
     if (/every GPU process has stopped|GPU process exited again while running this task/i.test(text))
         return row('executors', ['Generation stopped unexpectedly', '生成意外中断'],
             ['', ''],
@@ -747,29 +907,60 @@ export function failureAdvice(value, t, known = knownError(value)) {
         && /^FAST_MODE_FAILED: The fastest mode could not run\.$/m.test(text))
         return row('fast-mode-failed', ['The Fast level did not finish', '极速档未能完成生成'],
             ['Switch to the Light level and generate again.', '请改用轻量档后重新生成。'],
-            ['If it happens again, choose "Report a problem" to send us the report.', '再次出现时，请点击“提交问题”，把报告发给我们。']);
+            ['Send us the report and we\'ll tune FreeVideo for your device.', '把报告发给我们，我们会针对你的设备专门优化。']);
     if (exit) {
         return row('process-exit', ['Generation stopped unexpectedly', '生成意外中断'],
             killed ? ['The generation was ended by another program.', '生成已被其他程序结束。']
                    : ['FreeVideo closed unexpectedly while generating.', '生成过程中 FreeVideo 意外关闭。'],
-            killed ? ['Close cleaner or memory-limiting programs and generate again. Export the report if it still fails.',
-                      '请关闭清理类或限制内存的软件后重新生成。仍然失败时，请导出报告。']
-                   : ['Generate again. If it stops at the same step, export the report and send it to us.',
-                      '请重新生成。若仍停在同一步，请导出报告并发给我们。']);
+            killed ? ['Close cleaner or memory-limiting programs and generate again. Send us the report and we\'ll tune FreeVideo for your device.',
+                      '请关闭清理类或限制内存的软件后重新生成。把报告发给我们，我们会针对你的设备专门优化。']
+                   : ['Generate again. Send us the report and we\'ll tune FreeVideo for your device.',
+                      '请重新生成。把报告发给我们，我们会针对你的设备专门优化。']);
     }
     return row('unknown', ['Generation stopped', '生成已停止'],
         ['', ''], ['', '']);
 }
 
-// In a dialog without "Report a problem", the part of a card's advice that names it, and what it becomes.
-export const REPORT_ON_CARD = [
-    [['choose "Report a problem"', '请点击“提交问题”'],
-     ['choose "Report a problem" on the failure card in Create', '请在创作面板的失败卡上点“提交问题”']],
-    [['then "Report a problem"', '再点击“提交问题”'],
-     ['then "Report a problem" on the failure card in Create', '再在创作面板的失败卡上点击“提交问题”']],
-];
-
 let activeDialog = null;
+function walkText(root) {
+    const nodes = [], walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) nodes.push(node);
+    return nodes;
+}
+function trimEnd(p) {
+    const nodes = walkText(p), last = nodes[nodes.length - 1];
+    if (last) last.data = last.data.replace(/[\s\u2060]+$/, '');
+}
+
+/** The failure dialog (s9 frames r3/r4): what happened and what to do end where they end, and the ask to send the report is a line of its own under them. */
+function reportAskLine(card, t) {
+    const ask = t('Send us the report and we\'ll tune FreeVideo for your device.', '把报告发给我们，我们会针对你的设备专门优化。');
+    const texts = [...card.querySelectorAll('p')].filter(p => !p.closest('details') && !p.hidden && p.textContent.trim()
+        && !p.matches('.fv-failure-location, .fv-failure-privacy, [role=status]'));
+    if (!texts.length || !texts.some(p => p.textContent.includes(ask)) && !card.querySelector('p.fv-failure-next')) return;
+    // The line of what fits now already says what to do: the sentence after it is cut in the dialog.
+    const marked = t(...PLAN_FITS, {sizes: '\u0001'}), at = marked.indexOf('\u0001'), stop = marked.slice(at).search(/[.。]/);
+    const tail = at >= 0 && stop >= 0 ? marked.slice(at + stop + 1).trim() : '';
+    // Only the text nodes are edited: a paragraph may hold other elements (a word-break, a held word) that textContent would wipe.
+    const cut = (p, text) => {
+        for (const node of walkText(p)) if (node.data.includes(text)) { node.data = node.data.replace(text, ''); return true; }
+        return false;
+    };
+    for (const p of texts) if (tail && p.textContent.includes(tail)) { cut(p, tail); trimEnd(p); }
+    for (const p of texts) if (p.textContent.includes(ask)) { cut(p, ask); trimEnd(p); if (!p.textContent.trim()) p.hidden = true; }
+    const shown = texts.filter(p => !p.hidden), last = shown[shown.length - 1];
+    // What is left of "Try again." after the ask is cut off joins the sentence before it, as one paragraph of the frame
+    // (a space between them where the language puts one).
+    if (shown.length > 1 && last.classList.contains('fv-failure-next') && last.textContent.trim() === t('Try again.', '请重试。')) {
+        const before = shown[shown.length - 2];
+        // The sentence before it already says to try again ("Try again once it is back."): not said twice.
+        if (!/try again|请重试/i.test(before.textContent)) before.append((/[\x21-\x7e]$/.test(before.textContent) ? ' ' : '') + last.textContent.trim());
+        last.hidden = true;
+    }
+    const line = document.createElement('p'); line.className = 'fv-failure-next fv-failure-ask'; line.textContent = ask;
+    (shown.filter(p => !p.hidden).pop() ?? card.firstElementChild).after(line);
+}
+
 function showFailureDialog(report, t) {
     // Both graph and Studio receive execution_error. Show one modal for that
     // event, above the Studio modal if it is open, with keyboard dismissal.
@@ -780,24 +971,10 @@ function showFailureDialog(report, t) {
     dialog.freevideoError = identity;
     dialog.setAttribute('aria-label', t('FreeVideo error', 'FreeVideo 错误'));
     const panel = createErrorPanel(t); panel.show(report, false);
+    reportAskLine(panel.element, t);
     // The dialog has no run's report to download; submitting stays on the failure card.
     const reportButton = diagnosticReports.has(report) ? panel.element.querySelector('.fv-failure-github:not([data-lora])') : null;
     reportButton?.remove();
-    // Advice that names "Report a problem": once this dialog has no such button, it names the failure card that does.
-    const next = panel.element.querySelector('.fv-failure-next');
-    if (reportButton && next) {
-        if (next.textContent === t('Try again. If it still fails, choose "Report a problem" to send us the report.', '请重试。仍然失败时，请点击“提交问题”发送报告。'))
-            next.textContent = t('Try again. If it still fails, choose "Report a problem" on the failure card in Create.', '请重试。仍然失败时，请在创作面板的失败卡上点“提交问题”发送报告。');
-        else {
-            // A card's own advice changes only where it names the button; the rest of the sentence stays. A language whose
-            // sentence does not hold the fragment's own translation keeps the sentence (tests/failure_dialog_fragments.mjs).
-            for (const [from, to] of REPORT_ON_CARD) {
-                const button = t(...from);
-                if (next.textContent.includes(button)) { next.textContent = next.textContent.replace(button, t(...to)); break; }
-            }
-        }
-        holdShortWordsIn(next);
-    }
     const close = document.createElement('button'); close.type = 'button'; close.className = 'fv-failure-primary';
     close.textContent = t('Close', '关闭'); close.onclick = () => dialog.close();
     // The title has its own line; the secondary buttons sit at the left of the bottom row, the main button at the right.
@@ -888,11 +1065,11 @@ export function adviceFor(report, t, value) {
     if (advice.kind === 'unknown' && isNetworkTypeError(value) && ['submission', 'queue'].includes(report.stage)) {
         const stopped = engineNotRunning(report.connection), silent = engineNotResponding(report.connection);
         Object.assign(advice, {kind: 'connection',
-            title: stopped ? t('FreeVideo has stopped', 'FreeVideo 已停止运行')
+            title: stopped && awayForKind() ? awayText(t) : stopped ? t('FreeVideo has stopped', 'FreeVideo 已停止运行')
                 : silent ? t('FreeVideo is not responding', 'FreeVideo 没有响应') : t('Lost the connection to FreeVideo', '与 FreeVideo 的连接已断开'),
             // Not answered: the engine may already hold the task, so the next step is the timeout card's own (look in the
             // queue first) and not the plain "try again", which could queue it twice.
-            summary: stopped ? engineNotRunningText(t) : silent ? engineNotRespondingText(t) : connectionLostText(t), action: silent ? requestTimeoutAction(t, report.stage) : ''});
+            summary: stopped && awayForKind() ? t('The page reconnects by itself.', '页面会自动恢复。') : stopped ? (stoppedFromLauncher() ? stoppedFromLauncherText(t) : engineNotRunningText(t)) : silent ? engineNotRespondingText(t) : connectionLostText(t), action: silent ? requestTimeoutAction(t, report.stage) : ''});
     }
     // A request that was not answered in time: the card says so and what to check, instead of a bare title.
     if (advice.kind === 'unknown' && ['submission', 'queue'].includes(report.stage)
@@ -999,6 +1176,9 @@ export function createErrorPanel(t, route = null) {
     const detailCause = document.createElement('p'); detailCause.className = 'fv-failure-cause'; detailCause.hidden = true;
     const details = document.createElement('textarea'); details.readOnly = true;
     details.setAttribute('aria-label', t('Error details', '错误详情')); details.spellcheck = false;
+    // The details box is as tall as its text, up to 220 px (then it scrolls): no empty lines under a short text (s9-03b).
+    const fitDetails = () => { details.style.height = 'auto'; details.style.height = Math.min(220, details.scrollHeight + 2) + 'px'; };
+    disclosure.addEventListener('toggle', () => { if (disclosure.open) fitDetails(); });
     const copyDetails = async button => {
         let copied = false;
         try { await navigator.clipboard.writeText(plainText(details.value)); copied = true; } catch {
@@ -1020,7 +1200,7 @@ export function createErrorPanel(t, route = null) {
     const openFeedback = async () => {
         if (!issueModules) await loadIssueModules();
         if (!issueModules) return;
-        const draft = failureIssue(currentReport, element.freevideoKind, {lora: githubLora, t, engineExit: knownEngineExit(), loopStalls: knownLoopStalls()});
+        const draft = failureIssue(currentReport, element.freevideoKind, {lora: githubLora, t, engineExit: engineExitForReport(), loopStalls: knownLoopStalls()});
         const url = issueModules.feedback.feedbackIssueURL(draft.text, issueModules.updates.productVersion(), draft.summary, draft.title);
         globalThis.open?.(url, '_blank', 'noopener');
     };
@@ -1098,7 +1278,7 @@ export function createErrorPanel(t, route = null) {
             + report.nodes.map(node => ` · ${node.type || t('Node', '节点')} #${node.id}`).join('');
         const reasons = report.nodes.flatMap(node => node.errors.map(error =>
             `${node.type || t('Node', '节点')} #${node.id}${error.input ? ' · ' + error.input : ''}: ${error.message}${error.details ? ': ' + error.details : ''}`));
-        const causeText = shownCause(reasons.length ? reasons.join('\n') : [report.message, report.error_details].filter(Boolean).join('\n'));
+        const causeText = shownCause(reasons.length ? reasons.join('\n') : [(report.shown ?? report).message, (report.shown ?? report).error_details].filter(Boolean).join('\n'));
         const internal = advice.kind === 'unknown' && !['submission', 'queue'].includes(report.stage);
         // A missing file is said in the explanation; where it happened and ComfyUI's wording stay in the technical details.
         const causeInDetails = generated || advice.kind === 'media-missing';
@@ -1109,23 +1289,11 @@ export function createErrorPanel(t, route = null) {
         cause.textContent = causeInDetails ? '' : causeText;
         // The same text is already in the box below; showing it twice only repeats the Traceback.
         detailCause.textContent = ''; detailCause.hidden = true;
-        details.value = report.details; disclosure.open = false; element.hidden = false;
+        details.value = (report.shown ?? report).details; disclosure.open = false; element.hidden = false;
+        fitDetails();
         downloadStatus.textContent = '';
         download.hidden = diagnosticReports.has(report);
-        if (internal && download.hidden)
-            action.textContent = t('Use Download report in the preview and send it to us.',
-                '请点预览区的“下载报告”，发给我们。');
-        else if (download.hidden) {
-            // Advice that ends with "export the report" points at the report this card does offer.
-            for (const [from, to] of EXPORT_TO_DOWNLOAD)
-                if (action.textContent.includes(from)) action.textContent = action.textContent.replace(from, holdNames(to));  // set as shown, as t() would
-            // The same for advice that names both buttons, in every language the sentence is translated into.
-            const both = t('Switching the download source or connection mode gives the same result. Choose "Export report", then "Report a problem", and attach the report.',
-                '更换下载源或连接方式后结果相同。请先点击“导出报告”，再点击“提交问题”并附上报告。');
-            if (action.textContent === both)
-                action.textContent = t('Switching the download source or connection mode gives the same result. Choose "Download report" in the preview, then "Report a problem", and attach the report.',
-                    '更换下载源或连接方式后结果相同。请先点击预览区的“下载报告”，再点击“提交问题”并附上报告。');
-        }
+        if (internal && download.hidden) action.textContent = t('Send us the report and we\'ll tune FreeVideo for your device.', '把报告发给我们，我们会针对你的设备专门优化。');
         action.hidden = !action.textContent;
         repair.hidden = !pageRepair(action.textContent);
         privacy.textContent = download.hidden
@@ -1149,8 +1317,7 @@ export function createErrorPanel(t, route = null) {
         }
         // Another task holding the engine is not a fault: its card says what to wait for, with no "try again" sentence.
         if (generated && !action.textContent && advice.kind !== 'engine-busy') {
-            action.textContent = github.hidden ? t('Try again. If it still fails, export the report and send it to us.', '请重试。仍然失败时，请导出报告并发给我们。')
-                : t('Try again. If it still fails, choose "Report a problem" to send us the report.', '请重试。仍然失败时，请点击“提交问题”发送报告。');
+            action.textContent = t('Try again. Send us the report and we\'ll tune FreeVideo for your device.', '请重试。把报告发给我们，我们会针对你的设备专门优化。');
             action.hidden = false;
         }
         if (generated && typeof window !== 'undefined') loadIssueModules();

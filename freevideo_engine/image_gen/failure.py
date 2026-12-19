@@ -36,12 +36,12 @@ CLOUD_ERRORS = {
 
 ERRORS = frozenset(('no_memory', 'small_memory', 'busy_video', 'busy', 'pack_missing', 'model_unavailable', 'model_unreadable',
                     'model_component_unavailable', 'device_unavailable', 'gpu_kernels_failed',
-                    'worker_exit', 'timeout', 'cancelled', 'disk_full',
+                    'worker_exit', 'worker_stuck', 'timeout', 'cancelled', 'disk_full',
                     'invalid_request', 'invalid_prompt', 'invalid_dimensions', 'invalid_seed', 'too_many_images', 'output_unwritable',
                     'invalid_media', 'invalid_points', 'segment_not_installed', 'generation_failed')) | LORA_ERRORS | frozenset(CLOUD_ERRORS)
 NO_REPORT = frozenset(('small_memory', 'busy', 'invalid_request', 'invalid_prompt', 'invalid_dimensions', 'invalid_seed',
                        'too_many_images', 'output_unwritable', 'invalid_media', 'invalid_points', 'segment_not_installed', 'cancelled',
-                       'disk_full', 'invalid_layout', 'too_many_boxes', 'layout_too_long')) | LORA_ERRORS
+                       'disk_full', 'invalid_layout')) | LORA_ERRORS
 STAGES = ('start', 'load', 'text', 'encode', 'denoise', 'decode')
 KINDS = ('generate', 'edit', 'cast', 'compose', 'download', 'install')
 # Each failure in English and Chinese. The image page writes the same sentences in imageGenError (a test keeps the
@@ -55,8 +55,8 @@ MESSAGES = {
                     '这台 Mac 的内存不足 16 GB，无法生成图片。'),
     'busy_video': ('A video is generating. Try again when it finishes.',
                   '视频正在生成，完成后再试。'),
-    'busy': ('The image queue is full. Wait for the earlier images to finish, then try again.',
-            '等待生成的图片已满，请等前面的图片完成后再试。'),
+    'busy': ('Another image task is running. Wait for it to finish, then try again.',
+            '还有图片任务在进行，完成后再试。'),
     'pack_missing': ('Download the image model in the launcher first.',
                     '请先在启动器中下载图片模型。'),
     'model_unavailable': ('The chosen image model needs an NVIDIA graphics card, which this computer does not have. Use Qwen-Image 2.1 instead.',
@@ -73,6 +73,8 @@ MESSAGES = {
                            '显卡的计算检查未通过。请更新显卡驱动后重新启动 FreeVideo；如仍未通过，请下载报告并提交问题。'),
     'worker_exit': ('Image generation stopped unexpectedly. Try again.',
                    '图像生成意外停止，请重试。'),
+    'worker_stuck': ('The previous FreeVideo background process has not closed, so this image was not started. Wait a moment and try again. If it happens again, restart FreeVideo.',
+                    '上一个 FreeVideo 后台进程还没有结束，这张图片未能开始生成。请稍后重试；如再次出现，请重启 FreeVideo。'),
     'timeout': ('This image took too long and was stopped. Try again.',
                '这张图片用时过长，已停止。请重试。'),
     'disk_full': ('Saving the image failed: the disk is full. Free some space, then generate again.',
@@ -81,16 +83,15 @@ MESSAGES = {
                          '图像生成时出错，请重试。'),
     'invalid_request': ('The image settings are invalid. Adjust them and try again.',
                        '图片设置有误，请调整后重试。'),
-    'invalid_prompt': ('The prompt is empty, or longer than 2,000 characters once the image references are counted. Shorten it and try again.',
-                      '提示词为空，或加上图片引用后超过 2000 字。请缩短提示词后重试。'),
+    'invalid_prompt': ('Enter a prompt first.', '请先填写提示词。'),
     'invalid_dimensions': ('The image size is outside what the chosen model supports. Change the size and try again.',
                           '图片尺寸超出所选模型支持的范围。请调整尺寸后重试。'),
     'invalid_seed': ('The seed is not valid. Clear it or use a smaller whole number, then try again.',
                     '随机种子无效。请清空种子或改用较小的整数后重试。'),
     'too_many_images': ('There are more reference images than the chosen model supports. Remove some and try again.',
                        '参考图超过所选模型支持的数量。请减少参考图后重试。'),
-    'output_unwritable': ('The folder that keeps the images cannot be written (freevideo-image in the ComfyUI input folder). Check that it exists, is writable and has no file of the same name, then try again.',
-                         '无法写入保存图片的文件夹（ComfyUI 的 input 目录下的 freevideo-image）。请确认该目录存在、可写，且没有同名文件，然后重试。'),
+    'output_unwritable': ('The folder that keeps the images cannot be written (freevideo-image in FreeVideo’s input folder). Check that it exists, is writable and has no file of the same name, then try again.',
+                         '无法写入保存图片的文件夹（FreeVideo 的 input 目录下的 freevideo-image）。请确认该目录存在、可写，且没有同名文件，然后重试。'),
     'invalid_media': ('This image cannot be read or is larger than 4096×4096 pixels. Choose another image.',
                      '这张图片无法读取，或超过 4096×4096 像素。请换一张图片。'),
     'invalid_points': ('Choose 1 to 16 points inside the image, with at least one to select (1 selects, 0 excludes).',
@@ -339,8 +340,9 @@ class Context:
         # fixed words), kept for a report when the worker ends without answering.
         self.h3_plan = {}
         self.progress = None
-        # ComfyUI's own models this request unloaded before its worker started (comfy_residency.release_native).
-        self.native_release = None
+        # The part of the text stage spent loading the text encoder: when it began, and the seconds so far.
+        self.encoder_load_since = None
+        self.encoder_load_seconds = None
         # Readings taken every few seconds while the worker runs (service.MemorySampler): numbers and fixed words only.
         self.memory_sampler = None
         self.update_request(value)
@@ -362,6 +364,14 @@ class Context:
             facts['canvas'] = list(canvas)
         if facts:
             self.h3_plan = facts
+
+    def note_encoder_load(self, loading):
+        now = self.timing.clock()
+        if loading and self.encoder_load_since is None:
+            self.encoder_load_since = now
+        elif not loading and self.encoder_load_since is not None:
+            self.encoder_load_seconds = (self.encoder_load_seconds or 0.) + max(0., now - self.encoder_load_since)
+            self.encoder_load_since = None
 
     def note_progress(self, stage, fraction):
         if stage in STAGES and _number(fraction):
@@ -489,10 +499,12 @@ class Context:
             service['h3_plan'] = dict(self.h3_plan)
         if self.progress:
             service['progress_at_exit'] = dict(self.progress)
-        released = self.native_release
-        if isinstance(released, dict):
-            service['comfy_models_released'] = {key: released[key] for key in
-                ('models', 'reserved_bytes', 'reserved_after_bytes', 'released') if type(released.get(key)) in (int, bool)}
+        # A load still going on is counted up to now: a request that failed in it, or a report made while it runs.
+        since, seconds = self.encoder_load_since, self.encoder_load_seconds
+        if since is not None:
+            seconds = (seconds or 0.) + max(0., self.timing.clock() - since)
+        if seconds is not None:
+            service['text_encoder_load_seconds'] = round(seconds, 3)
         # Numbers and fixed words only, taken by the service when it saw the worker end.
         reading = clean_reading(getattr(error, 'exit_reading', None))
         if reading:

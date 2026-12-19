@@ -71,7 +71,8 @@ def validate(data, channels, patch=(1, 2, 2)):
         raise ValueError(f'The video mask must be {(frames, rows, cols)}, not {mask.shape}')
     audio, audio_mask = data.get('audio'), data.get('audio_mask', 'keep')
     # Redoing the sound alone leaves every picture token kept.
-    if not mask.any() and not (isinstance(audio_mask, str) and audio_mask == 'redo'):
+    redoes_sound = audio_mask == 'redo' if isinstance(audio_mask, str) else audio is not None and np.asarray(audio_mask).any()
+    if not mask.any() and not redoes_sound:
         raise ValueError('The video mask selects nothing')
     if audio is not None:
         if audio.ndim != 3 or audio.shape[:2] != (2, 32):
@@ -108,6 +109,14 @@ class Hold:
             self.audio_rows = self.audio.permute(0, 2, 1).reshape(-1, 32).contiguous()
         self.audio_noise = None
         self.current = None
+        # Optional start for the redrawn cells: until the clean share reaches `start_from`, they follow this latent's
+        # noised path, so the sampler only finishes them from there (a partial redraw of a pre-filled picture).
+        start = data.get('start_video')
+        self.start_rows = None if start is None else patchify_video_latents(start.to(device=device, dtype=torch.float32),
+                                                                            tuple(transformer.config.patch_size))
+        self.start_from = float(data.get('start_from', 0.))
+        if self.start_rows is not None and self.start_rows.shape != rows.shape:
+            raise ValueError('The start latent does not match the original clip latent')
 
     def _noised(self, clean, noise, t, device):
         import torch
@@ -137,6 +146,9 @@ class Hold:
         t = row_times[kwargs['video_indices'][self.video_offset]]
         keep = self.keep
         video[window][keep] = self._noised(self.video_rows[keep], self.noise[keep], t, video.device)
+        if self.start_rows is not None and float(t) < self.start_from:
+            redo = ~keep
+            video[window][redo] = self._noised(self.start_rows[redo], self.noise[redo], t, video.device)
         if self.audio is not None:
             audio_t = row_times[kwargs['audio_indices'][self.audio_offset]]
             ak = self.audio_keep

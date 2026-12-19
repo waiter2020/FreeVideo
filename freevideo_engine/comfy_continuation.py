@@ -1,8 +1,8 @@
 """ComfyUI continuation paths, capabilities and standalone audio export helpers."""
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
-from .continuation import (INVALID_FILE, INVALID_FRAMES, LEAD_IN_SAMPLES,
-                           LEAD_IN_FADE, LEAD_IN_RATE)
+from .continuation import (INVALID_FILE, LEAD_IN_SAMPLES,
+                           LEAD_IN_FADE, LEAD_IN_RATE, part_frames)
 
 
 _EMPTY_TEXT = frozenset(('none', 'null', 'undefined', 'nan'))
@@ -57,10 +57,11 @@ def part_steps(base_steps, refine_steps, step_cache):
 
 
 def request_frames(value):
-    """Translate the node's duration sentinel into the bridge's optional count."""
-    if type(value) is not int or value != 0 and (value < 39 or (value - 5) % 17):
-        raise ValueError(INVALID_FRAMES)
-    return value or None
+    """Translate the node's duration sentinel into the bridge's optional count, on the model's grid."""
+    if value == 0 and type(value) is int:
+        return None
+    # A count off the grid is not refused: the part has the next count the model makes (geometry).
+    return part_frames(value)
 
 
 def resolve_continue_from(value, output_directory, input_directory):
@@ -105,7 +106,8 @@ def request_options(continue_from='', frames=0):
         raise ValueError(INVALID_FILE)
     previous = None
     if continue_from:
-        import folder_paths
+        from . import host
+        folder_paths = host.folders()
         previous = resolve_continue_from(continue_from, folder_paths.get_output_directory(),
                                          folder_paths.get_input_directory())
     # Ordinary requests retain the existing bridge call and duration behavior.
@@ -146,10 +148,9 @@ def audio_lead_in_checked(video, previous=None):
         return None, 'read_failed:ImportError'
     try:
         try:
-            import folder_paths
-        except ModuleNotFoundError as error:
-            if error.name != 'folder_paths':
-                raise
+            from . import host
+            folder_paths = host.folders()
+        except ImportError:    # no page service installed: absolute paths only
             from .continuation import validate_path
             resolve = validate_path
             directory = None

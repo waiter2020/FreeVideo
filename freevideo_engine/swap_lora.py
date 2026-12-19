@@ -153,12 +153,38 @@ def install(folder, names=(), progress=None, check=None, *, engine_root=None, sp
 
 
 def lora_folder():
-    import folder_paths
+    from . import host
+    folder_paths = host.folders()
     return Path(folder_paths.get_folder_paths('loras')[0])
 
 
+def installation_folders(engine_root=None):
+    """The LoRA folders the page service and the engine read: its own when it is the host here, else those of the
+    installation's files folder (installed_files), the folder the launcher starts the page service on. None without a
+    recorded installation (a checkout, the CLI, tests)."""
+    from . import host
+    if host.own():
+        return host.folders()
+    from . import installed_files
+    from .comfy_bridge import installation_root
+    engine = Path(engine_root) if engine_root is not None else installation_root()
+    found = installed_files.recorded(engine)
+    return host.Folders(found['files']) if found is not None else None
+
+
+def claim(folder, spec=None, wait=False):
+    """Move the LoRA that 0.7.0's model table downloaded to <engine models>/loras into `folder` (pack_claim)."""
+    from . import pack_claim
+    spec = spec or catalog()
+    models = pack_claim.engine_models()
+    if models is None:
+        return []
+    return pack_claim.claim(folder, models / 'loras', names=[row['target'] for row in spec['files']], wait=wait)
+
+
 def lora_names():
-    import folder_paths
+    from . import host
+    folder_paths = host.folders()
     return folder_paths.get_filename_list('loras')
 
 
@@ -183,6 +209,10 @@ class Installer:
     def status(self):
         from .model_components import ComponentError
         spec = catalog()
+        try:
+            claim(self.folder(), spec)
+        except Exception:  # noqa: BLE001 - a file that could not move is looked for where it is
+            pass
         try:
             found = present(self.names(), spec)
         except Exception:
@@ -232,11 +262,12 @@ def register():
     """GET /freevideo/swap-lora: whether the LoRA is in place and the download state; POST {action: install|cancel}."""
     import asyncio
     from aiohttp import web
-    from server import PromptServer
-    server = PromptServer.instance
+    from . import host
+    server = host.server()
     if server is None or getattr(server, '_freevideo_swap_lora', None) is not None:
         return
-    installer = server._freevideo_swap_lora = Installer()
+    from . import model_legacy
+    installer = server._freevideo_swap_lora = model_legacy.Through(Installer(), ('swap-lora',))
 
     def reply(value, status=200):
         return web.json_response(value, status=status, headers={'Cache-Control': 'no-store'})

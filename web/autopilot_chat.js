@@ -43,7 +43,7 @@ const press = (cls, text, action) => { const b = el('button', cls, text); b.type
 // Frontend placeholder contract: the request field, the copy and the icon can be changed here.
 export const WHITEBOX_PREVIEW = Object.freeze({
     field: 'whitebox_preview', storageKey: 'freevideo.chat.whitebox-preview',
-    label: ['Whitebox', '白模'], name: ['Preview a whitebox first', '先生成白模预览'],
+    label: ['White model preview', '白模预览'], name: ['Preview a white model first', '先生成白模预览'],
     icon: 'M12 3l9 5v8l-9 5-9-5V8l9-5M3 8l9 5 9-5M12 13v8',
 });
 let chatNumber = 0;
@@ -71,7 +71,7 @@ const AGAIN = {continue: ['Continue generating', '继续生成'], retry: ['Retry
 const WHITEBOX = {
     generate: ['Generate video', '生成视频'], edit: ['Edit prompt', '修改提示词'], decline: ['Skip', '跳过'],
     approved: ['Approved', '已确认'], superseded: ['Replaced', '已被替换'], declined: ['Skipped', '已跳过'],
-    preview: ['Whitebox preview', '白模预览'], unavailable: ['Preview could not load', '预览加载失败'],
+    preview: ['White model preview', '白模预览'], unavailable: ['Preview could not load', '预览加载失败'],
     play: ['Play', '播放'], pause: ['Pause', '暂停'], seconds: ['s', '秒'],
     failure: ['Could not start: ', '无法开始生成：'],
 };
@@ -328,7 +328,7 @@ export function agentChat(t, api, {open, edit, shown = () => true, changed = () 
     const down = press('fv-chat-down', null, () => { scroller.scrollTo({top: scroller.scrollHeight, behavior: 'smooth'}); });
     down.append(glyph('M12 5v14M5 12l7 7 7-7')); down.setAttribute('aria-label', t('Latest', '最新')); down.hidden = true;
     const form = el('form', 'fv-chat-input'), input = el('textarea'), sendButton = el('button', 'fv-chat-send');
-    input.rows = 1; input.maxLength = 8000; input.setAttribute('aria-label', t('Tell the assistant', '对助手说'));
+    input.rows = 1; input.setAttribute('aria-label', t('Tell the assistant', '对助手说'));
     sendButton.type = 'submit'; sendButton.setAttribute('aria-label', t('Send', '发送')); sendButton.append(glyph('M12 19V5M5 12l7-7 7 7'));
     // While the agent is thinking and has started nothing, the send key is the stop key: same place, a solid square.
     let stopMode = false;
@@ -616,7 +616,7 @@ export function agentChat(t, api, {open, edit, shown = () => true, changed = () 
     searchBox.autocomplete = 'off'; searchBox.spellcheck = false; tip(searchBox, 'search', t, {title: false});
     const slashKey = el('kbd', 'fv-chat-key', '/'); slashKey.setAttribute('aria-hidden', 'true');
     searchRow.append(glyph(ICON.search, 2), searchBox, slashKey);
-    const noMatch = el('p', 'fv-chat-rail-empty fv-chat-no-match', t('No chat matches.', '没有匹配的对话。')); noMatch.hidden = true;
+    const noMatch = el('p', 'fv-chat-rail-empty fv-chat-no-match', t('No chat matches', '没有匹配的对话')); noMatch.hidden = true;
     const railEmpty = el('p', 'fv-chat-rail-empty', t('No chats yet. Say what you want to make; the chat is kept here.', '暂无对话。说一句想做什么，对话会留在这里。'));
     const railFoot = el('footer', 'fv-chat-rail-foot');
     searchBox.addEventListener('input', () => renderConversations());
@@ -651,7 +651,7 @@ export function agentChat(t, api, {open, edit, shown = () => true, changed = () 
         railToggle.setAttribute('aria-label', leftOpen ? t('Hide chats', '收起对话栏') : t('Show chats', '展开对话栏'));
         railToggle.setAttribute('aria-expanded', String(leftOpen)); tip(railToggle, leftOpen ? 'collapseLeft' : 'expandLeft', t);
         const sideToggle = side_?.element.querySelector('.fv-chat-panel-toggle');
-        if (sideToggle) { sideToggle.setAttribute('aria-label', rightOpen ? t('Hide tasks', '收起任务栏') : t('Show tasks', '展开任务栏')); sideToggle.setAttribute('aria-expanded', String(rightOpen)); tip(sideToggle, rightOpen ? 'collapseRight' : 'expandRight', t); }
+        if (sideToggle) { sideToggle.setAttribute('aria-label', rightOpen ? t('Hide tasks', '收起任务列表') : t('Show tasks', '展开任务列表')); sideToggle.setAttribute('aria-expanded', String(rightOpen)); tip(sideToggle, rightOpen ? 'collapseRight' : 'expandRight', t); }
     }
     // The right panel: this chat's tasks and the details of the one picked. Its buttons act as the cards' own do.
     const findCard = id => [...log.children].find(item => item.dataset?.job === id) || null;
@@ -923,7 +923,7 @@ export function agentChat(t, api, {open, edit, shown = () => true, changed = () 
         if (!node || !row || !canRenameConversation(row) || !active()) return;
         naming?.finish(false);
         newError.hidden = newIssue.hidden = true;
-        const box = el('input', 'fv-chat-rename'); box.type = 'text'; box.maxLength = 60; box.value = row.title;
+        const box = el('input', 'fv-chat-rename'); box.type = 'text'; box.value = row.title;
         box.setAttribute('aria-label', t('Chat name', '对话名称'));
         let over = false;
         const finish = async keep => {
@@ -1650,7 +1650,7 @@ export function agentChat(t, api, {open, edit, shown = () => true, changed = () 
                 if (!stopped) { render(); void poll(); }
             };
             const buttons = el('div', 'fv-chat-actions');
-            buttons.append(tip(press('fv-chat-yes fv-primary', t('Start', '开始'), answer(true)), 'start', t), tip(press('fv-chat-no', t('Not now', '先不'), answer(false)), 'notNow', t));
+            buttons.append(tip(press('fv-chat-yes fv-primary', t('Start', '开始'), answer(true)), 'start', t), tip(press('fv-chat-no', t('Not now', '先不拍'), answer(false)), 'notNow', t));
             const why = !disabled ? '' : t(...(confirming.has(key) ? WHY.sending : !inSelectedChat() ? WHY.loading : WHY.notConnected));
             buttons.querySelectorAll('button').forEach(button => { button.disabled = disabled; if (why) button.dataset.fvTipWhy = why; });
             const question = el('p', null, entry.question);
@@ -1680,7 +1680,7 @@ export function agentChat(t, api, {open, edit, shown = () => true, changed = () 
     function hello() {
         const item = el('li', 'fv-chat-hello'), mark = el('span', 'fv-chat-hello-mark');
         mark.setAttribute('aria-hidden', 'true'); mark.append(glyph('M12 3l1.8 4.7L18.5 9.5l-4.7 1.8L12 16l-1.8-4.7L5.5 9.5l4.7-1.8zM19 15l.8 2.2 2.2.8-2.2.8L19 21l-.8-2.2L16 18l2.2-.8z', 1.7));
-        item.append(mark, el('p', null, t('I can make videos for you,', '我可以为您生成视频，')), el('p', null, t('or turn a story into a short film.', '也可以把一个故事拍成短片。')));
+        item.append(mark, el('p', null, t('I can make videos for you,', '我可以生成视频，')), el('p', null, t('or turn a story into a short film.', '也可以把一个故事拍成短片。')));
         return {element: item, update() {}};
     }
     function examples() {

@@ -36,6 +36,43 @@ export function voiceTarget(record, selection) {
 // The lines whose text differs from the recognised one; spaces at the ends do not count.
 export const changedLines = (lines, texts) => lines.filter(line => clean(texts.get(line.id) ?? line.text) !== clean(line.text));
 
+// A line with no words (emptied, or spaces only): dubbing takes the original voice out of it and leaves the stretch silent.
+export const isBlank = text => !clean(text);
+
+// Words typed into one reading of a stretch, put into another: each goes to the line it shares the most time with.
+// Null when some have no line there, or two want the same one. With `anyway` (Redub was pressed) they go to the line
+// nearest in time, after what that line was already given; `moved` says that happened, and `lost` that a line emptied to
+// silence it is not silenced in this reading.
+export function carryOver(edits, lines, anyway = false) {
+    const placed = new Map();
+    let moved = false, lost = false;
+    for (const edit of edits) {
+        let best = null, most = -Infinity;
+        // Without any shared time the number is the gap, below zero: the largest is the nearest line.
+        for (const line of lines) {
+            const shared = Math.min(edit.end, line.end) - Math.max(edit.start, line.start);
+            if (shared > most) { best = line; most = shared; }
+        }
+        const held = best && placed.get(best.id);
+        if (most <= 0 || held) {
+            if (!anyway || !best) return null;
+            // A line emptied to silence it has no words to move, and must not silence another.
+            if (isBlank(edit.text)) { lost ||= !(most > 0 && isBlank(held.text)); continue; }
+            moved = true;
+            lost ||= !!held && isBlank(held.text);
+        }
+        placed.set(best.id, held && !isBlank(held.text) ? {text: `${held.text} ${edit.text}`} : edit);
+    }
+    return {placed, moved, lost};
+}
+
+// Only a recognition the service no longer keeps, or lines that do not belong to it, are cured by recognising the stretch
+// again; a refused text of the user's is not. The refusal names its fields (`paths`, from the service's details rows); the
+// message starts with the field too, but is only read when the rows were not given.
+const LOST = /^\/(recognition|lines(\/\d+\/(id|start|end|original_text))?)$/;
+export const recognitionLost = error => error?.code === 'invalid_request'
+    && (error.paths?.length ? error.paths.some(path => LOST.test(path)) : /^\/(recognition|lines(\/\d+\/(id|start|end|original_text))?)(:| must )/.test(String(error.detail || '')));
+
 // Seconds as the bar shows them: m:ss.
 export const clockText = seconds => { const whole = Math.max(0, Math.floor(seconds)); return `${Math.floor(whole / 60)}:${String(whole % 60).padStart(2, '0')}`; };
 
@@ -69,6 +106,6 @@ export function lineResults(result) {
     // A line the run was stopped before is simply not dubbed: no mark.
     for (const line of (result?.lines || []).filter(value => value.code !== 'cancelled')) out.set(line.id, line.code ? {state: 'failed', code: line.code}
         : line.replaced === false ? {state: 'kept', overrun: line.overrun || 0}
-        : {state: 'placed', overrun: 0, short: line.warning === 'too_short'});
+        : {state: 'placed', overrun: 0, short: line.warning === 'too_short', silent: !!line.silent});
     return out;
 }

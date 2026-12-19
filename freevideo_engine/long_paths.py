@@ -5,7 +5,9 @@ ordinary spelling at configuration, UI and subprocess boundaries.
 """
 import ntpath
 import os
+import functools
 import re
+import unicodedata
 from functools import wraps
 from pathlib import Path
 
@@ -286,7 +288,30 @@ def path_placeholder(value):
     if ends_at_user_folder(normalized):
         return '<PATH>'
     name = re.split(r'[\\/]', normalized)[-1]
-    return '<PATH>/' + name if name else '<PATH>'
+    return '<PATH>/' + media_in_component(name) if name else '<PATH>'
+
+
+# A picture, clip or sound a person names (a reference, an input, a work's title): the report keeps the kind of file and
+# the reason, not the name. The files FreeVideo writes itself keep theirs.
+MEDIA_EXTENSIONS = (r'(?:png|jpe?g|webp|gif|bmp|tiff?|heic|heif|avif|mp4|m4v|mov|mkv|webm|avi|flv|wmv|wav|mp3|flac|m4a|aac|ogg|opus)')
+MEDIA_NAME = re.compile(r'(?is)^(.*?)(\.' + MEDIA_EXTENSIONS + r')$')
+OWN_MEDIA_STEM = re.compile(r'(?i)(?:video|first|last|preview|audio|output|frame[_-]?\d+|reference-\d{2}|part-\d+)')
+
+
+def media_name(name):
+    """`<FILE>.png` for a picture, clip or sound file name that is not one of FreeVideo's own; any other name as it is."""
+    found = MEDIA_NAME.match(name)
+    if not found or not found.group(1) or OWN_MEDIA_STEM.fullmatch(found.group(1)):
+        return name
+    return '<FILE>' + found.group(2)
+
+
+def media_in_component(name):
+    """A path's last part: spaces count in a path, so the rest of the line may follow the file name (`a b.png failed`)."""
+    found = re.match(r'(?is)^(.*?)(\.' + MEDIA_EXTENSIONS + r')(?![\w-])(.*)$', name)
+    if not found or not found.group(1):
+        return name
+    return media_name(found.group(1) + found.group(2)) + found.group(3)
 
 
 def file_url_path(url):
@@ -331,3 +356,159 @@ AUTHORIZATION = re.compile(
     r'''|((?:bearer|basic|digest|token|negotiate|ntlm|oauth|hawk|aws4-hmac-sha256|apikey|kerberos|mutual|scram-sha-\d+)[ \t]+)'''
     r'''(?:''' + _AUTH_PARAM + r'''(?:[ \t]*,[ \t]*''' + _AUTH_PARAM + r''')*|[^\s,;'"]+)'''
     r'''|[^\r\n'"][^\r\n]*)''')
+
+
+# The same kinds of name in report text: a file name in quotes, one standing alone, ComfyUI's list of the files it knows
+# when a value is not among them, and its "Invalid image file: <name>".
+# A list is taken from "[" to the next "]" on its line and then looked into: one pattern that does both at once takes
+# the cube of the length of a long line with many "[" and no "]" (web/error_panel.js does the same).
+BRACKETED = re.compile(r'\[[^\]\n]*\]?')
+LISTED_MEDIA = re.compile(r'\.' + MEDIA_EXTENSIONS + r'''(?i:)['"]''', re.I)
+INVALID_MEDIA_FILE = re.compile(r'(?i)(\bInvalid (?:image|audio|video|media|input) file: )[^\n]+')
+# A quote ends a name only as itself: "Bob's cat.png" and 'Bob's cat.png' are one name. web/error_panel.js has the same
+# pairs; the typographic ones are what translated messages put around a name.
+_QUOTES = (('"', '"', r'[^"\n<>]'), ("'", "'", r"(?:[^'\n<>]|(?<=\w)'(?=\w))"), ('`', '`', r'[^`\n<>]'),
+           ('“', '”', r'[^“”\n<>]'), ('‘', '’', r'[^‘\n<>]'), ('«', '»', r'[^«»\n<>]'), ('„', '[“”]', r'[^„“”\n<>]'),
+           ('「', '」', r'[^「」\n<>]'), ('『', '』', r'[^『』\n<>]'), ('《', '》', r'[^《》\n<>]'), ('＂', '＂', r'[^＂\n<>]'))
+QUOTED_MEDIA_NAMES = tuple(re.compile('(?P<open>' + opening + r'\s?)(?P<stem>' + inside + r'{1,200}?)(?P<ext>\.' + MEDIA_EXTENSIONS
+                                      + r')(?P<close>\s?' + closing + ')', re.I) for opening, closing, inside in _QUOTES)
+# The sentences FreeVideo itself writes around a name (agent/media.py, agent/jobs.py, agent/comfy.py): the name is
+# everything between the fixed words, spaces and all.
+_NOT_ABSOLUTE = r'(?![/\\<]|[A-Za-z]:|\.{1,2}[/\\])'
+MEDIA_AFTER_SENTENCE = re.compile(
+    r'(?P<lead>\b(?:No such media file|Upload the media file first|Local file not found|Not a relative path|'
+    r'Path leaves the folder|File not found): )' + _NOT_ABSOLUTE
+    + r'(?P<stem>[^"\n<>:]{1,300}?)(?P<ext>\.(?i:' + MEDIA_EXTENSIONS + r'))(?=[ \t]*(?:$|["\'}\]),;]))', re.M)
+MEDIA_CANNOT_READ = re.compile(r'(?P<lead>\bCannot read (?:image )?)(?P<stem>[^"\n<>/\\]{1,200}?)(?P<ext>\.(?i:'
+                               + MEDIA_EXTENSIONS + r'))(?=:)')
+# What a log writes before its sentence: a time, a level.
+_LINE_START = (r'(?:\[?(?:\d{4}-\d\d-\d\d[ T])?\d\d:\d\d:\d\d(?:[.,]\d{1,9})?Z?\]? )?'
+               r'(?:\[?(?:DEBUG|INFO|WARNING|WARN|ERROR|CRITICAL)\]?:? )?')
+MEDIA_BEFORE_SENTENCE = re.compile(
+    r'(?P<lead>(?:^[ \t]*|(?<=["\']))' + _LINE_START + r'(?:(?:[A-Za-z_][\w.]*(?:Error|Exception)|Error|ERROR|invalid_media): )*)'
+    r'(?P<stem>[^"\n<>/\\]{1,200}?)(?P<ext>\.(?i:' + MEDIA_EXTENSIONS + r'))'
+    r'(?= (?:has no (?:video|audio) stream|contains no frames|is not an? (?:image|video|audio) file)\b)', re.M)
+# The upload's refusal of a file type (web/media_upload.js), in every language the page has: the name is the person's
+# whatever its type, which stays.
+_REFUSED_LEAD = (r'FreeVideo (?:cannot use \\?"|kann „|no puede usar \\?"|ne peut pas utiliser «\s?|tidak dapat menggunakan “|'
+                 r'не может использовать «|не може використати «|“)|O FreeVideo não pode usar \\?"|无法使用“|無法使用「')
+_REFUSED_END = (r'\\?": (?:this file type|este tipo)|“ nicht verwenden|\s?»\s?: ce type|”: jenis|»: (?:этот|цей) тип|'
+                r'” dosyasını|”：不支持|」：不支援')
+MEDIA_REFUSED = re.compile('(?P<lead>' + _REFUSED_LEAD + r')(?P<name>[^\n]{1,300}?)(?=' + _REFUSED_END + ')')
+
+
+def _refused_name(match):
+    kind = re.search(r'\.[A-Za-z0-9]{1,10}$', match.group('name'))
+    return match.group('lead') + '<FILE>' + (kind.group(0) if kind else '')
+
+
+# A file under folders, as ComfyUI names one in its input folder (a/b.mp4): the folders are the person's too. Read one
+# run of path characters at a time, so a long unbroken blob costs no more than its length.
+PATH_TOKEN = re.compile(r'[^\s"`<>:|*?\[\]{},;=]+')
+LAST_MEDIA = re.compile(r'(?is).*\.' + MEDIA_EXTENSIONS + r'(?![\w-])')
+
+
+# Where an absolute or ./ path begins. What follows it on its line may be the rest of it (a folder with a space).
+PATH_START = re.compile(r"""(?<![^\s"'`(=:\[])(?:[\\/](?![\s/])|\.{1,2}[\\/])|(?<![A-Za-z])[A-Za-z]:[\\/]|\\\\|<PATH""")
+
+
+def named_file_in_folder(path):
+    # Whether the last part of a path is a name with an extension. Read from the end: as one pattern it took the
+    # square of a long folder name.
+    slash, dot = max(path.rfind('/'), path.rfind('\\')), path.rfind('.')
+    return 0 <= slash < dot and re.fullmatch(r'\w+', path[dot + 1:]) is not None and path[slash + 1:dot].strip('.') != ''
+
+
+def path_begun_before(text):
+    """Whether such a path begins between the last line break or quote before a place and that place. For places asked
+    in rising order: the text is read once, where a fresh search per place took the square of a line with many paths."""
+    breaks = re.finditer(r'[\n"]', text)
+    upcoming, start, found, searched = next(breaks, None), 0, None, False
+
+    def before(at):
+        nonlocal upcoming, start, found, searched
+        while upcoming and upcoming.start() < at:
+            start, upcoming = upcoming.end(), next(breaks, None)
+        if not searched or (found and found.start() < start):
+            found, searched = PATH_START.search(text, start), True
+        return found is not None and found.end() <= at
+    return before
+
+
+def _relative_media(match, begun_before):
+    token = match.group(0).lstrip("('")
+    lead = match.group(0)[:len(match.group(0)) - len(token)]
+    # An absolute path, ./ and ../ and what follows <PATH> belong to the rules for paths.
+    if ('/' not in token and '\\' not in token) or token.startswith(('/', '\\', './', '../', '.\\', '..\\')) \
+            or match.string.endswith('>', 0, match.start()):
+        return match.group(0)
+    found = LAST_MEDIA.match(token)
+    if not found or not named_file_in_folder(found.group(0)):
+        return match.group(0)
+    if begun_before(match.start()):
+        return match.group(0)
+    return lead + _whole_name(found.group(0)) + token[found.end():]
+
+
+# Symbols and emoji a name may be made of, as code points (flags, skin tones, joiners, (c) (R) TM, !! and the like). web/error_panel.js
+# lists the same ones: tests/report_media_cases.json holds the cases both must give the same answer for.
+SYMBOL_CHARS = '\u00a9\u00ae\u200d\u203c\u2049\u2122\u2139\u2190-\u2bff\u3030\u303d\u3297\u3299\ufe0f\U0001f000-\U0001faff'
+# The combining marks of a file name (the "e" and the accent a Mac stores apart, Vietnamese, Hindi, Thai): `re` has no \p{M}.
+
+@functools.cache
+def bare_media_name():
+    """The pattern for a name standing alone, built on the first report (the marks take about 30 ms to list)."""
+    marks = ''.join(chr(code) for code in range(0x300, 0x1F000) if unicodedata.category(chr(code)).startswith('M')) + '\U000e0100-\U000e01ef'
+    # Pictures a name may be made of (emoji, symbols, joiners): the same ranges as web/error_panel.js's \p{Extended_Pictographic}.
+    marks += SYMBOL_CHARS
+    # A copy's number after a space ("photo (1).jpg", "a (b).png") is part of the name.
+    # The second branch takes the rest of a run that holds no name, so no later place in it is tried again.
+    return re.compile(r"""(?<![\w""" + marks + r"""<>/\\.@-])(?:(?P<stem>[\w""" + marks + r"""%+~,-][\w""" + marks + r"""%+~,.()-]*(?: \([^()\n]{1,40}\))?)(?P<ext>\.""" + MEDIA_EXTENSIONS + r""")(?![\w""" + marks + r"""-])|[\w""" + marks + r"""%+~,-][\w""" + marks + r"""%+~,.()-]*)""", re.I)
+
+
+def _whole_name(name):
+    """What stands for a name that may have folders: FreeVideo's own file keeps its name, not the folders."""
+    base = re.split(r'[\\/]', name)[-1]
+    shown = media_name(base)
+    return '<PATH>/' + base if base != name and shown == base else shown
+
+
+def media_references_removed(text):
+    """The names FreeVideo's own sentences and subfolder paths carry, whole. Runs before the rules for absolute paths,
+    which would otherwise take the slash of `婚礼/a.png` and leave the folder's name."""
+    named = lambda m: m.group('lead') + _whole_name(m.group('stem') + m.group('ext'))
+    for pattern in (MEDIA_AFTER_SENTENCE, MEDIA_CANNOT_READ, MEDIA_BEFORE_SENTENCE):
+        text = pattern.sub(named, text)
+    text = MEDIA_REFUSED.sub(_refused_name, text)
+
+    def quoted(m):
+        name = m.group('stem') + m.group('ext')
+        # The rules for paths end one at a quote mark, so one inside a quoted path would leave the rest of a name.
+        if m.group('open').startswith("'") and "'" in name and re.match(r'[\\/]|[A-Za-z]:[\\/]|\.{1,2}[\\/]', name):
+            return m.group('open') + path_placeholder(name) + m.group('close')
+        if not re.search(r'[\\/]', name) or re.match(r'[\\/<]|[A-Za-z][\w+.-]*:|\.{1,2}[\\/]', name):
+            return m.group(0)
+        return m.group('open') + _whole_name(name) + m.group('close')
+    for pattern in QUOTED_MEDIA_NAMES:
+        text = pattern.sub(quoted, text)
+    begun_before = path_begun_before(text)
+    return PATH_TOKEN.sub(lambda match: _relative_media(match, begun_before), text)
+
+
+def file_lists_removed(text):
+    return BRACKETED.sub(lambda m: '[<FILES REMOVED>]' if m.group(0).endswith(']') and LISTED_MEDIA.search(m.group(0))
+                         else m.group(0), text)
+
+
+def bare_names_removed(text):
+    return bare_media_name().sub(lambda m: media_name(m.group('stem') + m.group('ext')) if m.group('ext') else m.group(0), text)
+
+
+def media_names_removed(text):
+    """Report text with the names of the pictures, clips and sounds in it replaced by `<FILE>` and their kind."""
+    text = media_references_removed(text)
+    text = file_lists_removed(text)
+    text = INVALID_MEDIA_FILE.sub(r'\1<FILE>', text)
+    for pattern in QUOTED_MEDIA_NAMES:
+        text = pattern.sub(lambda m: m.group('open') + media_name(m.group('stem') + m.group('ext')) + m.group('close'), text)
+    return bare_names_removed(text)

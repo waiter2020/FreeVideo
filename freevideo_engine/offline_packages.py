@@ -15,7 +15,8 @@ import traceback
 import logging
 
 from .monitoring import save
-from .portable import ENCODER_LIBRARY, bundle_name, inside, listing
+from .log_tail import tail as log_tail
+from .portable import bundle_name, inside, listing
 from .comfy_launcher_runtime import OlderLauncher, check_source_release
 from . import disk_space, model_repair
 from .long_paths import io_path, resolved, plain, plain_text, path_chars, plain_errors
@@ -190,9 +191,9 @@ def dependency_id():
 
 
 # An Environment ZIP holds Python with the pinned packages, the bootstrap tools,
-# and ComfyUI, vdn, diffusers and SageAttention at their pinned commits. Model
+# and vdn, diffusers and SageAttention at their pinned commits. Model
 # rows in dependencies.json are not part of it, so a model change keeps the ZIP.
-RUNTIME_KEYS = ('vdn', 'diffusers', 'encoder', 'sageattention')
+RUNTIME_KEYS = ('vdn', 'diffusers', 'sageattention')
 # Earlier ZIPs carry only dependency_id, which also hashes the model rows.
 # Each of these described the same runtime as runtime_id 5237c884... .
 EARLIER_RUNTIMES = dict.fromkeys((
@@ -203,7 +204,12 @@ EARLIER_RUNTIMES = dict.fromkeys((
     'ea87a269c0fafa5446d9d1c501c5accc3f1f1f6970ad6fa5d6d725fde33a9593',
     # The ModelScope mapping of the tables for other step counts (a model row).
     'c5275824a6b316e95e30f0c9438ee080352122460a94124f2f1660480131cfea',
+    # The ModelScope mapping of the latent upscaler (a model row).
+    '8649c3d196e782f888ecaaa034b3e4a6a34c697b02eda15aec227b8d6c710b47',
 ), '5237c88452f01b060b664dde4ac237329e28314c3f5a82fe4d1a01c9612543cb')
+# Runtimes an earlier version made that the current one still runs, by the current runtime id. Empty now: the
+# runtime no longer carries the separate ComfyUI host's wheels, so no earlier package describes it.
+ACCEPTED_RUNTIMES = {}
 SKIPPED_RUNTIME = '运行环境包与这个版本不配套，已跳过；运行环境改为自动安装，其余离线包照常使用。'
 
 
@@ -228,7 +234,7 @@ def runtime_fits(value):
     if windows_arm64():
         return False  # The package holds an x64 Python and x64 wheels.
     found = value.get('runtime_id') or EARLIER_RUNTIMES.get(value.get('dependency_id'))
-    return value.get('schema_version') == 2 and found == runtime_id()
+    return value.get('schema_version') == 2 and found in (runtime_id(), *ACCEPTED_RUNTIMES.get(runtime_id(), ()))
 
 
 def inventory(rows):
@@ -835,40 +841,6 @@ def _extract_archive(path, destination, value, origin, approved, progress, cance
     return dict(root=plain(root), kind=value['kind'], variant=value['variant'], name=path.name, **origin)
 
 
-ENCODER_COPY = 'engine/vendor/h3-text-encoder'
-
-
-def encoder_library(runtime, config, present):
-    """Give the text encoder its own copy of ComfyUI's library, as the ZIP had it.
-
-    Updating the bundled ComfyUI then cannot change how prompts are encoded,
-    as with the automatic installation's separate checkout. Made once, from
-    files unchanged since import; if any changed, the bundled ComfyUI is used
-    as before. Returns the copy's folder (or None) and its inventory rows.
-    """
-    runtime = io_path(runtime)
-    comfy = config['configuration']['comfy'].rstrip('/') + '/'
-    known = stamps(runtime)
-    rows = []
-    for row in config['files']:
-        inner = row['path'][len(comfy):] if row['path'].startswith(comfy) else None
-        if inner and any(inner == item or (item.endswith('/') and inner.startswith(item)) for item in ENCODER_LIBRARY):
-            rows.append((row, dict(row, path=ENCODER_COPY + '/' + inner)))
-    if not rows:
-        return None, []
-    pending = [(row, copy) for row, copy in rows if copy['path'] not in present]
-    if not all(row['path'] in present and unchanged(runtime / row['path'], row, known, present[row['path']])
-               for row, _ in pending):
-        return None, []
-    for row, copy in pending:
-        target = runtime / copy['path']
-        target.parent.mkdir(parents=True, exist_ok=True)
-        partial = target.with_name(target.name + '.copying')
-        shutil.copyfile(runtime / row['path'], partial)  # A copy, not a link: an update replaces neither.
-        partial.replace(target)
-    return ENCODER_COPY, [copy for _, copy in rows]
-
-
 def publish_without_overwrite(partial, target):
     """Give a finished copy its final name, never replacing a file that appeared meanwhile."""
     try:
@@ -1133,7 +1105,7 @@ def check_bound_source(runtime, source, value=None):
 
 
 def finish(runtime, config, model, source, here=None, *, optional=(), placed=None):
-    """Write portable.json for verified models, give the encoder its library copy and trust both.
+    """Write portable.json for verified models and trust them.
 
     With the plan's own stamps in `here`, a model file is trusted only if this
     assembly placed it or it still has the stamp it was verified with.
@@ -1141,20 +1113,19 @@ def finish(runtime, config, model, source, here=None, *, optional=(), placed=Non
     from .desktop_runtime import materialize_source
     runtime = io_path(runtime)
     check_bound_source(runtime, source)
-    library, copies = encoder_library(runtime, config, listing(runtime) if here is None else here)
     code = materialize_source(source, runtime / 'engine/launcher/source')
     variant = model['variant']
     from .prepared_model import catalog
     value = dict(config['configuration'], schema_version=1, variant=variant,
         source=str(io_path(code).relative_to(runtime).as_posix()),
         source_commit=code.name, cache='models/edge/' + catalog()['variants'][variant]['cache_prefix'],
-        files=config['files'] + model['files'] + copies, **({'encoder_library': library} if library else {}))
+        files=config['files'] + model['files'])
     inventory(value['files'])
     save(runtime / 'portable.json', value)
     # Every model file was verified above and the environment's files at import;
     # the first start takes that instead of reading tens of GiB once more.
     imported, final = stamps(runtime), listing(runtime)
-    trusted = {row['path'] for row in copies}
+    trusted = set()
     for row in model['files'] + list(optional):
         # A file changed after the plan verified it is not certified by this run.
         if placed is None or row['path'] in placed or here.get(row['path']) == final.get(row['path']):
@@ -1225,7 +1196,7 @@ def download(runtime, source, sampling_caches, progress=lambda **kw: None, cance
         try:
             for line in child.stdout:
                 stream.write(plain_text(line)); stream.flush()
-                tail = (tail + line)[-4000:]
+                tail = log_tail(tail + line, 4000)
                 if cancelled():
                     processes.stop(child)
                     raise InterruptedError('已暂停下载，已下载的文件保留，再次开始会接着下载。')
@@ -1245,7 +1216,7 @@ def download(runtime, source, sampling_caches, progress=lambda **kw: None, cance
                 processes.stop(child)
             child.stdout.close()
     if child.wait() != 0 or not out.is_file():
-        raise RuntimeError('模型下载未完成，已下载的文件保留，可以重试。日志：%s\n%s' % (plain(log), plain_text(tail[-1500:])))
+        raise RuntimeError('模型下载未完成，已下载的文件保留，可以重试。日志：%s\n%s' % (plain(log), plain_text(log_tail(tail, 1500))))
     model = json.loads(out.read_text(encoding='utf-8'))
     inventory(model['files'])
     return finish(runtime, config, model, source)

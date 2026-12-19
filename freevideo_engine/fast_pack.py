@@ -69,10 +69,10 @@ def model_folder():
     return _model_folder(_installation()[1])
 
 
-def setup_compatibility(machine):
+def setup_compatibility(machine, mode=DEFAULT_MODE):
     """Report known device and engine limits without assuming a missing setup is unsupported."""
     from .fast_tier import setup_reason
-    reason = setup_reason(machine)
+    reason = setup_reason(machine, mode)
     return dict(compatible=False if reason else True if machine else None, compatibility_reason=reason)
 
 
@@ -140,6 +140,93 @@ def _receipted(root, row, ledger):
         return False
 
 
+# What a backup, a virus scanner, a hard link or a copy that keeps the times changes about a file without changing its
+# bytes. A file that differs from its receipt only there still counts, and is hashed again once in the background.
+LOOSE_KEYS = frozenset(('ctime_ns', 'change_time_ns', 'inode', 'device'))
+_RECHECK = dict(lock=threading.Lock(), running=set())
+
+
+def _receipted_loosely(root, row, ledger):
+    """There at its size, with the receipt's size, modification time and sha256; only what LOOSE_KEYS names differs."""
+    path = _target(root, row)
+    try:
+        noted = ledger.get(row['file'])
+        if not isinstance(noted, dict) or not _in_place(root, row):
+            return False
+        now = _identity(path, row)
+        return all(noted.get(key) == value for key, value in now.items() if key not in LOOSE_KEYS) and all(
+            key in noted for key in now if key not in LOOSE_KEYS)
+    except (OSError, ValueError):
+        return False
+
+
+def _recheck(root, spec, names):
+    """Hash again, once, the files that only LOOSE_KEYS changed: a pass renews their receipt, a failure removes it, and
+    the next check then asks for the download (which hashes what is there before fetching anything)."""
+    key = str(_ledger_path(root, spec))
+    with _RECHECK['lock']:
+        if key in _RECHECK['running']:
+            return None
+        _RECHECK['running'].add(key)
+
+    def run():
+        from .monitoring import save
+        try:
+            for row in spec['files']:
+                if row['file'] not in names:
+                    continue
+                ledger = _ledger(root, spec)
+                identity = _verified_identity(_target(root, row), row, lambda: None)
+                if identity is not None:
+                    _receive(root, spec, ledger, row, identity)
+                else:
+                    path = _ledger_path(root, spec)
+                    try:
+                        with runtime_lock(path.with_suffix('.lock'), inherit=False, wait_seconds=5):
+                            latest = _ledger(root, spec)
+                            if latest.get(row['file']) == ledger.get(row['file']):
+                                latest.pop(row['file'], None)
+                                save(path, latest)
+                    except (OSError, ValueError):
+                        pass
+        finally:
+            with _RECHECK['lock']:
+                _RECHECK['running'].discard(key)
+    thread = threading.Thread(target=run, name='freevideo-fast-pack-recheck', daemon=True)
+    thread.start()
+    return thread
+
+
+def _counted(root, spec, ledger, row, loose):
+    """Receipted, or receipted but for LOOSE_KEYS (then noted in ``loose`` for _recheck)."""
+    if _receipted(root, row, ledger):
+        return True
+    if _receipted_loosely(root, row, ledger):
+        loose.add(row['file'])
+        return True
+    return False
+
+
+def verified(path, sha256, spec=None):
+    """Whether the file at path is this pack's file of that sha256, receipted exactly as it is now (its size, times and
+    id as when it passed its sha256): a reader may then skip hashing it again. Anything else, a receipt that differs
+    only loosely included, is False and the reader hashes it."""
+    spec = spec or catalog()
+    path = Path(path)
+    for row in spec['files']:
+        target = PurePosixPath(row.get('target', row['file']))
+        if row['sha256'] != sha256 or tuple(path.parts[-len(target.parts):]) != target.parts:
+            continue
+        root = path
+        for _ in target.parts:
+            root = root.parent
+        try:
+            return _receipted(root, row, _ledger(root, spec))
+        except (OSError, ValueError):
+            return False
+    return False
+
+
 def _receive(root, spec, ledger, row, identity=None):
     """Note a file that has just passed its sha256."""
     try:
@@ -167,7 +254,11 @@ def prune_failed(root, spec, row, keep):
 
 def _missing_rows(root, spec, mode):
     ledger = _ledger(root, spec)
-    return [row for row in rows(spec, mode=mode) if not _receipted(root, row, ledger)]
+    loose = set()
+    missing = [row for row in rows(spec, mode=mode) if not _counted(root, spec, ledger, row, loose)]
+    if loose:
+        _recheck(root, spec, loose)
+    return missing
 
 
 def missing_bytes(root, spec=None, *, mode=DEFAULT_MODE):
@@ -183,13 +274,19 @@ def _engine_rows(spec, mode, names):
 def default_present(root, spec=None, *, mode=DEFAULT_MODE, names=None):
     """Whether the files the engine reads are the ones that passed their sha256, unchanged since (the receipt).
 
-    The licence and notes are fetched with them, and nothing depends on reading them.
+    A file that a backup, a virus scanner or a hard link changed only in what LOOSE_KEYS names still counts: it is hashed
+    again in the background, and a failure there takes it out of the receipt. The licence and notes are fetched with
+    them, and nothing depends on reading them.
     """
     spec = spec or catalog()
     root = io_path(root)
     ledger = _ledger(root, spec)
+    loose = set()
     files = _engine_rows(spec, mode, names)
-    return (names is None or len(files) == len(names)) and all(_receipted(root, row, ledger) for row in files)
+    there = (names is None or len(files) == len(names)) and all(_counted(root, spec, ledger, row, loose) for row in files)
+    if loose:
+        _recheck(root, spec, loose)
+    return there
 
 
 def default_files(root=None, spec=None, *, mode=DEFAULT_MODE, names=None, repair_receipts=True):
@@ -467,7 +564,7 @@ class Installer:
         spec = catalog()
         root, engine, machine = self._location()
         state = _jobs(_jobs_path(root, spec))
-        compatibility = setup_compatibility(machine)
+        compatibility = setup_compatibility(machine, mode)
         try:
             if target == 'builtin':
                 todo = _missing_rows(root, spec, mode)
@@ -494,7 +591,7 @@ class Installer:
         spec = catalog()
         root, engine, machine = self._location()
         path = _jobs_path(root, spec)
-        compatibility = setup_compatibility(machine)
+        compatibility = setup_compatibility(machine, mode)
         if compatibility['compatible'] is False:
             raise PackError(compatibility['compatibility_reason'])
 
@@ -623,11 +720,15 @@ def register():
     """Expose install and cancel for a selected mode, defaulting to fast2."""
     import asyncio
     from aiohttp import web
-    from server import PromptServer
-    server = PromptServer.instance
+    from . import host
+    server = host.server()
     if server is None or getattr(server, '_freevideo_fast_pack', None) is not None:
         return
+    from . import model_legacy
     installer = server._freevideo_fast_pack = Installer()
+    # Unscoped clients share the 0.7 model queue. Explicit package and mode requests
+    # use the per-mode jobs whose IDs also work in the launcher.
+    legacy = model_legacy.Through(installer, ('fast-pack',))
 
     def reply(value, status=200):
         return web.json_response(value, status=status, headers={'Cache-Control': 'no-store'})
@@ -641,6 +742,8 @@ def register():
                 raise ValueError('Invalid target')
         except ValueError:
             return reply({'reason': 'failed'}, 400)
+        if 'mode' not in request.query and target is None:
+            return reply(await asyncio.to_thread(legacy.status))
         return reply(await asyncio.to_thread(installer.status, mode, **({'target': target} if target else {})))
 
     @server.routes.post('/freevideo/fast-pack')
@@ -656,6 +759,20 @@ def register():
                 raise ValueError('Invalid download job')
         except (ValueError, TypeError):
             return reply({'reason': 'failed'}, 400)
+        if set(body) == {'action'}:
+            try:
+                if body['action'] == 'cancel':
+                    await asyncio.to_thread(legacy.cancel)
+                else:
+                    state = await asyncio.to_thread(legacy.status)
+                    if state.get('compatible') is False:
+                        reason = state['compatibility_reason']
+                        return reply(dict(compatible=False, compatibility_reason=reason, reason=reason), 409)
+                    if not state['present']:
+                        await asyncio.to_thread(legacy.start)
+                return reply(await asyncio.to_thread(legacy.status))
+            except (PackError, ValueError, OSError) as error:
+                return reply({'reason': getattr(error, 'reason', 'failed')}, 409)
         status_options = {'target': body['target']} if body.get('target') else {}
         if body['action'] == 'cancel':
             arguments = (mode, body['job_id']) if 'job_id' in body else (mode,)

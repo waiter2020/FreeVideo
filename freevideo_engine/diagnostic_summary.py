@@ -33,6 +33,12 @@ def summary_report(report):
                   ('complete', 'reused', 'retrying', 'running') else 'incomplete',
                   version=__version__, hardware={}, config={}, geometry={}, memory={}, stages=[], steps=[], errors=[])
     result['precompile'] = diagnostic.precompile(summary.get('precompile'))
+    page = report.get('app_page')
+    if isinstance(page, dict) and page.get('state') == 'fallback':
+        # /app/ had no page to show and said so: one line, so a reader does not miss it.
+        from .app_serve import public
+        page = public(page)
+        result['app_page'] = 'fallback (%s%s)' % (page['reason'], ' ' + page['file'] if page['file'] else '')
     for k in ('gpu_name', 'system', 'architecture', 'driver_version', 'torch_version', 'cuda_version'):
         if _label(hardware.get(k)):
             result['hardware'][k] = hardware[k]
@@ -157,7 +163,7 @@ def summary_report(report):
     failures = [engine.get('failure') or {}] + [r.get('failure') or {} for r in (summary.get('failed_attempts') or [])[:3]]
     for row in failures:
         kind = row.get('kind')
-        if kind in ('gpu_oom','ram_pressure','cuda_error','timeout','cancelled','code_error','unknown_worker_exit'):
+        if kind in ('gpu_oom','ram_pressure','cuda_error','timeout','cancelled','code_error','unknown_worker_exit','install_unreadable'):
             error = dict(kind=kind, ram_guard=_measurements(row.get('ram_guard'),
                 ('working_bytes','budget_bytes','available_bytes','emergency_floor_bytes')))
             if isinstance(row.get('worker_exit'), dict):
@@ -186,7 +192,7 @@ def summary_report(report):
     result['encoder_retry'] = dict(
         overrides={key: value for key, value in diagnostic.mapping(retry.get('overrides')).items()
                    if key in ('readonly_registration', 'extra_reserve_gib') and type(value) in (bool, int, float)},
-        first_attempt=dict(phase=str(first.get('phase'))[:64], failure=diagnostic.failure(first.get('failure')))) if first else {}
+        first_attempt=dict(phase=diagnostic.name(first.get('phase')) or 'unknown', failure=diagnostic.failure(first.get('failure')))) if first else {}
     result['encoder_resources'] = (diagnostic.resources(diagnostic.mapping(report.get('memory')).get('encoding'))
                                    if not any(summary.get(k) for k in ('conditioning_cache_hit', 'preencoded', 'conditioning_from_preview'))
                                    else {})

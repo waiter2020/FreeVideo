@@ -8,15 +8,19 @@ against the card's budget. Requests below the 4 MP floor are generated at 4 MP
 with the same proportions and are not scaled back.
 """
 import argparse
+import json
 import os
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
 import torch
 
 from . import h3_dit
+from ..resident_process import placed_encoder_bytes
+from ..log_tail import tail as log_tail
 from .h3_weights import load_h3_dit
 
 MAX_REFERENCES = 16
@@ -198,17 +202,6 @@ def keep_encoder_decision(*, free_now, placed, shape, budget_cap, reserved, vae_
     return True, dict(facts, reason='the picture is placed the same with the encoder on the card')
 
 
-def placed_encoder_bytes(endpoint, identity=None):
-    """Card bytes of the text encoder in the resident worker at ``endpoint``; 0 when it holds none there or cannot say."""
-    from ..resident_process import ENV, status
-    held = status({ENV: endpoint})
-    try:
-        return sum(int(row.get('gpu_bytes') or 0) for row in held.get('models') or []
-                   if row.get('role') == 'encoder' and (identity is None or row.get('identity') == identity))
-    except (AttributeError, TypeError, ValueError):
-        return 0
-
-
 def _driver_free_bytes():
     """Free memory of the first card from the driver's tool; reading it with CUDA would put this process's context on the card
     before the encoder asks for its 5 GiB. None when it cannot be read."""
@@ -373,20 +366,59 @@ def _tensor_bytes(value):
     return 0
 
 
+def _encoding_has_begun(log):
+    """Whether the encoder worker's log says the weights are on the card and the prompt is being encoded."""
+    try:
+        text = Path(log).read_text(encoding='utf-8', errors='replace')
+    except OSError:
+        return False
+    for line in text.splitlines():
+        if 'encoder_phase' in line:
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(row, dict) and row.get('event') == 'encoder_phase' and row.get('stage') == 'encoder_compute':
+                return True
+    return False
+
+
+def _report_encoder_load(report, log):
+    """Say the text encoder is loading until ``log`` shows the encoding itself; returns the function that stops
+    watching. Loading takes most of the time (a process, 15 GB of weights); encoding a prompt takes seconds."""
+    report('text_load', 0, 1)
+    done = threading.Event()
+
+    def watch():
+        while not done.wait(.25):
+            if _encoding_has_begun(log):
+                report('encode', 0, 1)
+                return
+
+    thread = threading.Thread(target=watch, daemon=True)
+    thread.start()
+
+    def stop():
+        done.set()
+        thread.join()
+    return stop
+
+
 def _encode(prompt, *, encoder, comfy_root, comfy_python, model_paths, vram_gib, ram_gib, vision_images=(),
-            resident_endpoint=None, release_gpu=True, encoder_component=None):
+            resident_endpoint=None, release_gpu=True, encoder_component=None, loading=None):
     """Run the shared text encoder in its own process and return the saved conditioning."""
     try:
         return _encode_once(prompt, encoder, comfy_root, comfy_python, model_paths, vram_gib, ram_gib, vision_images,
-                            resident_endpoint=resident_endpoint, release_gpu=release_gpu, encoder_component=encoder_component)
+                            resident_endpoint=resident_endpoint, release_gpu=release_gpu, encoder_component=encoder_component,
+                            loading=loading)
     except BaseException as error:
         # The caller's classifier keeps only a code; the text of the failure goes to the worker's log.
-        print('H3 encode failed: %s: %s' % (type(error).__name__, str(error)[-2000:]), file=sys.stderr, flush=True)
+        print('H3 encode failed: %s: %s' % (type(error).__name__, log_tail(str(error), 2000)), file=sys.stderr, flush=True)
         raise
 
+
 def _encode_once(prompt, encoder, comfy_root, comfy_python, model_paths, vram_gib, ram_gib, vision_images=(),
-                 *, resident_endpoint=None, release_gpu=True, encoder_component=None):
-    import json
+                 *, resident_endpoint=None, release_gpu=True, encoder_component=None, loading=None):
     from ..adaptive import classify_failure
     from .. import encode as encode_command
     from ..encoder_commit import ENCODER_GPU_FLOOR, commit_exhausted
@@ -409,8 +441,17 @@ def _encode_once(prompt, encoder, comfy_root, comfy_python, model_paths, vram_gi
             empty_cache=not release_gpu, h3_image_references=pictures)
         if resident_endpoint:
             request['resident_endpoint'] = resident_endpoint
+
+        def run(options):
+            stop = _report_encoder_load(loading, options['out'].with_suffix('.encoding.log')) if loading else None
+            try:
+                encode_command.run(argparse.Namespace(**options))
+            finally:
+                if stop:
+                    stop()
+
         try:
-            encode_command.run(argparse.Namespace(**request))
+            run(request)
         except Exception as error:
             if getattr(error, 'worker_stop_confirmed', None) is False:
                 raise
@@ -432,7 +473,7 @@ def _encode_once(prompt, encoder, comfy_root, comfy_python, model_paths, vram_gi
             else:
                 raise
             out = Path(directory) / 'retry.pt'
-            encode_command.run(argparse.Namespace(**{**request, **retry, 'out': out}))
+            run({**request, **retry, 'out': out})
         return torch.load(out, map_location='cpu', weights_only=False)
 
 
@@ -628,8 +669,8 @@ def generate(prompt, width, height, seed, references=None, progress_cb=None, can
     ``resident`` overrides the planned
     layer count. ``stats`` (a dict) receives timings, the plan and the peak memory.
     ``preview`` is the sampler's ``preview_callback`` (see ``step_preview``); it never changes the picture.
-    ``enter(stage)`` names the stage a failure belongs to without moving the progress: the DiT loads after the
-    text, so a load error would otherwise be filed under the text stage.
+    ``enter(stage)`` names the stage a failure belongs to without moving the progress, for a refusal that comes
+    before the stage's first progress row.
     ``resident_endpoint`` is the video worker whose resident encoder does the text encoding. ``kept`` (a
     ``KeptModels``) holds the DiT stack and the decoder between requests. ``note(facts)`` receives the planned
     placement once, before the first step (see ``plan_facts``); it never changes the picture.
@@ -698,14 +739,18 @@ def generate(prompt, width, height, seed, references=None, progress_cb=None, can
         compute=lambda: _encode(prompt, encoder=encoder, comfy_root=comfy_root, model_paths=model_paths,
                                 comfy_python=comfy_python, vram_gib=vram_gib, ram_gib=ram_gib,
                                 vision_images=[vision for _, vision in copies], resident_endpoint=resident_endpoint,
-                                release_gpu=not keep_encoder, encoder_component=encoder_component))
+                                release_gpu=not keep_encoder, encoder_component=encoder_component,
+                                # An encoder already on the card has nothing to load.
+                                loading=None if placed else report))
     stats['encode_s'] = round(time.perf_counter() - tick, 2)
+    report('encode', 1, 1)
     check()
     moments = []
     if copies:
         # Encoded before the DiT loads, so the card holds only the encoder and one batch of tiles.
         if enter is not None:
             enter('encode')
+        report('references', 0, 1)
         tick = time.perf_counter()
         if vram_gib:
             total = torch.cuda.get_device_properties(0).total_memory
@@ -721,7 +766,7 @@ def generate(prompt, width, height, seed, references=None, progress_cb=None, can
                      reference_encode_peak_gib=round(torch.cuda.max_memory_allocated() / 2**30, 2),
                      reference_sizes=[list(vae.size) for vae, _ in copies],
                      text_tokens=int(cond['prompt_embeds'].shape[-2]))
-    report('encode', 1, 1)
+        report('references', 1, 1)
     check()
 
     from .h3_vae import H3ImageDecoder, to_unit
@@ -753,8 +798,9 @@ def generate(prompt, width, height, seed, references=None, progress_cb=None, can
         # limit that also left out the kept decoder would count it twice.
         torch.cuda.set_per_process_memory_fraction(min(1.0, card_budget(vram_gib) / total))
     canvas_h, canvas_w = h3_dit.canvas_size(height, width)
-    if enter is not None:
-        enter('load')
+    # A stage of its own: the picture model often loads longer than the text takes, and the page, the time estimate
+    # and the diagnostic report all read these rows.
+    report('load', 0, 1)
     tick = time.perf_counter()
     # Read before the weights are loaded. A kept model is given back when the host no longer covers its working
     # room, and the load below then locks only what the host has now.

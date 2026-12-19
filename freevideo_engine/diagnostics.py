@@ -3,12 +3,14 @@
 Python 3.9 stdlib only. Nothing is uploaded; original reports and media are kept.
 """
 import argparse
+from contextlib import contextmanager
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -19,8 +21,10 @@ import platform
 from . import execution_paths
 from . import long_paths
 from . import host_arch
+from . import engine_text
 from .long_paths import io_path, resolved, plain, plain_text, AUTHORIZATION, EMAIL
 from . import report_addresses
+from . import log_tail
 from . import __version__
 from .bootstrap import DEFAULT_ROOT
 from .system import windows, venv_python, system_memory, nvidia_smi, bootstrap_root
@@ -34,7 +38,13 @@ NAMES = {'report.json', 'report.csv', 'inventory.json', 'case.json', 'status.jso
          'plan.json', 'machine.before.json', 'comparison.json', 'profile.json',
          'result.json', 'gpu.csv', 'ram.jsonl', 'network.jsonl', 'optimization.json', 'storage.json', 'kernel-capabilities.json'}
 SENSITIVE_FILES = frozenset(('lan-password.json', 'lan-devices.json'))
+# user:password@ in a web address. Looked for only where an @ follows: with none, a long run of colons took
+# the square of its length.
+SIGN_IN = re.compile(r'(?i)(https?://)(?=[^\s/@]*@)[^\s/@]+:[^\s/@]+@')
 GPU_UUID = re.compile(r'\b(?:GPU|MIG)-[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}\b')
+# user:password@ in a web address. Looked for only where an @ follows: with none, a long run of colons took
+# the square of its length.
+SIGN_IN = re.compile(r'(?i)(https?://)(?=[^\s/@]*@)[^\s/@]+:[^\s/@]+@')
 SENSITIVE = re.compile(r'(?:^|[_-])(?:token|password|secret|credential|api[_-]?key)(?:$|[_-])', re.I)
 # Path-bearing fields are retained only as installation-relative names (when a
 # known report root is available) or as a basename under ``<PATH>``.  Reports
@@ -59,17 +69,85 @@ NO_WORD_BOUNDARY_RANGES = (
 NO_WORD_BOUNDARY = re.compile('[%s]' % ''.join('%s-%s' % (chr(low), chr(high)) for low, high in NO_WORD_BOUNDARY_RANGES))
 
 
+LORA_FILE_ERROR = re.compile(r'(\bThe LoRA \\*")[^\n]*?(\\*" is (?:not in your ComfyUI loras folders|not a \.safetensors file))')
+
+LORA_FILE_PLACEHOLDER = re.compile(r'\bThe LoRA "<LoRA file>"( is (?:not in your ComfyUI loras folders|not a \.safetensors file))')
+
+
+# A LoRA file is named by the person (often after a face or a client). Its field says what it is, and so does the
+# folder it is read from: `loras`, whatever stands under it. Other weight files (the models) keep their names.
+LORA_LABEL = '<LoRA>'
+LORA_KEYS = frozenset(('lora', 'loras', 'lora_name', 'lora_names', 'lora_file', 'lora_files', 'lora_path', 'lora_paths'))
+LORA_ROW_KEYS = frozenset(('name', 'file', 'path', 'lora'))
+LORA_SUFFIX = r'\.(?:safetensors|ckpt|pt)\b'
+_PART = r'[^\\/\n"\'<>|:*?]+'   # one component of a path, spaces included
+LORA_IN_FOLDER = re.compile(r'(?i)(?<![A-Za-z0-9])(loras[\\/]+)(?:' + _PART + r'[\\/]+)*?' + _PART + '?(' + LORA_SUFFIX + ')')
+
+
+def plain_lora_file(text):
+    """A report keeps the placeholder; text a person reads says "the selected LoRA file" instead of a template mark."""
+    return LORA_FILE_PLACEHOLDER.sub(r'The selected LoRA file\1', text)
+
+
+# Fields a person fills in (a folder, a scene, a work, a character); the same fields of a request the report is made from.
+NAME_KEYS = frozenset(('title', 'scene', 'scene_name', 'character', 'character_name', 'library', 'library_name', 'folder',
+                       'folder_name', 'work', 'work_title', 'project', 'project_name'))
+# Their descriptions and lines: text the person wrote, hidden like a prompt (inside a screenplay only: the engine's own
+# records have an `action` too).
+TEXT_KEYS = frozenset(('look', 'voice', 'style', 'action', 'framing', 'camera', 'sound', 'line', 'how'))
+# Records the engine writes about itself: a `name` there is a model, a node, a preset or a graphics card, which a report keeps.
+MACHINE_KEYS = frozenset(('gpu', 'gpus', 'machine', 'system', 'models', 'nodes', 'preset', 'presets', 'resources', 'devices'))
+
+MEDIA_KEYS = frozenset(('image', 'images', 'audio', 'video', 'filename', 'file_name', 'reference', 'references',
+                        'reference_image', 'reference_audio', 'reference_video', 'first_frame', 'last_frame', 'input_file', 'media'))
+
+
 class Redactor:
     def __init__(self, replacements=()):
         self.replacements = sorted(((str(a), b) for a, b in replacements if len(str(a)) > 1),
                                    key=lambda pair: len(pair[0]), reverse=True)
         self.prompts = set()
         self.secrets = set()
+        self.files = set()
+        self.loras = set()
+        self.names = set()
+        self.known = set()   # what a person called things, as written (lower case, spaces joined)
 
-    def structured(self, value):
+    NAME_LABEL = '<NAME REMOVED>'
+    # The fields the engine fills with its own fixed sentences and labels (read from the reports it writes). Any other
+    # field may hold what a person wrote or an error that quotes it: it counts as theirs, and hides more.
+    ENGINE_FIELDS = re.compile(r'(?:.*_(?:scope|metric|note|notes|policy|mode|config|observation)|notes|reasons|evidence|alignment|'
+                               r'accounting|precision|summary|free_line|gpu_report|gpu|gpu_name|[\w.-]+\.log)', re.I)
+
+    @classmethod
+    def engine_field(cls, key):
+        """Whether the field called `key` holds only what the engine wrote."""
+        return bool(cls.ENGINE_FIELDS.fullmatch(str(key)))
+
+    def _own_name(self, text):
+        return isinstance(text, str) and ' '.join(text.split()).lower() in self.known
+
+    def structured(self, value, parent=None):
+        """The report's data with prompts, paths and file names taken out. A name a person gave (learn_names)
+        is replaced where it is written, in its field, a character's key or a cast list; it is searched for in text
+        only where no field says so."""
         if isinstance(value, dict):
             result = {}
             for key, item in value.items():
+                if parent == 'characters' and self._own_name(key):
+                    key = self.NAME_LABEL if self.NAME_LABEL not in value else key
+                lowered = str(key).lower()
+                if self._own_name(item) and (lowered in NAME_KEYS or (lowered == 'name' and parent not in MACHINE_KEYS)):
+                    result[key] = self.NAME_LABEL
+                    continue
+                if lowered in LORA_KEYS or (parent in ('loras', 'adapters') and lowered in LORA_ROW_KEYS):
+                    if isinstance(item, str):
+                        result[key] = self._lora(item)
+                        continue
+                    if isinstance(item, list):
+                        result[key] = [self._lora(one) if isinstance(one, str) else self.structured(one, 'loras')
+                                       for one in item]
+                        continue
                 if key.lower() in ('prompt', 'negative_prompt', 'prompt_text'):
                     if isinstance(item, str) and item:
                         self.prompts.add(item)
@@ -79,27 +157,158 @@ class Redactor:
                     if isinstance(item, str) and len(item) >= 8:
                         self.secrets.add(item)
                     result[key] = '<REDACTED>'
+                elif key.lower() in MEDIA_KEYS and self._media(item):
+                    result[key] = self._media(item, learn=True)
                 elif self._path_key(key) and isinstance(item, str):
                     result[key] = self.path(item)
                 else:
-                    result[key] = self.structured(item)
+                    result[key] = self.structured(item, str(key).lower())
             return result
         if isinstance(value, list):
-            return [self.structured(item) for item in value]
+            return [self.NAME_LABEL if parent == 'cast' and self._own_name(item) else self.structured(item, parent)
+                    for item in value]
         return value
 
-    def text(self, value):
-        value = plain_text(value)
+    def learn_names(self, value, key=None):
+        """Learn what a person called things in a request (a work, a folder, a scene, a character) and wrote about them.
+
+        A name is hidden where it appears in the report's text; a Latin one needs 4 characters (as a prompt does, and
+        only as a whole word), one in a script without word boundaries 2. A `name` is learned only inside a screenplay,
+        a character or a cast, never in the engine's own records (MACHINE_KEYS)."""
+        if isinstance(value, dict):
+            screenplay = 'characters' in value or 'shots' in value
+            for field, item in value.items():
+                lowered = str(field).lower()
+                if lowered in MACHINE_KEYS:
+                    continue
+                if lowered == 'characters' and isinstance(item, dict):
+                    for ident, person in item.items():
+                        self._learn_name(ident)
+                        if isinstance(person, dict):
+                            self._learn_name(person.get('name'))
+                        self.learn_names(person, 'characters')
+                elif isinstance(item, str):
+                    if lowered in NAME_KEYS or (lowered == 'name' and screenplay) or (lowered == 'name' and key == 'characters'):
+                        self._learn_name(item)
+                    elif lowered in TEXT_KEYS and (key in ('characters', 'shots', 'lines') or (lowered == 'style' and screenplay)):
+                        self._learn_text(item)
+                elif lowered == 'cast' and isinstance(item, list):
+                    for one in item:
+                        self._learn_name(one)
+                else:
+                    self.learn_names(item, lowered)
+        elif isinstance(value, list):
+            for item in value:
+                self.learn_names(item, key)
+
+    def _learn_name(self, name):
+        if isinstance(name, str):
+            name = ' '.join(name.split())
+            # A name that is only digits and dots reads like a version or a size ("1.5.2", "12.0"): not learned.
+            if re.fullmatch(r'[\d.,\s]*', name):
+                return
+            if len(name) >= SHORT_PROMPT or (len(name) >= 2 and NO_WORD_BOUNDARY.search(name)):
+                self.known.add(name.lower())
+                self.names.update(self._spellings(name))
+                self.names.add(name.replace(' ', '%20'))
+
+    @staticmethod
+    def _hide_name(value, name, engine=False):
+        """Hide a name wherever it stands but in the engine's own sentences (engine_text, read from the code): a script
+        without word boundaries anywhere; one word only as a whole word (a letter next to it keeps it, a digit or an
+        underscore does not: `Jonq_wedding`); several words in any case, with any spaces between. Only in a section the
+        engine wrote itself (`engine`: a log, a diagnostic field) its sentences and labels keep their words; a field that
+        may quote what a person wrote is not one, and hides the name everywhere."""
+        label = '<NAME REMOVED>'
+        if NO_WORD_BOUNDARY.search(name) or '\\u' in name:
+            pattern, flags = re.escape(name), 0
+        else:
+            words = re.split(r'(?:\s|%20)+', name)
+            body = r'(?:\s|%20)+'.join(re.escape(word) for word in words)
+            flags = re.I
+            if len(words) == 1:
+                pattern = ((r'(?<![^\W\d_])' if name[0].isalnum() else '') + body
+                           + (r'(?![^\W\d_])' if name[-1].isalnum() else ''))
+            else:
+                pattern = body
+        if not re.search(pattern, value, flags):
+            return value
+        if not engine:
+            return re.sub(pattern, label, value, flags=flags)
+        covered = {}
+        def keep(found):
+            # What is covered is worked out once for the text and the spelling that stands there.
+            spelling = found.group(0).lower()
+            if spelling not in covered:
+                covered[spelling] = engine_text.covered(value, spelling)
+            return found.group(0) if found.start() in covered[spelling] else label
+        return re.sub(pattern, keep, value, flags=flags)
+
+    def _learn_text(self, text):
+        if text.strip():
+            self.prompts.update(self._spellings(text))
+            self.prompts.update(line for line in text.splitlines() if line.strip())
+
+    def _lora(self, item):
+        """The value of a field that names a LoRA, as `<LoRA>` with its extension; the name is learned, so that logs
+        and errors that repeat it lose it too."""
+        base = re.split(r'[\\/]', item.rstrip('\\/'))[-1]
+        if not base or base.startswith('<') or base == 'None':
+            return item
+        found = re.search('(?i)' + LORA_SUFFIX + '$', base)
+        suffix = found.group(0) if found else ''
+        stem = base[:len(base) - len(suffix)]
+        if suffix and len(base) > len(suffix):
+            self.loras.update((spelling, LORA_LABEL + suffix) for spelling in self._spellings(base))
+        self._learn_name(stem)
+        return LORA_LABEL + suffix
+
+    @staticmethod
+    def _spellings(text):
+        return {text, repr(text)[1:-1], json.dumps(text, ensure_ascii=True)[1:-1], json.dumps(text, ensure_ascii=False)[1:-1]}
+
+    @staticmethod
+    def _is_media(item):
+        return isinstance(item, str) and 0 < len(item) <= 260 and '\n' not in item and long_paths.MEDIA_NAME.match(item) is not None
+
+    def _media(self, item, learn=False):
+        """The value of a field that names a picture, clip or sound, as `<FILE>.ext`; a list of them the same way."""
+        if isinstance(item, list):
+            found = [self._media(one, learn) or one for one in item]
+            return found if any(self._is_media(one) for one in item) else None
+        if not self._is_media(item):
+            return None
+        if learn:
+            base = re.split(r'[\\/]', item.rstrip('\\/'))[-1]
+            if long_paths.media_name(base) != base and len(base) > 3:
+                self.files.update((base, json.dumps(base, ensure_ascii=False)[1:-1], json.dumps(base)[1:-1], repr(base)[1:-1]))
+        return long_paths.media_name(re.split(r'[\\/]', item.rstrip('\\/'))[-1]) if not item.startswith('<') else item
+
+    def text(self, value, engine=False):
+        """The text with what must not leave removed. `engine`: the text is a section the engine wrote (a log, a diagnostic
+        field), where its own sentences keep a name's word (engine_text); any other text hides a name wherever it stands."""
+        # A log end taken by log_tail has its home folder hidden as <HOME>; the rules below know it as a path.
+        value = log_tail.restore_home(plain_text(value))
+        for name, label in sorted(self.loras, key=lambda pair: len(pair[0]), reverse=True):
+            value = value.replace(name, label)
+        value = LORA_IN_FOLDER.sub(r'\1<LoRA>\2', value)
+        for name in sorted(self.files, key=len, reverse=True):
+            value = value.replace(name, long_paths.media_name(name) if name in self.files and name[-1:] != '\\' else name)
         for prompt in sorted(self.prompts, key=len, reverse=True):
             value = self._hide_prompt(value, prompt)
+        for name in sorted(self.names, key=len, reverse=True):
+            value = self._hide_name(value, name, engine)
         for secret in sorted(self.secrets, key=len, reverse=True):
             value = value.replace(secret, '<REDACTED>')
         for source, target in self.replacements:
             value = value.replace(source, target)
+        # The error for a LoRA that cannot be found names the file in the app; a report keeps the reason only
+        # (the same rule as the page's report in web/error_panel.js).
+        value = LORA_FILE_ERROR.sub(r'\1<LoRA file>\2', value)
         # An address keeps the path report_addresses keeps (on a repository host only FreeVideo's own
         # repositories), with no query or fragment; then no user or password, authorization or email.
-        value = report_addresses.URL.sub(report_addresses.record, value)
-        value = re.sub(r'(?i)(https?://)[^\s/@]+:[^\s/@]+@', r'\1<REDACTED>@', value)
+        value = report_addresses.sub_addresses(report_addresses.URL, report_addresses.record, value)
+        value = SIGN_IN.sub(r'\1<REDACTED>@', value)
         value = AUTHORIZATION.sub(r'\1\2\3<REDACTED>', value)
         value = EMAIL.sub('<REDACTED>', value)
         value = re.sub(r'\bhf_[A-Za-z0-9_-]{8,}\b', '<REDACTED>', value)
@@ -110,11 +319,13 @@ class Redactor:
         # The callback returns only a stable placeholder and the final path
         # component, which is enough to identify a binary/config/log while
         # removing usernames, drive letters, mounts and parent directories.
+        value = long_paths.media_references_removed(value)
         value = ABSOLUTE_PATH.sub(self._path_match, value)
-        return value
+        # A picture, clip or sound a person named: its kind and the reason stay, the name does not.
+        return long_paths.media_names_removed(value)
 
     @staticmethod
-    def _hide_prompt(value, prompt):
+    def _hide_prompt(value, prompt, label='<PROMPT REMOVED>'):
         """Remove a prompt; one under 4 characters only as a whole word.
 
         "2" must not turn "2.00 GiB" into "<PROMPT REMOVED>.00 GiB". A short prompt is
@@ -124,7 +335,7 @@ class Redactor:
         "C++") has no such limit; a prompt in a script without word boundaries goes
         everywhere, and so does any prompt of 4 characters or more."""
         if len(prompt) >= SHORT_PROMPT or NO_WORD_BOUNDARY.search(prompt):
-            return value.replace(prompt, '<PROMPT REMOVED>')
+            return value.replace(prompt, label)
         if not any(ch.isalnum() for ch in prompt):
             return value  # spaces, ".", "-": nothing to hide, and removing them would ruin the text
         digits = prompt.isascii() and prompt.strip('0123456789.,') == '' and any(ch.isdigit() for ch in prompt)
@@ -134,7 +345,7 @@ class Redactor:
         if digits:
             left += r'(?<!\d[.,])'
             right += r'(?![.,]\d)'
-        return re.sub(left + re.escape(prompt) + right, '<PROMPT REMOVED>', value)
+        return re.sub(left + re.escape(prompt) + right, label, value)
 
     @staticmethod
     def _path_match(match):
@@ -158,13 +369,13 @@ class Redactor:
         # Windows PowerShell 5.1 redirects native output as UTF-16 by default.
         encoding = 'utf-16' if raw.startswith((b'\xff\xfe', b'\xfe\xff')) else 'utf-8-sig'
         value = raw.decode(encoding, errors='replace')
-        def clean(item):
+        def clean(item, key=''):
             if isinstance(item, dict):
-                return {self.text(key): (self.path(v) if self._path_key(key) and isinstance(v, str)
-                                         else clean(v)) for key, v in item.items()}
+                return {self.text(k): (self.path(v) if self._path_key(k) and isinstance(v, str)
+                                       else clean(v, k)) for k, v in item.items()}
             if isinstance(item, list):
-                return [clean(v) for v in item]
-            return self.text(item) if isinstance(item, str) else item
+                return [clean(v, key) for v in item]
+            return self.text(item, engine=self.engine_field(key)) if isinstance(item, str) else item
         if suffix in ('.json', '.jsonl'):
             try:
                 if suffix == '.json':
@@ -177,7 +388,7 @@ class Redactor:
                 # Keep corrupt failure reports readable; do not discard the evidence.
                 value = re.sub(r'(?i)("(?:negative_)?prompt"\s*:\s*)"(?:[^"\\]|\\.)*"',
                                r'\1"<PROMPT REMOVED>"', value)
-        return self.text(value).encode('utf-8')
+        return self.text(value, engine=True).encode('utf-8')
 
 
 def read_bounded(path, limit=FILE_LIMIT):
@@ -194,9 +405,13 @@ def read_bounded(path, limit=FILE_LIMIT):
         if info.st_size <= limit:
             return stream.read(limit), False
         # Logs/telemetry retain both startup and the final failure, with a visible gap.
-        head = stream.read(limit // 2)
-        stream.seek(max(limit // 2, info.st_size - limit // 2))
-        return head + b'\n<TRUNCATED: middle omitted>\n' + stream.read(limit // 2), True
+        # The home folder is hidden in what is read, a window beyond each cut, before the cut is made: a cut inside
+        # a path would leave a part of it that nothing recognizes afterwards.
+        half = limit // 2
+        head = log_tail.head_of(stream.read(half + log_tail.WINDOW), half)
+        start = max(half, info.st_size - half)
+        stream.seek(max(half, start - log_tail.WINDOW))
+        return head + b'\n<TRUNCATED: middle omitted>\n' + log_tail.end_of(stream.read(half + 2 * log_tail.WINDOW), half), True
 
 
 def read_complete(path):
@@ -292,7 +507,87 @@ def windows_state(bootstrap):
             'bootstrap_log': plain(bootstrap / 'bootstrap.log') if bootstrap is not None else None}
 
 
-def collect(root, config, run, output, *, complete=False, extra_files=(), notes='', progress=None):
+GENERATIONS_ENTRY = 'generations/recent.json'
+GENERATIONS_KEPT = 5
+GENERATION_FILE_LIMIT = 32 * 1024 * 1024
+
+
+def _generation_outputs(root, comfy):
+    """The ComfyUI output folders this installation can have written into."""
+    folders = []
+    if comfy is not None:
+        folders += [Path(comfy) / 'output', Path(comfy) / 'ComfyUI' / 'output']
+    if root is not None:
+        try:
+            raw, truncated = read_bounded(io_path(Path(root) / 'machine.json'))
+            recorded = None if truncated else json.loads(raw).get('comfy_root')
+        except (OSError, ValueError, AttributeError):
+            recorded = None
+        if isinstance(recorded, str) and recorded:
+            folders.append(Path(recorded) / 'output')
+        if Path(root).name == 'FreeVideo-engine':
+            folders.append(Path(root).parent / 'output')
+    return folders
+
+
+def _invalid_pixels(report, message):
+    """A decode that returned non-numbers: by what the engine recorded, not by the wording shown to the user."""
+    return bool((report.get('engine') or {}).get('decode_invalid')
+                or str(message).startswith(('InvalidPixels(', 'DecoderFilesDamaged('))
+                or 'video decoder produced invalid pixels' in str(message))
+
+
+def recent_generations(root, comfy=None):
+    """The newest generations' technical record, newest first. Each row is built field by field from numbers and
+    fixed labels (diagnostic_summary.summary_report); no text of a request, error or file name is carried over."""
+    from .diagnostic_summary import summary_report, _failure_kind, _label
+    found = {}
+    for folder in _generation_outputs(root, comfy):
+        try:
+            for run in io_path(Path(folder) / 'FreeVideo').glob('*/*'):
+                if is_link(run) or is_link(run.parent):
+                    continue
+                for name in ('video.debug.json', 'video.live.debug.json'):
+                    path = run / name
+                    if path.is_file() and not is_link(path):
+                        found[os.path.normcase(str(path.resolve()))] = (path.stat().st_mtime, path)
+                        break
+        except OSError:
+            continue
+    rows = []
+    for written, path in sorted(found.values(), key=lambda item: item[0], reverse=True):
+        try:
+            if path.stat().st_size > GENERATION_FILE_LIMIT:
+                continue
+            report = json.loads(path.read_bytes())
+            row = summary_report(report)
+            version = (report.get('runtime_code') or {}).get('version')
+            row.pop('version', None)
+            if _label(version):
+                row['version'] = version
+            message = ((report.get('engine') or {}).get('error') or (report.get('bridge') or {}).get('error'))
+            if message:
+                row['error_kind'] = ('invalid_pixels' if _invalid_pixels(report, message) else _failure_kind(message))
+        except Exception:
+            # A damaged or unfamiliar report is left out; the export itself must not fail over one.
+            continue
+        row['written_epoch'] = int(written)
+        rows.append(row)
+        if len(rows) == GENERATIONS_KEPT:
+            break
+    return rows
+
+
+def generations_record(root, comfy=None):
+    """The exact bytes of the report's generations entry; empty when there is none. A caller that shows them
+    before saving passes the same bytes to collect, so what was read is what is written."""
+    rows = recent_generations(root, comfy)
+    if not rows:
+        return b''
+    return (json.dumps(dict(generations=rows), ensure_ascii=False, indent=1, sort_keys=True) + '\n').encode('utf-8')
+
+
+def collect(root, config, run, output, *, complete=False, extra_files=(), notes='', progress=None, generations=None):
     """root None: no installation folder has been chosen. The report then holds only what belongs to the launcher and this
     computer (its logs, the error shown, the graphics and system summary); nothing is read from any installation folder."""
     installed = root is not None
@@ -332,6 +627,16 @@ def collect(root, config, run, output, *, complete=False, extra_files=(), notes=
             manifest['payload_bytes'] += len(data)
             if progress is not None:
                 progress(len(manifest['files']))
+
+        # Written as given, not rewritten: these are the bytes the person was shown. First, so that a bounded
+        # collection never leaves them out.
+        if generations is None:
+            generations = generations_record(root) if installed else b''
+        if generations:
+            archive.writestr(GENERATIONS_ENTRY, generations)
+            manifest['files'].append({'file': GENERATIONS_ENTRY, 'bytes': len(generations), 'truncated': False,
+                                      'sha256': hashlib.sha256(generations).hexdigest()})
+            manifest['payload_bytes'] += len(generations)
 
         def add_path(name, path):
             if Path(path).name.lower() in SENSITIVE_FILES:
@@ -413,8 +718,8 @@ def collect(root, config, run, output, *, complete=False, extra_files=(), notes=
                     for card in GPU_UUID.findall(result.stdout or ''):
                         redactor.structured({'gpu_uuid': card})
                 value = {'returncode': result.returncode,
-                         'stdout': result.stdout if complete else result.stdout[-FILE_LIMIT:],
-                         'stderr': result.stderr if complete else result.stderr[-FILE_LIMIT:]}
+                         'stdout': result.stdout if complete else log_tail.tail(result.stdout, FILE_LIMIT),
+                         'stderr': result.stderr if complete else log_tail.tail(result.stderr, FILE_LIMIT)}
                 if result.returncode:
                     manifest['errors'].append({'command': name, 'returncode': result.returncode})
             except (OSError, subprocess.TimeoutExpired) as error:
@@ -492,11 +797,86 @@ def collect(root, config, run, output, *, complete=False, extra_files=(), notes=
         # archive names or directories supplied by a web request.
         for index, path in enumerate(extra_files):
             add_path('launcher/selected-%d.log' % index, Path(path))
-        disk = shutil.disk_usage(output.parent)
+        # The installation's disk is the one that matters; the report itself may be packed elsewhere.
+        disk = shutil.disk_usage(root if installed and root.is_dir() else output.parent)
         add('current/collector.json', json.dumps({'python': sys.version, 'disk_free_bytes': disk.free,
                                                 'selected_run': plain(selected) if selected else None}).encode())
         archive.writestr('manifest.json', json.dumps(manifest, indent=2))
     return manifest
+
+
+def interactive():
+    """Whether a question can be put to someone and answered."""
+    try:
+        return sys.stdin.isatty() and sys.stdout.isatty()
+    except (AttributeError, ValueError, OSError):
+        return False
+
+
+def _english(text, _, values=None):
+    for name, value in (values or {}).items():
+        text = text.replace('{%s}' % name, str(value))
+    return text
+
+
+@contextmanager
+def _ended_cleanly():
+    """A closed terminal or a request to stop leaves through the cleanup instead of ending the process at once."""
+    def stop(number, frame):
+        raise SystemExit(128 + number)
+    previous = {}
+    for name in ('SIGHUP', 'SIGTERM'):
+        number = getattr(signal, name, None)
+        # One that is ignored (nohup) stays ignored.
+        if number is not None and signal.getsignal(number) != signal.SIG_IGN:
+            try:
+                previous[number] = signal.signal(number, stop)
+            except ValueError:
+                break  # not the main thread
+    try:
+        yield
+    finally:
+        for number, handler in previous.items():
+            signal.signal(number, signal.SIG_DFL if handler is None else handler)
+
+
+def _confirmed_report(args, config, record):
+    """Pack to a private temporary file, show what the records hold, and save that file only on a yes.
+    None when the answer is anything else; the temporary files are removed either way."""
+    from .report_draft import ReportDraft, summary
+    if io_path(args.out).exists():
+        raise FileExistsError(str(args.out))
+    root = args.root.expanduser()
+    draft = ReportDraft(root / '.freevideo' / 'diagnostics' if root.is_dir() else None)
+    try:
+        def pack():
+            return collect(args.root, config, args.run, draft.path, complete=args.full, generations=record)
+        try:
+            result = pack()
+        except OSError:
+            if not draft.relocate():
+                raise
+            result = pack()
+        copy = draft.folder / 'recent.json'
+        copy.write_bytes(record)
+        print('Generation records (summary):')
+        for block in summary(record.decode('utf-8'), _english):
+            print('\n'.join('  ' + line for line in block) + '\n')
+        print('Files in the report:')
+        for name, size in draft.entries():
+            print('  %s (%d bytes)' % (name, size))
+        print('\nThe full records can be read at: %s' % copy, flush=True)
+        try:
+            answer = input('Save report with these records? [y/N] ')
+        except (EOFError, KeyboardInterrupt):
+            print()
+            answer = ''
+        if answer.strip().lower() not in ('y', 'yes'):
+            return None
+        draft.save(args.out)
+        return result
+    finally:
+        draft.discard()
 
 
 def main(argv=None):
@@ -507,11 +887,30 @@ def main(argv=None):
     parser.add_argument('--out', type=Path, help='New ZIP; default <installation>/.freevideo/diagnostics/')
     parser.add_argument('--full', action='store_true',
                         help='Include every eligible report/log sidecar in full; media, tensors, weights, prompts and credentials remain excluded')
+    parser.add_argument('--generations', action='store_true',
+                        help='Add a technical record of recent generations; it is shown first and the report is saved only after you confirm')
     args = parser.parse_args(argv)
     if args.out is None:
         args.out = args.root / '.freevideo' / 'diagnostics' / ('freevideo-diagnostics-' + time.strftime('%Y%m%dT%H%M%SZ', time.gmtime()) + '.zip')
+    config = args.config or args.root / 'machine.json'
     try:
-        result = collect(args.root, args.config or args.root / 'machine.json', args.run, args.out, complete=args.full)
+        # Generation records go in only where they can be shown before the file is saved.
+        record = b''
+        if args.generations:
+            if not interactive():
+                print('Generation records left out: there is no terminal to show them and ask before saving.')
+            else:
+                record = generations_record(resolved(args.root.expanduser()))
+                if not record:
+                    print('There are no generation records to add.')
+        if record:
+            with _ended_cleanly():
+                result = _confirmed_report(args, config, record)
+            if result is None:
+                print('Not saved.')
+                return 0
+        else:
+            result = collect(args.root, config, args.run, args.out, complete=args.full, generations=b'')
     except (OSError, ValueError) as error:
         print('Diagnostics could not be written: ' + str(error), file=sys.stderr)
         return 1

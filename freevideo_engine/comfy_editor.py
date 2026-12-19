@@ -26,6 +26,7 @@ from fractions import Fraction
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from urllib.parse import unquote, urlencode, urlsplit
 
+from . import file_memo
 from .origin_scheme import effective_scheme
 from .comfy_library import _ID, _plain, _video, finished
 from .system import windows
@@ -157,8 +158,8 @@ def _whole(value, low=0, high=2**53 - 1):
     return type(value) in (int, float) and low <= value <= high and value == int(value)
 
 
-def _text(value, limit):
-    return isinstance(value, str) and len(value) <= limit and not any(0xd800 <= ord(c) <= 0xdfff for c in value)
+def _text(value, limit=None):
+    return isinstance(value, str) and (limit is None or len(value) <= limit) and not any(0xd800 <= ord(c) <= 0xdfff for c in value)
 
 
 def _made(raw, out):
@@ -168,7 +169,7 @@ def _made(raw, out):
             raise ValueError('Invalid version number')
         out['take'] = int(raw['take'])
     if 'made_text' in raw:
-        if not _text(raw['made_text'], 8000):
+        if not _text(raw['made_text']):
             raise ValueError('Invalid version description')
         out['made_text'] = raw['made_text']
 
@@ -237,7 +238,7 @@ def validate(record):
         raise ValueError('Invalid frame rate')
     if any(not _whole(record.get(side), 2, 8192) or record[side] % 2 for side in ('width', 'height')):
         raise ValueError('Invalid picture size')
-    if not _text(record.get('name'), 8000):
+    if not _text(record.get('name')):
         raise ValueError('Invalid project name')
     settings = record.get('settings')
     if settings is not None and not isinstance(settings, dict):
@@ -310,7 +311,7 @@ def validate(record):
             for key in ('part', 'job'):
                 if raw.get(key) is not None and (not isinstance(raw[key], str) or not (_CLIP if key == 'part' else _TOKEN).fullmatch(raw[key])):
                     raise ValueError('Invalid clip ' + key)
-            if not _text(raw.get('text', ''), 8000) or type(raw.get('extend')) is not bool:
+            if not _text(raw.get('text', '')) or type(raw.get('extend')) is not bool:
                 raise ValueError('Invalid clip description or extension')
             link = raw.get('link')
             if link is not None and (not isinstance(link, str) or not _CLIP.fullmatch(link) or link == identity):
@@ -504,7 +505,7 @@ def _read_project(root, identity):
 def _write(path, record, *, limit=None):
     data = (json.dumps(record, ensure_ascii=True, allow_nan=False) + '\n').encode('utf-8')
     if limit is not None and len(data) > limit:
-        raise ValueError('Project is too large')
+        raise TooLarge('Project is too large')
     temporary = None
     try:
         with tempfile.NamedTemporaryFile(mode='wb',
@@ -696,6 +697,24 @@ def cleanup_projects(root, now=None):
 
 def duration(record):
     return max((clip['start'] + clip['frames'] for track in record['tracks'] for clip in track['clips']), default=0)
+
+
+def warm_covers(root, busy, *, pause=.02):
+    """Read each edit's cover as the edit list reads it (its first clip: length, first frame, whether its creation
+    finished) into the kept probes, newest edit first, while busy() is false; returns how many were read
+    (comfy_library's read-ahead, after the creations)."""
+    with _STATE:
+        records = _projects(root)
+    read = 0
+    for _, _, record, _ in records:
+        if busy():
+            break
+        first = next(iter(record['tracks'][0]['clips']), None)
+        if first and first['source']:
+            sources(root, [source_key(first['source'])])
+            read += 1
+            time.sleep(pause)
+    return read
 
 
 def list_projects(root, unreadable=None):
@@ -1057,6 +1076,47 @@ def _view(path):
     return '/view?' + urlencode(dict(filename=relative.name, subfolder=str(relative.parent), type='output'))
 
 
+# What the edit list and an opened edit read of each clip's media, kept while its file is unchanged (file_memo): opening
+# a video to read its length and first frame, and a creation's request summary (hundreds of kilobytes of JSON) to see
+# that it finished, happen once per file rather than on every list.
+_PROBES = file_memo.Memo(1024)
+_RECEIPTS = file_memo.Memo(4096)
+
+
+def _probed(path):
+    """probe(path), kept while the file is unchanged. A file whose content could not be read (ValueError) is not
+    opened again until it changes either: ValueError then. Any other failure (a file another program holds, too many
+    open files) is not kept, so the next list tries again."""
+    signature = file_memo.stamp(path)
+    kept = _PROBES.get(str(path), signature) if signature is not None else file_memo.MISSING
+    if kept is None:
+        raise ValueError('Media unreadable')
+    if kept is not file_memo.MISSING:
+        return dict(kept)
+    try:
+        value = probe(path)
+    except ValueError:
+        if signature is not None:
+            _PROBES.put(str(path), signature, None)
+        raise
+    if signature is not None:
+        _PROBES.put(str(path), signature, dict(value))
+    return value
+
+
+def _finished(receipt):
+    """Whether a creation's request summary says it finished, kept while the file is unchanged; a failure to read it
+    raises, as reading it does, and is not kept."""
+    signature = file_memo.stamp(receipt)
+    kept = _RECEIPTS.get(str(receipt), signature) if signature is not None else file_memo.MISSING
+    if kept is not file_memo.MISSING:
+        return kept
+    value = finished(_read_json(receipt, 4 * 1024**2))
+    if signature is not None:
+        _RECEIPTS.put(str(receipt), signature, value)
+    return value
+
+
 def sources(root, keys):
     result = {}
     for key in dict.fromkeys(keys):
@@ -1077,13 +1137,16 @@ def sources(root, keys):
                 raise ValueError('Empty media')
             if source['kind'] == 'work':
                 report = _safe(root, Path(relative).with_suffix('.request.json').as_posix())
-                if not finished(_read_json(report, 4 * 1024**2)):
+                if not _finished(report):
                     raise ValueError('Creation is incomplete')
-            media = probe(path)
+            media = _probed(path)
             if source['kind'] == 'work':
                 text = _work_text(root, relative)
                 if text:
                     media['text'] = text
+                title = _work_title(report)
+                if title:
+                    media['title'] = title
             if source['kind'] in ('work', 'generated') and _is_preview(root, relative):
                 media['preview'] = True
             if source['kind'] == 'import':
@@ -1103,7 +1166,7 @@ def sources(root, keys):
                     # The existing endpoint requires a complete request receipt.
                     receipt = _safe(root, Path(relative).with_suffix('.request.json').as_posix())
                     _safe(root, Path(relative).with_suffix('.thumbnail.jpg').as_posix())
-                    if receipt.is_file() and finished(_read_json(receipt, 4 * 1024**2)):
+                    if receipt.is_file() and _finished(receipt):
                         cover = '/freevideo/library/thumbnail?' + urlencode(dict(id=library_id))
                 if cover is None:
                     cover = '/freevideo/editor/thumbnail?' + urlencode(dict(key=key))
@@ -1126,21 +1189,32 @@ def _is_preview(root, relative):
         return False
 
 
+def _work_title(report):
+    """An exported edit's name, as its receipt keeps it (editor_export.name); '' for a generated video."""
+    try:
+        with report.open('rb') as stream:
+            data = stream.read(1 << 20)
+        value = json.loads(data.decode('utf-8')).get('editor_export') or {}
+        name = value.get('name') if isinstance(value, dict) else ''
+    except (OSError, ValueError, AttributeError):
+        return ''
+    return name.strip() if isinstance(name, str) and _text(name, 8000) else ''
+
+
 def _work_text(root, relative):
     """The text a saved video was generated from; a block made from it starts with this description."""
     try:
         path = _safe(root, (PurePosixPath(relative).parent / 'prompt.txt').as_posix())
         with path.open('rb') as stream:
-            data = stream.read(4 * 8000 + 1)
-        if len(data) > 4 * 8000:
-            # Longer than any description a block keeps; its beginning alone is not the description.
+            data = stream.read(PROJECT_BYTES + 1)
+        if len(data) > PROJECT_BYTES:
+            # No project file could hold it; its beginning alone is not the description.
             return ''
         text = data.decode('utf-8').strip()
     except (OSError, ValueError):
         # Optional: an old, joined or hand-copied video has none.
         return ''
-    # The same limit as a block's own description, so the project it lands in still saves.
-    return text if _text(text, 8000) else ''
+    return text if _text(text) else ''
 
 
 def _read_import(root, identity):
@@ -1583,29 +1657,18 @@ def beats(root, key):
     return record
 
 
-def waveform(root, key, points=200):
+def file_peaks(path, points, info):
+    """(peaks, seconds) of the sound in `path` (`info`: probe(path)): `points` loudest values from 0 to 1."""
     import av
     import numpy as np
-    if not _whole(points, 1, 2000):
-        raise ValueError('Invalid waveform point count')
-    points = int(points)
-    path = media_path(root, key)
-    info = probe(path)
-    cached = _cache(root, 'waveforms', key, path, str(points)).with_suffix('.json')
-    cached = _safe(root, cached.relative_to(Path(root).resolve()).as_posix())
-    try:
-        peaks = _read_json(cached, 128 * 1024)['peaks']
-        if (len(peaks) == points and all(type(x) in (int, float) and 0 <= x <= 1 for x in peaks)):
-            return peaks
-    except (OSError, ValueError, TypeError, KeyError):
-        pass
     peaks = np.zeros(points, dtype=np.float32)
+    seconds = info['frames'] / info['fps']
     if info['has_audio']:
         with av.logging.Capture(local=True), av.open(str(path)) as reader:
             stream = reader.streams.audio[0]
             stream.thread_count = 1
             from .media_encoding import clip_seconds
-            seconds = clip_seconds(reader, stream) or info['frames'] / info['fps']
+            seconds = clip_seconds(reader, stream) or seconds
             count = max(1, math.ceil(seconds * stream.rate))
             offset = 0
             for frame in reader.decode(stream):
@@ -1626,7 +1689,24 @@ def waveform(root, key, points=200):
                 bins = np.minimum(points - 1, (np.arange(len(values), dtype=np.int64) + offset) * points // count)
                 np.maximum.at(peaks, bins, np.clip(values, 0, 1))
                 offset += len(values)
-    result = peaks.tolist()
+    return peaks.tolist(), seconds
+
+
+def waveform(root, key, points=200):
+    if not _whole(points, 1, 2000):
+        raise ValueError('Invalid waveform point count')
+    points = int(points)
+    path = media_path(root, key)
+    info = probe(path)
+    cached = _cache(root, 'waveforms', key, path, str(points)).with_suffix('.json')
+    cached = _safe(root, cached.relative_to(Path(root).resolve()).as_posix())
+    try:
+        peaks = _read_json(cached, 128 * 1024)['peaks']
+        if (len(peaks) == points and all(type(x) in (int, float) and 0 <= x <= 1 for x in peaks)):
+            return peaks
+    except (OSError, ValueError, TypeError, KeyError):
+        pass
+    result = file_peaks(path, points, info)[0]
     try:
         cached.parent.mkdir(parents=True, exist_ok=True)
         _write(cached, dict(peaks=result))
@@ -1690,9 +1770,9 @@ async def _body(request):
 
 def register():
     from aiohttp import web
-    import folder_paths
-    from server import PromptServer
-    server = PromptServer.instance
+    from . import host
+    folder_paths = host.folders()
+    server = host.server()
     if server is None or getattr(server, '_freevideo_editor', False):
         return
     manager = ImportManager(folder_paths.get_output_directory())

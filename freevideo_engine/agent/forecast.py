@@ -10,18 +10,20 @@ def generation_estimate(port, spec, chain=None):
     reasons here so a film never invents a time for unsupported conditioning.
     """
     from ..chain_plan import plan as chain_plan
+    from .spec import plan_options
     from .video_models import NATIVE, PI
     model = spec.get('resolved_model') or {}
     if model.get('backend') == NATIVE:
         return dict(status='unavailable', seconds=None, basis=None, reason='no_matching_estimate'), None
     table = capability_table(port, spec)
     chain = chain if chain is not None else chain_plan(spec['seconds'], max_frames=single_frame_limit(spec, table=table),
-                                                     continued=bool(spec.get('continue_from')))
+                                                     continued=bool(spec.get('continue_from')),
+                                                     **plan_options(spec))
     seconds = None
     reason = table['status'] if table['status'] in ('computing', 'unavailable') else 'no_matching_estimate'
     if table['status'] == 'ready' and not spec['preview'] and not spec['media']:
-        if model.get('backend') == PI:
-            mode = model['fast_mode']
+        if model.get('backend') == PI or spec.get('fast_mode'):
+            mode = model.get('fast_mode') or spec['fast_mode']
             tier = table.get('fast_modes', {}).get(mode) or (table.get('fast_mode') if mode == 'fast2' else None)
         else:
             tier = table.get('tiers', {}).get(spec['quality'])

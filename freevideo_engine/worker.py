@@ -149,11 +149,21 @@ def generate(request, resident=None):
             metrics['audio_context'] = continuation['audio_context']
         redo_sound = request.get('redo_audio')
         if redo_sound is not None:
-            # New sound for a finished picture: one pass, nothing continued, no sound of its own to keep.
+            # New sound for a finished picture: no second pass, nothing continued, no sound of its own to keep.
             if (continuation is not None or original_audio is not None or request.get('resume')
                     or request.get('sampling_plan', {}).get('enabled')):
                 raise ValueError('Making new sound for a video takes a single pass of its own')
             metrics['redo_audio'] = dict(frames=request['geometry']['frames'])
+        region = request.get('region_edit')
+        if region is not None:
+            # Redraw area: one full-size pass over one part, nothing continued, the part's own sound kept.
+            from .region_video import parse as parse_region
+            region = parse_region(region)
+            if (continuation is not None or original_audio is not None or redo_sound is not None or request.get('resume')
+                    or request.get('sampling_plan', {}).get('enabled') or hide_tail_frames):
+                raise ValueError('Redrawing an area takes a single pass of its own')
+            metrics['region_edit'] = dict(remove=region['remove'], frame=region['frame'],
+                                          shapes=[shape['kind'] for shape in region['shapes']])
         metrics['gpu_card'] = observed_card(torch)
         metrics['device_memory'] = device_memory_report(request['gpu_budget_bytes'], request.get('allocator_limit_bytes'),
             reserve_bytes=request.get('gpu_reserve_bytes', 0), capacity_trial=request.get('capacity_trial', False))
@@ -216,17 +226,49 @@ def generate(request, resident=None):
             continuation, metrics['continuation_encode'] = complete(
                 continuation, request['geometry'], manifest, request.get('sampling_plan'), resident=resident)
             request['continuation'] = continuation
-        redo_mask = None
+        redo_latents = redo_frames = None
         if redo_sound is not None:
             from . import redo_audio
             from .paths import base_path
             tick = time.perf_counter()
-            clip = redo_audio.read(redo_sound['video'], request['geometry'], Path(request['output']).parent)
-            if clip['frames'] != request['geometry']['frames']:
+            clip = redo_audio.read(redo_sound['video'], request['geometry'])
+            if redo_audio.pass_frames(clip['frames']) != request['geometry']['frames']:
                 raise ValueError('The video does not match the requested length')
-            redo_mask = redo_audio.mask_data(redo_audio.encode(clip['clip'], redo_sound.get('base') or base_path()))
-            Path(clip['clip']).unlink(missing_ok=True)
-            metrics['redo_audio'].update(encode_seconds=time.perf_counter() - tick, source=clip['source'])
+            redo_frames = clip['frames']
+            redo_latents = redo_audio.encode(clip['clips'], redo_sound.get('base') or base_path())
+            metrics['redo_audio'].update(frames=redo_frames, passes=len(redo_latents),
+                                         encode_seconds=time.perf_counter() - tick, source=clip['source'])
+        region_data = region_clip = region_masks = region_kept = None
+        if region is not None:
+            from . import redo_audio, region_video
+            from .paths import base_path
+            tick = time.perf_counter()
+            region_clip = region_video.read(region, request['geometry'])
+            if region_clip['pictures'].shape[0] != request['geometry']['frames']:
+                raise ValueError('The video does not match the requested length')
+            from .image_gen.segment import point_tracker
+            region_masks = region_video.frame_masks(region, region_clip['pictures'].shape[0],
+                                                    (request['geometry']['width'], request['geometry']['height']),
+                                                    pictures=region_clip['pictures'], tracker=point_tracker())
+            region_kept = None
+            if region['remove']:
+                region_kept = region_video.kept_area(region, (request['geometry']['width'], request['geometry']['height']))
+                region_masks = region_video.removal_masks(region_masks, region_kept)   # the same area region_clean cleaned
+            clips = [region_clip['pictures']]
+            if region['remove'] and region['start'] > 0:
+                # Keyframes the image model cleaned in its own process before this worker started (region_clean).
+                from . import region_clean
+                clean, made = region_clean.load(request['region_clean'], region_clip['pictures'].shape)
+                metrics['region_edit'].update(keyframes=sorted(clean), keyframe_seconds=made['seconds'],
+                                              keyframe_peak_gpu_bytes=made['peak_gpu_bytes'])
+                clips.append(region_video.prefill(region_clip['pictures'], region_masks, clean=clean))
+            latents = redo_audio.encode(clips, base_path())
+            region_data, share = region_video.sampler_data(latents[0], region_masks, request['geometry']['width'],
+                                                           request['geometry']['height'],
+                                                           start=latents[1] if len(latents) > 1 else None,
+                                                           start_from=region['start'])
+            metrics['region_edit'].update(frames=region_clip['frames'], source=region_clip['source'],
+                                          redrawn_cells=round(share, 4), encode_seconds=time.perf_counter() - tick)
         if manifest.get('precision') not in ('fp8', 'int8', 'bf16'):
             raise ValueError('The Engine requires an official FP8 or int8 cache')
         options, decoder = request['engine_options'], request['decoder_options']
@@ -448,10 +490,27 @@ def generate(request, resident=None):
                                    **({'continuation_tail': continuation_data} if continuation_data is not None else {})}, artifacts, torch)
                     metrics.update(sampling_provenance=provenance, sampling_source_attempt=request.get('resource_attempt'),
                                    latent_save_seconds=time.perf_counter() - tick, sampling_checkpoint_complete=True)
-                    # The final latents supersede this attempt's retained first pass.
+                    # The final latents supersede this attempt's retained first pass and its saved steps.
                     (artifacts / 'refine-input.pt').unlink(missing_ok=True)
                     (artifacts / 'refine-progress.pt').unlink(missing_ok=True)
                 sample_finalize_phase('offload_release')
+                if artifacts:
+                    # After the receipt that names the final latents is written.
+                    from .step_resume import discard
+                    discard(artifacts)
+            def steps_saved(first_options):
+                # The plain first pass saves each completed step beside the request's other checkpoints, and a
+                # later attempt of this request (in this process's run or one started after it stopped) continues
+                # after the last one. A failed setup only loses that shortcut.
+                if not artifacts or request.get('capacity_trial', False):
+                    return {}
+                try:
+                    from .step_resume import StepState, step_path
+                    from .decode_resume import step_identity
+                    return dict(step_state=StepState(step_path(artifacts), step_identity(request, first_options), engine.steps))
+                except (OSError, KeyError, ValueError, TypeError) as error:
+                    metrics['step_resume_error'] = str(error)
+                    return {}
             try:
                 sampling_plan = request.get('sampling_plan', {})
                 resumed_progress = None
@@ -465,6 +524,7 @@ def generate(request, resident=None):
                     preview = request.get('preview') is True
                     if preview and (request.get('resume_refine') or request.get('resume_first_pass')):
                         raise ValueError('A preview samples its own first pass')
+                    retained_first = None
                     if request.get('resume_refine'):
                         # A retry after a second-pass failure: this request's
                         # retained first pass, latent upscale and crop are
@@ -473,11 +533,29 @@ def generate(request, resident=None):
                         metrics.update(sample_stage='first_pass_load')
                         save(request['metrics'], metrics)
                         tick = time.perf_counter()
-                        latents, audio, first, lifted, reused = load_refine_input(request, torch,
-                            **({'continuation_tail_callback': restore_first} if continuable else {}))
+                        try:
+                            retained_first = load_refine_input(request, torch,
+                                **({'continuation_tail_callback': restore_first} if continuable else {}))
+                        except (OSError, ValueError, TypeError, KeyError, RuntimeError) as error:
+                            if not request['resume_refine'].get('optional'):
+                                raise
+                            metrics['first_pass_not_reused'] = str(error)[:300]
+                            print(json.dumps(dict(event='stopped_first_pass_mismatch')), flush=True)
+                    if retained_first is not None:
+                        latents, audio, first, lifted, reused = retained_first
                         latents, audio = latents.to('cuda'), audio.to('cuda')
                         metrics.update(reused, sampling_passes=[first], latent_upscale=lifted,
                                        first_pass_load_seconds=time.perf_counter() - tick)
+                        if artifacts and request['resume_refine'].get('optional'):
+                            # The stopped run's files were set aside: keep its first pass with this
+                            # attempt too, so a second stop can continue again.
+                            from .decode_resume import keep_refine_input
+                            try:
+                                keep_refine_input(request['resume_refine']['input'], artifacts)
+                                metrics.update(refine_checkpoint_complete=True,
+                                               refine_source_attempt=reused['first_pass_source_attempt'])
+                            except OSError as error:
+                                metrics['refine_checkpoint_error'] = str(error)
                         if request['resume_refine'].get('progress') and sampling_plan.get('refine_schedule'):
                             # The failed attempt had finished some refinement steps: continue after them.
                             from .decode_resume import load_refine_progress
@@ -487,6 +565,7 @@ def generate(request, resident=None):
                             if resumed_progress is None:
                                 metrics['refine_resume'] = dict(steps_reused=0, reason='progress_not_usable')
                         print(json.dumps(dict(event='first_pass_reused', source_attempt=reused['first_pass_source_attempt'],
+                                              **({'source': 'stopped_run'} if request['resume_refine'].get('optional') else {}),
                                               completed_steps=sampling_plan['base_steps'],
                                               total=sampling_plan['total_steps'])), flush=True)
                     else:
@@ -522,6 +601,7 @@ def generate(request, resident=None):
                                 first_context = load(continuation, 'first')
                             latents, audio, first = engine.sample(request['conditioning'], request['seed'],
                                 **({'continuation': first_context} if first_context is not None else {}),
+                                **steps_saved(first_options),
                                 **sampling_plan['first'], allow_smaller_canvas=True,
                                 pass_cache_budget_bytes=pass_budget, gpu_reserve_bytes=request.get('gpu_reserve_bytes', 0),
                                 compute_options=first_options,
@@ -646,6 +726,11 @@ def generate(request, resident=None):
                                                        **({'continuation_first': first_tail} if first_tail is not None else {})}, artifacts, torch)
                                     metrics.update(refine_checkpoint_complete=True, refine_provenance=provenance,
                                                    refine_source_attempt=request.get('resource_attempt'))
+                                    # The whole first pass is kept now, and the receipt says so before its saved
+                                    # steps go: a stop in between finds one or the other.
+                                    save(request['metrics'], metrics)
+                                    from .step_resume import discard
+                                    discard(artifacts)
                                 except (OSError, RuntimeError, ValueError) as error:
                                     metrics['refine_checkpoint_error'] = str(error)
                     if preview:
@@ -735,14 +820,33 @@ def generate(request, resident=None):
                     if continuation is not None:
                         from .continuation import load
                         single_context = load(continuation, 'final')
-                    latents, audio, sampled = engine.sample(request['conditioning'], request['seed'],
+                    single = dict(**steps_saved(None),
                         **({'continuation': single_context} if single_context is not None else {}),
                         frames=canvas.get('frames', 243), width=canvas.get('width', 1344), height=canvas.get('height', 768),
                         final_step_callback=None if decoder_cached else read_decoder_ahead,
                         step_callback=memory_diagnostics.complete, sampling_complete_callback=sampling_complete,
                         gpu_reserve_bytes=request.get('gpu_reserve_bytes', 0),
-                        budget_refresh=refresh_budget if live_budget is not None else None,
-                        **({'video_mask': redo_mask} if redo_mask is not None else {}))
+                        budget_refresh=refresh_budget if live_budget is not None else None)
+                    if region_data is not None:
+                        latents, audio, sampled = engine.sample(request['conditioning'], request['seed'],
+                                                                **dict(single, video_mask=region_data))
+                    elif redo_latents is None:
+                        latents, audio, sampled = engine.sample(request['conditioning'], request['seed'], **single)
+                    else:
+                        from . import redo_audio
+
+                        def redo_pass(index, mask, seed, join):
+                            options, passes = dict(single, video_mask=mask), len(redo_latents)
+                            if passes > 1:
+                                last = index == passes - 1
+                                options.update(progress_offset=index * engine.steps, progress_total=passes * engine.steps,
+                                    final_step_callback=single['final_step_callback'] if last else None,
+                                    # The saved latents are those of the whole sound, once it is complete.
+                                    sampling_complete_callback=join.checkpoint(sampling_complete) if last else None)
+                            return engine.sample(request['conditioning'], seed, **options)
+
+                        latents, audio, sampled = redo_audio.draw(redo_pass, redo_latents, redo_frames, request['seed'])
+                        audio = audio.to('cuda')
             finally:
                 frame_preview.clear()
                 metrics['sampling_memory'] = memory_diagnostics.close()
@@ -758,6 +862,12 @@ def generate(request, resident=None):
             fit_decoder()
             if resident is not None:
                 room_decoder()
+                # A kept transformer is not closed, so the sampling passes' freed locked blocks (the residual
+                # buffer, the readouts) would still sit in the allocator's cache, in the buckets the decoder's
+                # own locked buffers are asked from.
+                from .torch_compat import empty_host_cache
+                torch.cuda.synchronize()
+                empty_host_cache(torch)
             else:
                 engine.close()
             metrics['transformer_released_before_decode'] = released(engine)
@@ -813,10 +923,23 @@ def generate(request, resident=None):
         elif redo_sound is not None:
             from . import redo_audio
             decode_phase('audio_decode')
-            sound = redo_audio.decode_sound(audio, base, request['geometry']['frames'])
+            sound = redo_audio.decode_sound(audio, base, redo_frames)
             decode_phase('mp4_save')
-            seconds = redo_audio.mux(redo_sound['video'], sound, request['output'], request['geometry']['frames'])
+            seconds = redo_audio.mux(redo_sound['video'], sound, request['output'])
             metrics['redo_audio'].update(samples=int(sound.shape[1]), picture_seconds=round(seconds, 3))
+        elif region is not None:
+            from . import region_video
+            drawn = Path(request['output']).with_name(Path(request['output']).stem + '.region-drawn.mp4')
+            try:
+                metrics.update(decode_to_file(latents, audio, str(drawn), base=base, artifacts_dir=artifacts,
+                    model_cache=resident, phase_callback=decode_phase, ram_budget_bytes=request.get('ram_budget_bytes'),
+                    **decoder))
+                decode_phase('region_compose')
+                metrics['region_edit'].update(region_video.compose(drawn, region, region_clip['pictures'], region_masks,
+                                                                   region_clip['frames'], request['output'],
+                                                                   kept=region_kept))
+            finally:
+                drawn.unlink(missing_ok=True)
         else:
             metrics.update(decode_to_file(latents, audio, request['output'], base=base, artifacts_dir=artifacts,
                                        **({'hide_tail_frames': hide_tail_frames} if hide_tail_frames else {}),
@@ -878,7 +1001,11 @@ def generate(request, resident=None):
             metrics['resident_models'] = resident.snapshot()
     except BaseException as error:
         original_error = error
+        from .app_control import annotate
+        annotate(error)
         metrics['error'] = repr(error)
+        if getattr(error, 'report', None) and type(error).__name__ in ('InvalidPixels', 'DecoderFilesDamaged'):
+            metrics['decode_invalid'] = error.report
         from .adaptive import classify_failure
         metrics['failure'] = classify_failure(error)
         from .runtime_libraries import mismatch, diagnose

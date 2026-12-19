@@ -97,32 +97,44 @@ test('late rewrite cannot replace a new draft and releases media after the worke
     }
 });
 
-test('generation checks the selected wire prompt after enhancement in Unicode code points', async () => {
-    const page = pageWith('x'.repeat(2001));
-    page.enhancer.beforeGenerate = async () => { page.prompt.value = '🌄'.repeat(2000); };
-    await run(page);
-    assert.equal(page.calls.length, 1);
-    assert.equal([...page.calls[0].request.prompt].length, 2000);
-
-    const excess = pageWith('🌄'.repeat(2001));
-    await run(excess);
-    assert.equal(excess.calls.length, 0);
-    assert.match(excess.notes.at(-1), /over 2,000/);
+test('the cloud prompt limit counts Unicode code points', async () => {
+    for (const length of [2000, 2001]) {
+        const page = pageWith('🌄'.repeat(length));
+        page.model = {id: 'grok-oauth', cloud: true};
+        page.stateOf = () => ({state: 'ready'});
+        page.cloudAspect = () => '1:1';
+        page.cloudResolution = () => null;
+        await run(page);
+        if (length === 2000) {
+            assert.equal(page.calls.length, 1);
+            assert.equal(page.calls[0].request.prompt, page.prompt.value);
+        } else {
+            assert.equal(page.calls.length, 0);
+            assert.match(page.notes.at(-1), /over 2,000/);
+        }
+    }
 });
 
-test('a valid original replaces an overlong expanded rewrite', async () => {
+test('local generation keeps long enhanced prompts and display history', async () => {
     const page = pageWith('Earlier');
     page.references = [{file: 'A'}];
-    page.enhancer.beforeGenerate = async () => { page.prompt.value = `@Image1 ${'x'.repeat(1990)}`; };
+    page.enhancer.beforeGenerate = async () => { page.prompt.value = `@Image1 ${'x'.repeat(2200)}`; };
+    await run(page);
+    assert.equal(page.calls[0].request.prompt, `<Picture 1> ${'x'.repeat(2200)}`);
+    assert.equal(page.calls[0].request.history_prompt, page.prompt.value);
+});
+
+test('a valid original replaces an empty rewrite', async () => {
+    const page = pageWith('Earlier');
+    page.enhancer.beforeGenerate = async () => { page.prompt.value = ''; };
     page.enhancer.fallbackToOriginal = usable => {
-        assert.equal(usable('A short caption with @Image1'), true);
-        page.prompt.value = 'A short caption with @Image1';
+        assert.equal(usable('Earlier'), true);
+        page.prompt.value = 'Earlier';
         return true;
     };
     await run(page);
-    assert.equal(page.calls[0].request.prompt, 'A short caption with <Picture 1>');
-    assert.equal(page.calls[0].request.history_prompt, 'A short caption with @Image1');
-    assert.equal(page.calls[0].meta.text, page.calls[0].request.history_prompt);
+    assert.equal(page.calls[0].request.prompt, 'Earlier');
+    assert.equal(page.calls[0].meta.text, 'Earlier');
 });
 
 test('a draft changed during enhancement never starts uploading to generate', async () => {

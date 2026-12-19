@@ -8,7 +8,9 @@ import time
 from . import component_licenses, launch_view, portable, processes
 from .comfy_launcher_runtime import Controller, local_url, loopback_url, matches_listener, matches_server, server_info
 from .monitoring import save
+from .log_tail import tail as log_tail
 from .long_paths import io_path, resolved, plain, plain_text
+from .app_entry import page_url
 
 UNREADABLE = 'FreeVideo cannot read its program files'
 
@@ -32,7 +34,7 @@ class PortableController(Controller):
         # Restoring the launcher is read-only. A bundled deployment is not yet
         # a GPU-ready machine; only initialize() may certify local kernels.
         url = (values.get('installation') or {}).get('url') or values.get('url')
-        self.selection = dict(root=plain(portable.inside(self.root, self.bundle['comfy'])),
+        self.selection = dict(root=plain(portable.files_folder(self.root, self.bundle)),
             engine=str(self.root/'engine'), source=str(self.source),
             python=plain(portable.inside(self.root, self.bundle['python'])),
             url=local_url(url or 'http://127.0.0.1:8188'), ready=False, separate=False,
@@ -65,6 +67,12 @@ class PortableController(Controller):
         # The ComfyUI a launch started belongs to that connection's controller.
         controller = self.comfy_controller
         return controller is not None and controller.owns_server()
+
+    def _stop_engine(self):
+        # The server belongs to the connection's controller; that controller is kept for the next start.
+        if self.comfy_controller is not None:
+            self.comfy_controller._stop_engine()
+        super()._stop_engine()
 
     def _inspect(self, values):
         """The session's engine update asks first; nothing is downloaded or installed."""
@@ -127,7 +135,7 @@ class PortableController(Controller):
     def progress(self, row):
         stage = row.get('stage')
         label = {'verify': 'Verify bundled files', 'gpu': 'Test GPU acceleration',
-                 'comfy': 'Start ComfyUI'}.get(stage, 'Prepare FreeVideo')
+                 'comfy': 'Start FreeVideo'}.get(stage, 'Prepare FreeVideo')
         progress = dict(row, label=label)
         done, total = row.get('done', 0), row.get('total')
         fraction = min(1., max(0., done/total)) if total else 0.
@@ -155,12 +163,12 @@ class PortableController(Controller):
                     self._sync_access()
             if not matches_listener(info, url):
                 self.state = dict(self.state, status='restart-required', url=loopback_url(url),
-                    error='The ComfyUI already running does not use this address. After its jobs finish, restart it with this address and connect again.')
+                    error='The FreeVideo already running does not use this address. After its jobs finish, close it and connect again.')
                 return
             self.selection['ready'] = True
             self.ensure_shortcut()
             self.attach_console(info)
-            self.state = dict(self.state, status='open', url=loopback_url(url)+'/?freevideo=launch', selection=dict(self.selection))
+            self.state = dict(self.state, status='open', url=page_url(loopback_url(url)), selection=dict(self.selection))
             if self.selection['lan_access']:
                 self._configure_access(dict(lan_access=True))
             return
@@ -205,7 +213,7 @@ class PortableController(Controller):
                 for line in self.child.stdout:
                     line = launch_view.line_back(line, view)
                     log.write(plain_text(line)); log.flush()
-                    tail = (tail + line)[-12000:]
+                    tail = log_tail(tail + line, 12000)
                     try:
                         row = json.loads(line)
                         if isinstance(row, dict) and row.get('stage'):
@@ -228,7 +236,7 @@ class PortableController(Controller):
                     self.child.stdout.close()
                 self.child = None
         machine = json.loads((io_path(self.root)/'engine/machine.json').read_text(encoding='utf-8'))
-        self.progress(dict(stage='comfy', detail='Open FreeVideo workflow'))
+        self.progress(dict(stage='comfy', detail='Open FreeVideo'))
         opened = portable.connect(self.root, self.bundle, machine, self.progress_keywords,
                                   self.cancelled, url=url, on_controller=self.retain_comfy_controller,
                                   previous=self.comfy_controller, lan_access=self.selection['lan_access'],

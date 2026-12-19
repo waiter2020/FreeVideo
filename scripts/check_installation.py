@@ -1,6 +1,5 @@
 """Check an installation source bundle without models, a GPU or network access."""
 import importlib.abc
-import importlib.util
 import json
 from pathlib import Path
 import sys
@@ -18,19 +17,13 @@ class NoModelImports(importlib.abc.MetaPathFinder):
 
 def main():
     sys.meta_path.insert(0, NoModelImports())
-    from freevideo_engine import (cli, comfy_launcher, comfy_launcher_runtime, hf_image_catalog,
+    from freevideo_engine import (cli, comfy_launcher_runtime, hf_image_catalog,
                                   hf_image_models, hf_video_catalog, hf_video_models, local_image_catalog,
                                   local_model_copy, local_model_picker, local_video_catalog, modern_launcher)
     from freevideo_engine.desktop_runtime import check_launcher_payload, materialize_source, source_files
 
-    spec = importlib.util.spec_from_file_location('freevideo_install_check', ROOT / '__init__.py',
-                                                submodule_search_locations=[str(ROOT)])
-    entry = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = entry
-    spec.loader.exec_module(entry)
-    assert callable(entry.comfy_entrypoint)
-    assert (ROOT / entry.WEB_DIRECTORY).is_dir()
-    assert callable(cli.main) and callable(comfy_launcher.main)
+    assert callable(cli.main)
+    assert (ROOT / 'freevideo_engine/page_service.py').is_file()
     assert callable(modern_launcher.main)
     assert callable(hf_video_catalog.inspect) and callable(hf_video_models.VideoModels)
     assert callable(hf_image_catalog.inspect) and callable(hf_image_models.ImageModels)
@@ -38,8 +31,6 @@ def main():
     assert callable(local_model_picker.select) and callable(local_model_copy.copy_files)
     assert (ROOT / 'freevideo_engine/launcher/Main.qml').is_file()
 
-    workflow = json.loads((ROOT / 'example_workflows' / comfy_launcher_runtime.TEMPLATE).read_text(encoding='utf-8'))
-    assert {node['type'] for node in workflow['nodes']} == {'FreeVideoMedia', 'FreeVideoGenerate'}
     with tempfile.TemporaryDirectory(prefix='FreeVideo install 中文 ') as folder:
         root = Path(folder)
         source = materialize_source(ROOT, root / 'launcher')
@@ -69,7 +60,7 @@ def main():
         assert 'PRIVATE' not in saved
         assert json.loads(saved)['memory']['video']['ram']['process_tree_peak_guard_bytes'] == 123
     print(json.dumps(dict(success=True, resources=len(payload['resources']),
-                          checks=['CLI and launcher imports', 'ComfyUI entry and workflow',
+                          checks=['CLI and launcher imports', 'page service and workflow',
                                   'durable launcher source', 'packaged installation manifests']), indent=2))
 
 

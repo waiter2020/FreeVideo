@@ -9,7 +9,8 @@
 // the page already receives (progressSource), the engine's queue (queueSource) and the list of long videos
 // (chainSource). Finished jobs come from one place, the server's own record behind GET /freevideo/jobs
 // (journalSource): it outlives a reload and a restart, and another device sees the same jobs end.
-// No imports: the store and its sources run under Node for the unit tests.
+// Imports only modules with none of their own: the store and its sources run under Node for the unit tests.
+import { shownPrompt, typedIn } from './shown_prompt.js';
 
 export const LOCAL_KEY = 'freevideo.jobs.local';
 export const IMAGE_KEY = 'freevideo.jobs.image';
@@ -62,13 +63,18 @@ export function createJobStore({now = () => Date.now(), storage = null} = {}) {
         return (b.created_at || 0) - (a.created_at || 0);
     };
     const matches = (row, filter) => !filter || Object.entries(filter).every(([key, value]) => value == null || row[key] === value);
-    function publish(change) {
+    // The changes of a together() in progress; null outside one.
+    let batch = null;
+    function tell(changes, change) {
         snapshot = Object.freeze([...rows.values()].sort(order));
         for (const entry of [...subscribers]) {
             if (!subscribers.has(entry)) continue;
-            if (change && entry.filter && !matches(change.row || {}, entry.filter) && !matches(change.previous || {}, entry.filter)) continue;
+            if (entry.filter && changes.length && !changes.some(one => matches(one.row || {}, entry.filter) || matches(one.previous || {}, entry.filter))) continue;
             try { entry.fn(snapshot.filter(row => matches(row, entry.filter)), change); } catch (error) { console.warn('FreeVideo jobs subscriber:', error); }
         }
+    }
+    function publish(change) {
+        if (batch) batch.push(change); else tell(change ? [change] : [], change);
         for (const fn of [...events.change]) try { fn(change); } catch { /* One listener never stops the others. */ }
     }
     function fire(name, row) { for (const fn of [...events[name]]) try { fn(row); } catch (error) { console.warn(`FreeVideo jobs ${name}:`, error); } }
@@ -174,6 +180,15 @@ export function createJobStore({now = () => Date.now(), storage = null} = {}) {
         localOf: id => local[id] || null,
         async refresh() { await Promise.all([...new Set(sources.values())].map(source => source.refresh?.().catch?.(() => {}))); },
         // For sources only.
+        // Many changes as one: a source that hears of the whole queue at once (thousands may wait) would otherwise sort
+        // the list and hand it out once per row. Inside `fn` each change still reaches the 'change', 'done' and 'failed'
+        // listeners as it happens; the list's subscribers are told once, after, with {type: 'batch', changes}.
+        together(fn) {
+            if (batch) return fn();
+            batch = [];
+            try { return fn(); }
+            finally { const changes = batch; batch = null; if (changes.length) tell(changes, {type: 'batch', changes}); }
+        },
         // A job waiting for FreeVideo to come back (meta.reconnecting): its source stops waiting and ends it.
         stopWaiting(id) { const row = rows.get(id), source = sourceOf(row); return Boolean(source?.stopWaiting?.(id)); },
         upsert, addSource(name, source) { sources.set(name, source); return () => { if (sources.get(name) === source) sources.delete(name); }; },
@@ -189,10 +204,12 @@ const defaultImageProgress = (stage, fraction, withImages, overall) => finite(ov
 const GONE = new Set(['unknown_job', 'closed']);
 // The worker runs one picture and holds one more; a third is refused. That is a state of the worker, not a failed job.
 export const IMAGE_BUSY = new Set(['busy', 'busy_video']);
+// The longest a picture waiting in the engine's queue goes without being asked about.
+const QUEUED_WAIT_MAX = 15000;
 
 export function imageSource(store, {client, storage = null, poll = 500, now = store.now, sleep = ms => new Promise(done => setTimeout(done, ms)),
     progress = defaultImageProgress, objectURL = blob => URL.createObjectURL(blob), revokeURL = url => URL.revokeObjectURL(url),
-    outageLimit = 2, reconnectFor = 120000, lastExit = async () => null, connection = null,
+    outageLimit = 2, reconnectFor = 120000, lastExit = async () => null, ending = async () => null, connection = null,
     newId = () => 'img-' + now().toString(36) + '-' + Math.random().toString(36).slice(2, 8)} = {}) {
     // The resume list holds the worker's job key, the model and the view: no prompt (old entries lose theirs on load).
     const keys = readJSON(storage, IMAGE_KEY), tracking = new Set(), missed = new Map(); // id → the last failed asks, for Stop waiting
@@ -200,7 +217,14 @@ export function imageSource(store, {client, storage = null, poll = 500, now = st
     // and the page says it is waiting, within seconds of FreeVideo going away instead of after the backoff.
     const wakers = new Set();
     const nap = ms => new Promise(done => { const wake = () => { wakers.delete(wake); done(); }; wakers.add(wake); void Promise.resolve(sleep(ms)).then(wake); });
-    connection?.addEventListener?.('reconnecting', () => { for (const wake of [...wakers]) wake(); });
+    const wakeAll = () => { for (const wake of [...wakers]) wake(); };
+    connection?.addEventListener?.('reconnecting', wakeAll);
+    // The queue has no length limit, so a picture is asked about less often the farther back it is: it cannot start
+    // before those ahead of it are made. A stop ends one job and moves the ones behind it up, so all are asked again
+    // soon after, once however many stops come together.
+    const queuedWait = status => status.state === 'waiting' && status.queue_position > 1 ? Math.min(QUEUED_WAIT_MAX, poll * status.queue_position) : poll;
+    let moving = false;
+    const queueMoved = () => { if (moving) return; moving = true; void Promise.resolve(sleep(poll)).then(() => { moving = false; wakeAll(); }); };
     if (Object.values(keys).some(entry => entry && 'prompt' in entry)) { for (const entry of Object.values(keys)) if (entry) delete entry.prompt; writeJSON(storage, IMAGE_KEY, keys); }
     // A page may hand its own client for its jobs; jobs found after a reload use the default. Only a client that says
     // standIn: true (a stand-in engine) keeps its pictures out of the library.
@@ -209,22 +233,33 @@ export function imageSource(store, {client, storage = null, poll = 500, now = st
     const forget = id => { delete keys[id]; save(); };
     // Why FreeVideo went away, as the launcher saw it end (engine_exit.js exitCause): asked once the page can reach it.
     const causeOf = async () => { try { return await lastExit(); } catch { return null; } };
+    // How the job ended by FreeVideo's own record of finished jobs (job_record.image, kept across a restart): 'done',
+    // 'failed', 'cancelled', or null when the record has no end for it. A picture finished just before a restart is
+    // there as done: it is shown, not called interrupted.
+    const endOf = async key => { try { const end = await ending(key); return FINAL.has(end) ? end : null; } catch { return null; } };
 
     async function track(id) {
         if (tracking.has(id)) return; tracking.add(id);
         // misses: the kind of the last failed asks (connection_lost, engine_error, http_502...); lostSince: when the page
         // began to wait for FreeVideo to come back (so an engine_closed can say why).
-        let serial = 0, outages = 0, preview = store.get(id)?.meta?.preview || '', misses = [], lostSince = null;
+        let serial = 0, outages = 0, preview = store.get(id)?.meta?.preview || '', misses = [], lostSince = null, wait = poll;
         try {
             for (;;) {
                 const entry = keys[id], row = store.get(id);
                 if (!entry || !row || FINAL.has(row.status)) return;
-                if (!outages) await nap(poll);   // during an outage the backoff below is the wait
+                if (!outages) await nap(wait);   // during an outage the backoff below is the wait
                 let status;
                 try { status = await clientOf(id).status(entry.job, entry.model); outages = 0; }
                 catch (error) {
                     if (GONE.has(error?.code)) {
-                        // FreeVideo came back without this job: it was restarted. Why it stopped is the launcher's to say.
+                        // FreeVideo came back without this job. Finished or stopped before the restart: as recorded (a
+                        // finished picture has no file in the record; the page reads it from the works).
+                        const end = await endOf(entry.job);
+                        if (end === 'done' || end === 'cancelled') {
+                            store.upsert({id, status: end, percent: end === 'done' ? 1 : row.percent, meta: {reconnecting: null, ...(end === 'done' ? {recorded: true} : {})}});
+                            forget(id); return;
+                        }
+                        // Cut off by the restart. Why it stopped is the launcher's to say.
                         const cause = await causeOf();
                         store.upsert({id, status: 'interrupted', failure: {code: 'engine_restarted', ...(cause ? {cause} : {}),
                             ...(misses.length ? {misses} : {})}, meta: {reconnecting: null}});
@@ -241,7 +276,7 @@ export function imageSource(store, {client, storage = null, poll = 500, now = st
                         forget(id); return;
                     }
                     // Asked again soon enough that FreeVideo coming back is seen within a few seconds.
-                    await nap(Math.min(4000, poll * 2 ** Math.min(outages, 3))); continue;
+                    await nap(Math.min(4000, poll * 2 ** Math.min(outages, 3))); wait = poll; continue;
                 }
                 if (lostSince !== null) { lostSince = null; store.upsert({id, meta: {reconnecting: null}}); }
                 misses = []; missed.delete(id);
@@ -261,12 +296,17 @@ export function imageSource(store, {client, storage = null, poll = 500, now = st
                     ...(Number.isInteger(status.width) && Number.isInteger(status.height) ? {width: status.width, height: status.height} : {})};
                 // The size the engine fell back to (too little memory), and what a queued picture waits for (image | video).
                 if (status.fitted) patch.meta.fitted = status.fitted;
+                if (status.prompt_cut) patch.meta.prompt_cut = status.prompt_cut;
                 if (state === 'queued' && status.waiting) patch.meta.waiting = status.waiting;
+                // The service stopped the rest of a batch whose first pictures failed for one reason (it says which, on each).
+                if (status.halted) patch.meta.halted = status.halted;
                 if (state === 'failed') patch.failure = {code: status.error || 'generation_failed', report_id: status.report_id || null, stage: status.stage,
                     ...(status.error ? {} : {step: 'status'}),
                     fitted: status.fitted || null, memory: status.memory, need: status.need || null, other_usage: status.other_usage, message_zh: status.message_zh};
                 store.upsert(patch);
                 if (FINAL.has(state)) { forget(id); clients.delete(id); return; }
+                // A stopped job is asked again at once, even if this answer left before the stop was taken.
+                wait = store.get(id)?.status === 'cancelling' ? poll : queuedWait(status);
             }
         } finally { tracking.delete(id); }
     }
@@ -294,7 +334,9 @@ export function imageSource(store, {client, storage = null, poll = 500, now = st
             try { reply = await mine.generate(request); }
             catch (error) { throw refuse(error?.code || 'generation_failed', stepped(error, error?.code)); }
             if (!reply?.job) throw refuse(reply?.error || 'generation_failed', stepped(reply, reply?.error));
-            keys[id] = {job: reply.job, model, withImages: Boolean(meta.withImages), created_at: store.get(id)?.created_at || now(), view};
+            // The batch it is one of (a short random word) is kept too, so a reload does not take the batch apart.
+            keys[id] = {job: reply.job, model, withImages: Boolean(meta.withImages), created_at: store.get(id)?.created_at || now(), view,
+                ...(meta.batch ? {batch: meta.batch} : {})};
             save();
             // Stopped while the request was on its way: the engine gets the cancel now that the job has a key.
             if (store.get(id)?.status === 'cancelling') { await source.cancel(store.get(id)).catch(() => {}); }
@@ -314,6 +356,7 @@ export function imageSource(store, {client, storage = null, poll = 500, now = st
             const entry = keys[row.id];
             if (!entry) return; // Not sent yet: submit sends the cancel once it has the key.
             await clientOf(row.id).cancel(entry.job);
+            queueMoved();
             void track(row.id);
         },
         // After a reload: every job this browser started and has not seen end is asked about again.
@@ -321,7 +364,7 @@ export function imageSource(store, {client, storage = null, poll = 500, now = st
             for (const [id, entry] of Object.entries(keys)) {
                 if (!entry?.job) { forget(id); continue; }
                 if (!store.get(id)) store.upsert({id, kind: 'image', source: 'image', status: 'running', prompt: '', model: entry.model,
-                    created_at: entry.created_at, started_at: entry.created_at, view: entry.view || 'image'}, {revive: true});
+                    created_at: entry.created_at, started_at: entry.created_at, view: entry.view || 'image', ...(entry.batch ? {meta: {batch: entry.batch}} : {})}, {revive: true});
                 void track(id);
             }
         },
@@ -413,8 +456,14 @@ export function queueSource(store, {fetchJson, clientId = () => null, interval =
     const generateOf = row => Object.entries(row?.[2] || {}).find(([, node]) => node?.class_type === 'FreeVideoGenerate');
     // A long video's parts are the chain's own (chainSource lists the chain once): they are left out here.
     const ours = row => Boolean(generateOf(row)) && !row?.[3]?.freevideo_chain && (!clientId() || row?.[3]?.client_id === clientId());
+    // A rewrite that kept no sentence reads as the box does, unless the box would show <Subject N> for its people.
+    const asBox = sent => {
+        if (/<Subject \d+>/.test(sent)) return null;
+        try { const shown = display(sent); return shown && shown !== sent ? shown : null; } catch { return null; }
+    };
     const text = row => {
-        const sent = String(generateOf(row)?.[1]?.inputs?.text ?? '');
+        const [node, generate] = generateOf(row) ?? [];
+        const sent = shownPrompt(String(generate?.inputs?.text ?? ''), typedIn(row?.[3]?.extra_pnginfo?.workflow, node), asBox);
         let shown = sent; try { shown = display(sent) ?? sent; } catch { /* the text as sent */ }
         return String(shown).replace(/\s+/g, ' ').trim();
     };

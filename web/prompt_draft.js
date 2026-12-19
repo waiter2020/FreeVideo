@@ -34,7 +34,7 @@ function cleanLoras(value) {
 }
 // Only what places a picture is kept: its file, its role and the settings of that row. A character card is named by its
 // id alone; the card's name and description are read again from the library when the draft is restored.
-const ASSET_KEYS = ['file', 'role', 'enabled', 'seconds', 'use', 'range', 'sound', 'depth', 'lines'];
+const ASSET_KEYS = ['file', 'role', 'enabled', 'seconds', 'use', 'range', 'sound', 'depth', 'lines', 'start'];
 // Rows that stand for a replace-person source (they carry a slot) belong to that panel, not to the list.
 // `whole` keeps the card label of a row as it is (a restored row, going into the graph).
 function cleanAssets(value, whole = false) {
@@ -62,7 +62,7 @@ function savedSource(workflow, node, name) {
 const isList = value => typeof value === 'string' && value.trim() !== '' && value.trim() !== '[]';
 
 const clone = value => JSON.parse(JSON.stringify(value));
-const equal = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+const equal = (a, b) => a === b || (typeof a !== 'string' && JSON.stringify(a) === JSON.stringify(b));
 const watched = new WeakMap(), dirty = new Set();
 const historyObservers = new WeakSet(), restoringHistory = new WeakSet();
 let timer = null, pending = null, inFlight = null, sending = null;
@@ -240,9 +240,18 @@ function mergePatches(base, patch) {
     return {...base, ...patch,
         widgets: {...base?.widgets, ...patch?.widgets}, properties: {...base?.properties, ...patch?.properties}};
 }
+// The outbox copy is written a moment after a key, not on every key: it holds the whole pending draft, so writing it each
+// time cost time in proportion to the prompt's length. It is written before the draft is sent, when the page is hidden
+// or closed, and at the latest RETAIN_DELAY ms after an edit (less than the wait before the draft is saved).
+const RETAIN_DELAY = 200;
+let retainTimer = null;
+function retainSoon() { if (retainTimer === null) retainTimer = setTimeout(retainNow, RETAIN_DELAY); }
+function retainNow() { clearTimeout(retainTimer); retainTimer = null; retain(); }
+globalThis.addEventListener?.('pagehide', retainNow);
+globalThis.document?.addEventListener?.('visibilitychange', () => { if (document.visibilityState === 'hidden') retainNow(); });
 function addPatch(patch) {
     pending = mergePatches(pending, patch);
-    retain();
+    retainSoon();
 }
 function collect(node, notify = true) {
     dirty.delete(node);
@@ -323,6 +332,7 @@ export async function savePromptDraft(api, keepalive = false) {
         return pending ? savePromptDraft(api, keepalive) : true;
     }
     if (!pending) return false;
+    retainNow();
     const patch = pending; pending = null; sending = patch;
     const write = async () => {
         try {
@@ -333,10 +343,11 @@ export async function savePromptDraft(api, keepalive = false) {
             const saved = await api.fetchApi(FILE + '?overwrite=true', {method: 'POST',
                 headers: {'Content-Type': 'application/json'}, body: JSON.stringify(combine(current, patch)), keepalive});
             if (!saved.ok) throw new Error('draft_write');
-            sending = null; retain(); setTrouble('save', false); return true;
+            sending = null; retainNow(); setTrouble('save', false); return true;
         } catch {
             const newer = pending; pending = patch; sending = null;
-            if (newer) addPatch(newer); else retain();
+            if (newer) addPatch(newer);
+            retainNow();
             setTrouble('save', true);
             return false;
         }

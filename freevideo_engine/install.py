@@ -7,6 +7,7 @@ import subprocess
 import sys
 import time
 from . import execution_paths
+from .log_tail import tail as log_tail
 from .environments import uv_build_environment
 from .long_paths import io_path
 from .paths import data_root, vdn_root
@@ -49,7 +50,7 @@ def install(root=None, *, packages=False):
             result = run(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             print(result.stdout, flush=True)
             if result.returncode:
-                raise RuntimeError(result.stdout[-2500:])
+                raise RuntimeError(log_tail(result.stdout, 2500))
         network.package_command(network.installed_plan(), 'pypi', install_packages)
         # src is imported from this pinned checkout by paths.add_vdn(). Its
         # training-package metadata unconditionally requires FA4, whereas the
@@ -79,6 +80,11 @@ def pth_spellable(path, *, windows=None, encoding=None):
     return True
 
 
+# The launcher's folder-denied card reads the first line, and shows the folder named on the second.
+FOLDER_DENIED = 'FreeVideo could not move a folder in the installation'
+FOLDER_DENIED_PATH = 'INSTALL_FOLDER_PATH'
+
+
 def prepare_diffusers(root, dependencies):
     """Build the official two-patch tree atomically; never reset a user checkout."""
     spec = dependencies['diffusers']
@@ -95,7 +101,17 @@ def prepare_diffusers(root, dependencies):
             # A folder Git cannot read (its .git removed by a cleaner or a sync
             # tool, objects lost) can never pass the check below, so every retry
             # would fail the same way. Keep it beside the new one and build again.
-            network.relocate(target, root / ('engine-diffusers-unreadable-' + str(time.time_ns())))
+            # Rename only: both names are in the same folder, so where Windows refuses the rename a copy cannot
+            # work either, and its error would be about reading the folder, not about moving it.
+            # A virus scanner or the search indexer holds files for a moment: try three times within two seconds.
+            for wait in (0.5, 1.5, None):
+                try:
+                    io_path(target).rename(io_path(root / ('engine-diffusers-unreadable-' + str(time.time_ns()))))
+                    break
+                except OSError as refused:
+                    if wait is None:
+                        raise RuntimeError('%s\n%s: %s\n%s' % (FOLDER_DENIED, FOLDER_DENIED_PATH, target, refused)) from refused
+                    time.sleep(wait)
     if state is None:
         # Where the folder is too deep for Git to work in, build in a short real one.
         scratch = network.git_scratch_folder() if network.git_folder_too_deep(root / 'engine-diffusers-0') else None

@@ -8,7 +8,6 @@ import logging
 from pathlib import Path
 import platform
 import re
-import sys
 import threading
 import time
 
@@ -53,12 +52,19 @@ def _machine_context():
     machine['hardware'] = observed
     # Receipt read only: tells the page the first run still compiles.
     machine['compile_owed'] = compile_owed(root)
+    try:
+        # Read only as well: whether the first Fast request still prepares the adapter (fast_mode.setup_owed).
+        from .fast_tier import MODES, setup_owed
+        machine['fast_setup_by_mode'] = {mode: setup_owed(machine.get('cache'), mode) for mode in MODES}
+        machine['fast_setup_owed'] = machine['fast_setup_by_mode']['fast2']
+    except Exception:
+        logging.debug('[FreeVideo] The Fast level preparation could not be read for the capability grid.', exc_info=True)
     if machine.get('device_backend') != 'mps' and not str(machine.get('prepared_format', 'int8')).startswith('int8'):
         # An FP8 installation: whether the launcher offers the int8 model, and its download (the Fast level needs it).
         try:
             from .model_upgrade import offer
             offered = offer(root)
-            machine['model_switch'] = {k: offered.get(k) for k in ('status', 'purpose', 'download_bytes')}
+            machine['model_switch'] = {k: offered.get(k) for k in ('status', 'purpose', 'download_bytes', 'fast_bytes') if k != 'fast_bytes' or offered.get(k)}
         except Exception:
             logging.debug('[FreeVideo] The model switch could not be read for the capability grid.', exc_info=True)
     return machine
@@ -281,6 +287,32 @@ class CapabilityCache:
             return self.entries[key]
 
 
+# What the creation page sends when Generate went on without the longest single run; nothing else is kept.
+ASSUMED_INPUTS = (('width', 1, 16384), ('height', 1, 16384), ('requested_seconds', 0, 86400),
+                  ('waited_seconds', 0, 600), ('jobs', 1, 1000))
+
+
+def _assumed_row(value):
+    from .chain_plan import single_seconds
+    row = {}
+    for name, least, most in ASSUMED_INPUTS:
+        number = value[name]
+        if type(number) not in (int, float) or not least <= number <= most:
+            raise ValueError(name)
+        row[name] = number
+    return dict(row, at=round(time.time()), timed_out=True, assumed_single_seconds=single_seconds(None))
+
+
+def _keep_assumed(row):
+    """The same record as the Agent's, which the diagnostic report reads; it never fails a request."""
+    try:
+        from .agent.length import record_assumed
+        from .comfy_bridge import installation_root
+        record_assumed(installation_root(), row)
+    except Exception:
+        pass
+
+
 def _query(query):
     aspect = query.get('aspect', '16:9')
     size = None
@@ -315,8 +347,11 @@ def _usage_query(query):
         raise ValueError('Unsupported generation kind.')
     if kind == 'image':
         width, height = int(query.get('width', 1024)), int(query.get('height', 1024))
-        if not 256 <= width <= 2048 or not 256 <= height <= 2048:
-            raise ValueError('Use image dimensions from 256 to 2048.')
+        if width < 256 or height < 256:
+            raise ValueError('Use image dimensions of at least 256.')
+        # The estimate is for what would be made: a size past Qwen-Image's area is made smaller.
+        from .image_gen.image_model import QWEN, within_most
+        width, height = within_most(QWEN, width, height)
         count = int(query.get('image_references', '0'))
         if not 0 <= count <= 4:
             raise ValueError('Use at most four image references.')
@@ -369,16 +404,29 @@ def _other_usage(params, failure=False):
 UPSCALE_CONTEXT_SECONDS = 15.
 _upscale_contexts = {}
 _upscale_context_lock = threading.Lock()
+# One reading per output folder at a time: the menus of a page ask together, and the rest wait for that one answer
+# rather than each reading the same records again.
+_upscale_readings = {}
 
 
 def _upscale_context(output_directory, clock=None):
-    from .capabilities import _calibration, _forecast_hardware, _machine
     clock = clock or time.monotonic
     key = str(output_directory)
     with _upscale_context_lock:
         kept = _upscale_contexts.get(key)
         if kept and clock() - kept[0] < UPSCALE_CONTEXT_SECONDS:
             return kept[1]
+        reading = _upscale_readings.setdefault(key, threading.Lock())
+    with reading:
+        with _upscale_context_lock:
+            kept = _upscale_contexts.get(key)
+            if kept and clock() - kept[0] < UPSCALE_CONTEXT_SECONDS:
+                return kept[1]
+        return _read_upscale_context(output_directory, key, clock)
+
+
+def _read_upscale_context(output_directory, key, clock):
+    from .capabilities import _calibration, _forecast_hardware, _machine
     context, records = _context(output_directory)
     machine = _machine(context)
     value = None
@@ -394,13 +442,16 @@ def _upscale_context(output_directory, clock=None):
     with _upscale_context_lock:
         _upscale_contexts[key] = (clock(), value)
         while len(_upscale_contexts) > 8:
-            _upscale_contexts.pop(next(iter(_upscale_contexts)))
+            oldest = next(iter(_upscale_contexts))
+            _upscale_contexts.pop(oldest)
+            _upscale_readings.pop(oldest, None)
     return value
 
 
-def upscale_estimates(output_directory, width, height, frames):
+def upscale_estimates(output_directory, width, height, frames, detailed_frames=None):
     """The upscale menu's times for a finished width x height video of `frames` frames (upscale_estimate): seconds or
-    None for each row (fast, detailed, 4k), and the sizes they make. Nothing here starts a GPU process."""
+    None for each row (fast, detailed, 4k), and the sizes they make. `detailed_frames`: the detailed step's length on its
+    24 fps clock, for a source at another rate. Nothing here starts a GPU process."""
     from . import frame_upscale, upscale_estimate, work_upscale
     from .comfy_bridge import installation_root
     sizes = {'fast': frame_upscale.fast_size(width, height), 'detailed': work_upscale.size(width, height),
@@ -410,7 +461,7 @@ def upscale_estimates(output_directory, width, height, frames):
         return dict(seconds={kind: None for kind in sizes}, sizes=sizes)
     hardware, ratio = found
     seconds = upscale_estimate.estimates(hardware, installation_root(), (width, height), frames, sizes=sizes,
-                                         generation_ratio=ratio)
+                                         generation_ratio=ratio, detailed_frames=detailed_frames)
     return dict(seconds=seconds, sizes=sizes)
 
 
@@ -441,9 +492,9 @@ def _upscale_query(query):
 
 def register():
     from aiohttp import web
-    import folder_paths
-    from server import PromptServer
-    server = PromptServer.instance
+    from . import host
+    folder_paths = host.folders()
+    server = host.server()
     if server is None or getattr(server, '_freevideo_capabilities', False):
         return
     mac = _apple_silicon()
@@ -465,14 +516,25 @@ def register():
     async def upscale_estimate(request):
         try:
             width, height, frames = _upscale_query(request.query)
+            detailed = request.query.get('detailed_frames')
+            detailed = None if detailed is None else _upscale_query(dict(request.query, frames=detailed))[2]
         except (ValueError, TypeError, OverflowError) as error:
             raise web.HTTPBadRequest(text=str(error)) from error
         try:
-            result = await asyncio.to_thread(upscale_estimates, folder_paths.get_output_directory(), width, height, frames)
+            result = await asyncio.to_thread(upscale_estimates, folder_paths.get_output_directory(), width, height, frames, detailed)
         except Exception:
             logging.debug('[FreeVideo] Upscale times could not be estimated.', exc_info=True)
             result = dict(seconds=dict(fast=None, detailed=None, **{'4k': None}), sizes=None)
         return web.json_response(result, headers={'Cache-Control': 'no-store'})
+
+    @server.routes.post('/freevideo/capabilities/assumed')
+    async def assumed(request):
+        try:
+            row = _assumed_row(await request.json())
+        except (ValueError, TypeError, KeyError, OverflowError, RecursionError) as error:
+            raise web.HTTPBadRequest(text='Expected numbers.') from error
+        await asyncio.to_thread(_keep_assumed, row)
+        return web.json_response(dict(status='ok'))
 
     @server.routes.get('/freevideo/capabilities')
     async def capabilities(request):
@@ -494,8 +556,8 @@ def register():
 def changed():
     """Notify only an already registered route, without affecting generation."""
     try:
-        module = sys.modules.get('server')
-        server = module.PromptServer.instance if module is not None else None
+        from . import host
+        server = host.server(load=False)
         cache = getattr(server, '_freevideo_capabilities', None)
         if isinstance(cache, CapabilityCache):
             cache.changed()

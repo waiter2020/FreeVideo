@@ -96,6 +96,32 @@ class VideoModelTests(unittest.TestCase):
         with self.assertRaisesRegex(spec.SpecError, 'as one clip'):
             plan(self.port, dict(request, seconds=11))
 
+    def test_engine_executor_preserves_model_identity_and_rejects_incompatible_sampling(self):
+        from freevideo_engine.tasks.engine_chain import graph_inputs
+        from freevideo_engine.tasks.engine_executor import EngineExecutor
+
+        request = dict(prompt='A tree', seconds=10, model_selection=dict(mode='explicit', id='fast4'))
+        normalized = spec.normalize(request, port=self.port)
+        graph, _ = EngineExecutor(None, None).request(normalized, '1', 'A tree', [])
+        inputs = graph_inputs(graph, '1', None)
+        self.assertEqual(inputs['native_h3_preset'], '')
+        self.assertEqual(inputs['video_model_revision'], self.pi['revision'])
+        self.assertEqual(inputs['video_package'], self.pi['package_id'])
+        self.assertEqual(inputs['fast_mode'], 'fast4')
+        for extra in (dict(block_seconds=5), dict(sampling=dict(step_cache='fbcache')), dict(quality='fast')):
+            with self.subTest(extra=extra), self.assertRaises(spec.SpecError):
+                spec.normalize(dict(request, **extra), port=self.port)
+
+    def test_fast_level_with_model_selection_resolves_a_two_step_package(self):
+        fast = dict(self.pi, fast_mode='fast2', id='fast2')
+        self.catalog.return_value.append(fast)
+        request = dict(prompt='A tree', quality='fast', model_selection=dict(mode='auto'))
+        normalized = spec.normalize(request, port=self.port)
+        self.assertEqual(normalized['resolved_model']['id'], fast['id'])
+        self.assertEqual(normalized['base_steps'], 2)
+        with self.assertRaises(spec.SpecError):
+            spec.normalize(dict(request, model_selection=dict(mode='explicit', id='vdn')), port=self.port)
+
     def test_accepted_model_is_saved_and_replay_does_not_resolve_again(self):
         jobs = Jobs(self.port, self.root / 'receipts')
         self.addCleanup(jobs.close)

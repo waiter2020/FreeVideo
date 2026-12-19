@@ -8,7 +8,7 @@ from types import SimpleNamespace
 from unittest import TestCase, main
 from unittest.mock import patch
 
-from freevideo_engine import (comfy_assets, fast_tier, hf_video_models, local_comfy_h3_catalog,
+from freevideo_engine import (comfy_assets, fast_tier, hf_video_models, host, local_comfy_h3_catalog,
                               model_components, model_components_generation as generation, swap_lora)
 from freevideo_engine.hf_model_jobs import HubModelJobs
 from freevideo_engine.storage import fingerprint
@@ -63,6 +63,9 @@ class GenerationComponentTests(TestCase):
             filename = swap_lora.catalog()['name']
             selected = publish(root, generation.SWAP_LORA, {filename: b'new adapter'})
             with patch('freevideo_engine.comfy_bridge.installation_root', return_value=root):
+                folders = host.Folders(root / 'files')
+                self.assertEqual(folders.get_filename_list('loras'), [filename])
+                self.assertEqual(Path(folders.get_full_path_or_raise('loras', filename)), selected / filename)
                 rows = comfy_assets.resolve_loras(json.dumps([{'name': filename}]), [], None)
             self.assertEqual(Path(rows[0]['path']), selected / filename)
 
@@ -130,7 +133,11 @@ class GenerationComponentTests(TestCase):
             profile = root / 'owned-profile'
             (artifact / 'video.json').write_text(json.dumps({'cache': str(profile / 'cache')}), encoding='utf-8')
             folders = SimpleNamespace(get_output_directory=lambda: str(root))
-            with patch.dict(sys.modules, {'folder_paths': folders}):
+            with patch.object(host, 'own', return_value=False), patch.dict(sys.modules, {'folder_paths': folders}):
+                self.assertTrue(hf_video_models._retained_profile('test', profile))
+                self.assertFalse(hf_video_models._retained_profile('test', root / 'other-profile'))
+            with (patch.object(host, 'own', return_value=True), patch.object(host, 'folders', return_value=folders),
+                  patch.dict(sys.modules, {'folder_paths': None})):
                 self.assertTrue(hf_video_models._retained_profile('test', profile))
                 self.assertFalse(hf_video_models._retained_profile('test', root / 'other-profile'))
 

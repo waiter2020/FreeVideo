@@ -16,6 +16,7 @@ import threading
 import uuid
 
 from . import windows_names
+from .log_tail import tail as log_tail
 from .long_paths import io_path, resolved, plain, plain_text, plain_errors
 from .comfy_bridge import installation, installation_root, source_root
 from .environments import ENVIRONMENTS
@@ -150,14 +151,14 @@ class Events:
         return rows
 
 
-def owned_comfy(root, host):
-    """./setup.sh puts the ComfyUI it installs in <engine>/ComfyUI; that one is the engine's own."""
-    from .comfy_source import RECEIPT, specification
-    root, host = io_path(root), io_path(host)
-    try:
-        return host == root / 'ComfyUI' and json.loads((host / RECEIPT).read_text(encoding='utf-8')) == specification()
-    except (OSError, ValueError):
-        return False
+def own_files(root, files):
+    """./setup.sh keeps works, uploads and settings in <engine>/FreeVideo-files (in <engine>/ComfyUI when that version
+    installed a ComfyUI): that folder is the engine's own."""
+    from .installed_files import FOLDER
+    root, files = io_path(root), io_path(files)
+    if files == root / FOLDER:
+        return True
+    return files == root / 'ComfyUI' and (files / '.freevideo-comfy-source.json').is_file()
 
 
 class Setup:
@@ -197,7 +198,7 @@ class Setup:
                     from .hf_image_models import ImageModels as Manager
                     options = {'comfy_h3_smoke': self.comfy_h3_smoke}
                 models = Manager(root, source=self.source, queue_busy=queue_busy,
-                                 release_idle=release_idle, about_to_switch=self._release_comfy_models, **options)
+                                 release_idle=release_idle, **options)
                 self._hub_models[kind] = models
             return models
 
@@ -327,7 +328,7 @@ class Setup:
         with self._hub_models_guard:
             if self._component_jobs is None or self._component_jobs.root != root:
                 self._component_jobs = ComponentJobs(root, machine, source=self.source, queue_busy=queue_busy,
-                                                     release_idle=release_idle, about_to_switch=self._release_comfy_models,
+                                                     release_idle=release_idle,
                                                      retained=lambda identity: retained_use(self.folder_paths.get_output_directory(), identity))
             elif self._component_jobs.thread is None or not self._component_jobs.thread.is_alive():
                 self._component_jobs.machine = machine
@@ -451,9 +452,9 @@ class Setup:
 
     def discovery(self, download_root=None):
         root = Path(self.selection['root']) if self.runner.busy and self.selection else installation_root(self.source)
-        ready, detail = False, ''
+        ready, detail, machine = False, '', None
         try:
-            installation(self.source)
+            machine = installation(self.source)[1]
             ready = True
         except (OSError, ValueError) as error:
             detail = str(error)
@@ -464,7 +465,49 @@ class Setup:
                     environment='Managed FreeVideo environment; ComfyUI packages are kept',
                     restart_required=False, downloads=self.downloads(download_root or root),
                     resources=self.resource_settings(), resources_damaged=self.resources_damaged(),
-                    sampling_cache_bytes=total_bytes())
+                    sampling_cache_bytes=total_bytes(), video_model=self.video_model(machine))
+
+    @staticmethod
+    def video_model(machine):
+        """The installed video model: its name and what it takes on disk — its base and checkpoint files, the text
+        encoder it reads and the prepared cache generation runs from (each file once); None when there is none (an
+        image-only installation) or the base and checkpoint cannot be read."""
+        if not isinstance(machine, dict) or machine.get('video_model') is False:
+            return None
+        seen, total = set(), 0
+
+        def count(path):
+            nonlocal total
+            for item in ([path] if path.is_file() else path.rglob('*')):
+                if item.is_file():
+                    st = item.stat()
+                    if (st.st_dev, st.st_ino) not in seen:
+                        seen.add((st.st_dev, st.st_ino))
+                        total += st.st_size
+        try:
+            for key in ('base', 'checkpoint'):
+                count(io_path(Path(machine[key])))
+            if total <= 0:
+                return None
+            name = Path(machine['checkpoint']).name
+        except (KeyError, OSError, TypeError, ValueError):
+            return None
+        # The encoder file and the prepared cache: counted when they can be read; the size above stands otherwise.
+        extras = []
+        if isinstance(machine.get('encoder'), str) and isinstance(machine.get('encoder_model_root'), str):
+            # Where the engine reads it (encoder_prewarm's path, text_encoders/<encoder>), not a search for the name.
+            from .encoder_prewarm import startup_files
+            extras.append(lambda: [io_path(path) for path in startup_files(machine, None)])
+        if isinstance(machine.get('cache'), str):
+            extras.append(lambda: [io_path(Path(machine['cache']))])
+        for paths in extras:
+            try:
+                for path in paths():
+                    if path.exists():
+                        count(path)
+            except (OSError, TypeError, ValueError):
+                pass
+        return dict(bytes=total, name=name)
 
 
     @plain_errors
@@ -562,8 +605,8 @@ class Setup:
         windows_names.check(value)
         root = resolved(Path(value).expanduser())
         host = resolved(self.folder_paths.base_path)
-        if root == Path(root.anchor) or root == host or (root in host.parents and not owned_comfy(root, host)):
-            raise ValueError('Use a dedicated FreeVideo folder, not the ComfyUI root or its parent')
+        if root == Path(root.anchor) or root == host or (root in host.parents and not own_files(root, host)):
+            raise ValueError('Use a dedicated FreeVideo folder, not the folder of your works or its parent')
         prefix = resolved(sys.prefix)
         # Refuse to pip into the interpreter that is running, and nothing more.
         # The earlier test asked whether the live interpreter lived anywhere
@@ -576,11 +619,10 @@ class Setup:
         engine_envs = {(root / 'envs' / name).resolve() for name in ENVIRONMENTS}
         if root == prefix or prefix in root.parents or prefix in engine_envs:
             raise ValueError('FreeVideo cannot install packages into the environment it is '
-                             'running in. Launch ComfyUI from its own environment, or run '
-                             'setup from the FreeVideo launcher instead of this panel.')
+                             'running in. Run setup from the FreeVideo launcher instead of this panel.')
         selected = os.environ.get('FREEVIDEO_HOME')
         if selected and resolved(installation_root(self.source)) != root:
-            raise ValueError('FREEVIDEO_HOME selects another installation. Change it before starting ComfyUI.')
+            raise ValueError('FREEVIDEO_HOME selects another installation. Change it before starting FreeVideo.')
         return Path(plain(root))
 
     @plain_errors
@@ -610,15 +652,6 @@ class Setup:
         # A download that cannot resume (for example a Xet partial) starts again
         # instead of pausing every retry; the old partial is set aside.
         arguments = ['setup', '--reuse-models-manifest', str(manifest), '--allow-model-restart']
-        frontend = value.get('frontend')
-        if frontend:
-            arguments += ['--frontend-root', plain(resolved(Path(frontend['root']).expanduser()))]
-            if frontend.get('separate'):
-                arguments.append('--frontend-separate')
-            if frontend.get('download'):
-                arguments.append('--frontend-download')
-            if frontend.get('repair_python'):
-                arguments += ['--frontend-repair-python', frontend['repair_python']]
         if isinstance(value.get('sampling_caches'), bool):
             arguments.append('--sampling-caches' if value['sampling_caches'] else '--no-sampling-caches')
         if value.get('prepared_format') in ('int8', 'fp8'):
@@ -627,8 +660,10 @@ class Setup:
             arguments.append('--copy-existing-models')
         if value.get('download_list'):
             arguments.append('--download-list')
-        if value.get('only') == 'image':
-            arguments += ['--only', 'image']
+        if value.get('only') in ('image', 'engine'):
+            arguments += ['--only', value['only']]
+            if value['only'] == 'image' and value.get('image_choice') in ('h3', 'qwen'):
+                arguments += ['--image-choice', value['image_choice']]
         self.selection = dict(root=str(root), arguments=arguments)
         self.plan = None
         self.state = dict(status='running', action='plan', libraries=libraries)
@@ -722,13 +757,11 @@ class Setup:
         return self.status()
 
     def _release_workers(self):
-        """Stop the idle prewarm, close the resident worker and unload ComfyUI's models, best effort and in this
-        order (the workers exit first, so emptying the cache afterwards returns what they held). Returns what was
-        released, and the type of any error."""
+        """Stop the idle prewarm and close the resident worker, best effort. Returns what was released, and the
+        type of any error."""
         released = []
         for name, release in (('idle_prewarm', self._stop_idle_prewarm),
-                              ('resident_worker', self._close_resident_worker),
-                              ('comfy_models', self._release_comfy_models)):
+                              ('resident_worker', self._close_resident_worker)):
             try:
                 release()
                 released.append(name)
@@ -746,13 +779,6 @@ class Setup:
         from .resident_process import OWNER
         OWNER.close()
 
-    def _release_comfy_models(self):
-        # Not keep_engine_cache(): that exists so a generation handoff keeps
-        # the resident worker alive, and this one has already closed it.
-        from comfy import model_management as memory
-        memory.unload_all_models()
-        memory.soft_empty_cache()
-
     @plain_errors
     def status(self):
         for kind, value in self.events.drain():
@@ -761,7 +787,7 @@ class Setup:
             elif kind == 'progress':
                 self.state['progress'] = value
             elif kind == 'log':
-                self.state['tail'] = (self.state.get('tail', '') + value)[-8192:]
+                self.state['tail'] = log_tail(self.state.get('tail', '') + value, 8192)
             elif kind == 'done':
                 self.state.update({key: value[key] for key in ('status', 'action', 'error', 'wall_seconds', 'log')})
                 if value['status'] == 'failed' and not value.get('error'):
@@ -798,11 +824,13 @@ class Setup:
 
 def register():
     from aiohttp import web
-    import folder_paths
-    from server import PromptServer
+    from . import host
+    folder_paths = host.folders()
+    from .steward import STEWARD
+    from .tasks.activity import ACTIVITY
     from .agent import access
     from .agent.jobs import JobError
-    server = PromptServer.instance
+    server = host.server()
     if server is None or getattr(server, '_freevideo_setup', None) is not None:
         return
     from .comfy_h3_smoke import smoke_runner
@@ -811,10 +839,8 @@ def register():
 
     def queue_busy():
         from . import comfy_chain
-        running, pending = server.prompt_queue.get_current_queue()
-        front = getattr(server, '_freevideo_front', None)
         picture = getattr(server, '_freevideo_image_gen', None)
-        return bool(running or pending or (front is not None and front.busy())
+        return bool(ACTIVITY.busy('video', 'image')
                     or (picture is not None and (picture.busy() or picture.pending))
                     or (comfy_chain.RUNNER is not None and comfy_chain.RUNNER.active_ids()))
 
@@ -824,9 +850,7 @@ def register():
         release_idle_worker(server)
 
     def component_busy():
-        services = ('_freevideo_prompt_vlm', '_freevideo_dubbing', '_freevideo_editor_music', '_freevideo_editor_speech')
-        if queue_busy() or any(service is not None and getattr(service, 'busy', lambda: False)()
-                               for service in (getattr(server, name, None) for name in services)):
+        if queue_busy() or ACTIVITY.busy('vlm', 'audio', 'encode', yielding=True):
             return True
         jobs = getattr(server, '_freevideo_agent', None)
         if jobs is not None:
@@ -912,16 +936,14 @@ def register():
             elif name == 'output-settings':
                 result = setup.output_settings(value)
             elif name == 'calibrate':
-                running, pending = server.prompt_queue.get_current_queue()
-                if running or pending:
-                    raise ValueError('Finish or cancel queued ComfyUI requests before calibrating')
+                if STEWARD.video_busy(server):
+                    raise ValueError('Finish or cancel queued requests before calibrating')
                 result = setup.calibrate(value)
             elif name in ('compatibility-check', 'compatibility-save', 'compatibility-ack'):
                 result = setup.compatibility_settings(value, name)
             elif name == 'install':
-                running, pending = server.prompt_queue.get_current_queue()
-                if running or pending:
-                    raise ValueError('Finish or cancel queued ComfyUI requests before installing')
+                if STEWARD.video_busy(server):
+                    raise ValueError('Finish or cancel queued requests before installing')
                 result = setup.install(value)
             elif name == 'use':
                 if setup.runner.busy:
